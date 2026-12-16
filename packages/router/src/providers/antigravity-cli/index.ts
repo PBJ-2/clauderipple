@@ -44,7 +44,7 @@ import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_T
 import {
   answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, notificationTurn, notificationsBeside, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, attachedNote, attachments, earlierDocuments, changesThings, commandDetail, documentExtension, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
-  toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, type NotifiedWorker, type NoteItem, noteText, type SessionDelta, instructionFiles, instructionsPrompt, instructionsToSend, withQueuedNotes, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted,
+  toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, type NotifiedWorker, type NoteItem, noteText, type SessionDelta, instructionFiles, instructionsPrompt, instructionsToSend, withQueuedNotes, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted, forkParent, forkHistory,
 } from "./transcript.ts";
 
 import { agyModelId } from "./models.ts";
@@ -1625,6 +1625,40 @@ export function contextUsage(used: number | undefined, answer: string, requestTo
   return { input, output, cached: context - input, ctx: context + output };
 }
 
+/**
+ * The record a Claude Code session forked from another holds of its parent's agy session (the person
+ * edited a message and resent it; `messages` are the fork's, up to the edited message). A fork is an edit,
+ * never Claude Code's "send now", a resume or a message after a stop, so the cut and interrupted marks go:
+ * its turn is told as any rewind is (`continuation`: the point it went back to, what followed withdrawn, the
+ * person's message in full). What the parent's later turns left pending names things the edit withdrew: a
+ * steer or notification agy never received, a question or plan card, a relayed result kept for agy (its card
+ * or message must be in the fork's history, else it is dropped), so none of it reaches agy.
+ */
+export function forkedRecord(record: Binding, messages: unknown): Binding {
+  const history = forkHistory(messages);
+  const holds = (ids: readonly string[]): boolean => ids.every((id) => history.toolIds.has(id));
+  const next: Binding = { ...record };
+  // The cut turn the edit withdraws is still told as one (`continuation`), though the marks that would resume it go.
+  if (record.interrupted !== undefined) next.cutBefore = true;
+  delete next.cut;
+  delete next.interrupted;
+  const steers = record.steerPending?.filter((one) => {
+    if (one.cards?.length) return holds(one.cards);
+    if (one.notes?.length) return one.notes.every((id) => history.noteKeys.has(id));
+    const words = one.text.replace(/\s+/g, " ").trim();
+    if (!words && !one.images.length) return false;
+    return (!words || history.text.includes(words)) && (!one.images.length || history.hasImages(one.images));
+  });
+  if (steers?.length) next.steerPending = steers;
+  else delete next.steerPending;
+  const relays = record.relayOpen?.filter((entry) => holds([entry.id]));
+  if (relays?.length) next.relayOpen = relays;
+  else delete next.relayOpen;
+  if (next.question && !holds([next.question])) delete next.question;
+  if (next.planWrite && !holds([next.planWrite.id])) delete next.planWrite;
+  return next;
+}
+
 export class AntigravityAgentAdapter {
   readonly name: string;
   private readonly cfg: AntigravityCliProvider;
@@ -1649,8 +1683,13 @@ export class AntigravityAgentAdapter {
    * per-directory skill folders, and Claude Code's config folder they are read from. None in tests.
    */
   private readonly skills: { root: string; claudeDir: string } | undefined;
+  /**
+   * The home whose `.claude/projects` transcripts tell a forked Claude Code session's parent
+   * (`forkParent`); none in tests that do not set one, which then never look for forks.
+   */
+  private readonly claudeHome: string | undefined;
 
-  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress; workers?: WorkerBridge; conversations?: string; brain?: string; guard?: string; skills?: { root: string; claudeDir: string } } = {}) {
+  constructor(name: string, cfg: AntigravityCliProvider, log: Logger, pool: AgyPool, options: { routerPort?: number; timings?: Partial<AgentTimings>; progress?: AgentProgress; workers?: WorkerBridge; conversations?: string; brain?: string; guard?: string; skills?: { root: string; claudeDir: string }; claudeHome?: string } = {}) {
     this.name = name;
     this.cfg = cfg;
     this.log = log;
@@ -1662,6 +1701,7 @@ export class AntigravityAgentAdapter {
     this.brain = options.brain ?? agyBrainDir();
     this.guard = options.guard;
     this.skills = options.skills;
+    this.claudeHome = options.claudeHome;
     this.timings = { ...AGENT_TIMINGS, ...(options.timings ?? {}) };
   }
 
@@ -1887,9 +1927,12 @@ export class AntigravityAgentAdapter {
   }
 
   /** Notifications of workers agy stopped that this request holds: not told to agy (`NoteItem.dropped`), logged. */
-  private logDropped(...found: ({ items: readonly { dropped?: true }[] } | undefined)[]): void {
-    const count = found.reduce((sum, one) => sum + (one?.items.filter((item) => item.dropped).length ?? 0), 0);
+  private logDropped(...found: ({ items: readonly { dropped?: true; elsewhere?: true }[] } | undefined)[]): void {
+    const all = found.flatMap((one) => one?.items ?? []);
+    const away = all.filter((item) => item.elsewhere).length;
+    const count = all.filter((item) => item.dropped).length - away;
     if (count) this.log.info(`agy ${this.name}: ${count} notification${count === 1 ? "" : "s"} of workers agy stopped; not told to agy`);
+    if (away) this.log.info(`agy ${this.name}: ${away} notification${away === 1 ? "" : "s"} of workers a forked session took over; kept for that session's agy, not told here`);
   }
 
   /** A notification-only turn's notifications not told before: what agy is told (`text`); `ids` all of them, kept once agy took it in. */
@@ -2354,6 +2397,9 @@ export class AntigravityAgentAdapter {
         } else same = old === binding.historyDigest;
       }
     }
+    // Only a turn the person stopped or that was cut is withdrawn with its message; an interrupted compaction
+    // (digest cleared too) is no turn of theirs. A fork's record carries the mark it dropped (`forkedRecord`).
+    const cutLast = !acknowledged && (binding.interrupted !== undefined || binding.cutBefore === true);
     if (same && folder) return { why: why.join(", "), note: (task) => continuationPrompt({ kind: "extended", from: history.length }, [], task, { acknowledged, folder }), images: [], bundled: false, told: true };
     // A record whose normaliser's rules are gone just continues: the task alone, the reason logged.
     if (same) return why.length ? { why: why.join(", "), note: (task) => task, images: [], bundled: false, told: false } : undefined;
@@ -2368,7 +2414,7 @@ export class AntigravityAgentAdapter {
       const delta: SessionDelta = { kind: "compacted", from: 0, withSummary: true };
       return {
         why: why.join(", "),
-        note: (task) => continuationPrompt(delta, [opening.summary], task, { acknowledged, ...(folder ? { folder } : {}) }),
+        note: (task) => continuationPrompt(delta, [opening.summary], task, { acknowledged, ...(cutLast ? { cut: true } : {}), ...(folder ? { folder } : {}) }),
         images: [],
         bundled: true,
         told: true,
@@ -2389,7 +2435,7 @@ export class AntigravityAgentAdapter {
     const point = delta.kind === "withdrawn" && delta.from > 0 ? history[delta.from - 1] : undefined;
     return {
       why: why.join(", "),
-      note: (task) => continuationPrompt(delta, shown.turns, task, { acknowledged, ...(point ? { point } : {}), ...(folder ? { folder } : {}) }),
+      note: (task) => continuationPrompt(delta, shown.turns, task, { acknowledged, ...(cutLast ? { cut: true } : {}), ...(point ? { point } : {}), ...(folder ? { folder } : {}) }),
       images: historyImagesFrom(messages, shown.start) as ContentBlock[],
       bundled: shown.turns.length > 0,
       told: true,
@@ -2489,6 +2535,80 @@ export class AntigravityAgentAdapter {
     if (who.agentId) return who.conversation;
     if (who.session) return `main\0${who.session}`;
     return who.conversation;
+  }
+
+  /**
+   * A main session with no record of its own that Claude Code forked from another (the person edited an
+   * earlier or stopped message and resent it; the app goes on under a new session id, `forkParent`)
+   * takes over its parent's agy session: to the person it is the same conversation, and a Claude
+   * session keeps its agy conversation for its whole life (owner, 2026-12-16; the fork replayed into a
+   * fresh agy session and the model lost the live conversation). The record moves (never a copy: two
+   * Claude Code conversations must not steer one agy session) under the parent's lock, so no turn of the
+   * parent runs meanwhile; a cut turn still settling is waited for a short while, a turn waiting on a
+   * card is not. The record the fork gets is the parent's as of the edit (`forkedRecord`): no cut or
+   * interrupted mark, so the fork's turn is never read as Claude Code's "send now" or a resume, and none
+   * of the parent's later pending items (a steer agy never received, a card's stored result) that the
+   * fork's history does not hold. The parent's warm process goes to the fork as it is (`AgyPool.rekey`),
+   * with the commands it left running in the background, and its worker tools and running workers follow
+   * (`retarget`, `WorkerBridge.follow`); this turn then continues that session, and what changed is told as
+   * for any rewind (`continuation`). Called with `key`'s lock held.
+   */
+  private async adoptForkParent(key: string, session: string, cwd: string, messages: unknown, signal: AbortSignal): Promise<void> {
+    if (this.claudeHome === undefined) return;
+    const parent = forkParent(session, this.claudeHome);
+    if (!parent) return;
+    const store = this.pool.store;
+    const parentKey = this.keyOf(`main\0${parent}`);
+    if (parentKey === key || store.get(key)) return;
+    const fresh = "; it starts a fresh agy session";
+    const precheck = store.get(parentKey);
+    if (!precheck) {
+      this.log.info(`agy ${this.name}: Claude Code session ${session} forked from ${parent}, which has no agy session${fresh}`);
+      return;
+    }
+    if (precheck.cwd !== cwd) {
+      this.log.info(`agy ${this.name}: Claude Code session ${session} forked from ${parent} in another folder (${precheck.cwd} → ${cwd})${fresh}`);
+      return;
+    }
+    // A parent turn waiting on a card (the person's answer, a task card) is mid-turn; a cut turn settling or
+    // held for Claude Code's "send now" lets go within its bounds.
+    const open = this.pool.questions.get(parentKey);
+    let lock: Awaited<ReturnType<AgyPool["lock"]>> | undefined;
+    if (!open || open.held) {
+      try {
+        lock = await this.pool.lock(parentKey, signal, Math.min(this.timings.lockWaitMs, this.timings.settleMs + this.timings.sendNowMs));
+      } catch (error) {
+        if (!(error instanceof AgyBusy)) throw error;
+      }
+    }
+    if (!lock) {
+      this.log.info(`agy ${this.name}: Claude Code session ${session} forked from ${parent}, whose agy turn is still running${fresh}`);
+      return;
+    }
+    try {
+      const binding = store.get(parentKey);
+      if (!binding || binding.cwd !== cwd || store.get(key)) {
+        this.log.info(`agy ${this.name}: Claude Code session ${session} forked from ${parent}, whose agy session changed while its turn ended${fresh}`);
+        return;
+      }
+      if (!store.move(parentKey, key, (record) => forkedRecord(record, messages))) {
+        this.log.warn(`agy ${this.name}: Claude Code session ${session} forked from ${parent}, but the move of its agy session could not be saved${fresh}`);
+        return;
+      }
+      // agy's own `/compact` still owed by the parent's session is this conversation's now.
+      if (this.pool.compactOwed.delete(parentKey)) this.pool.compactOwed.add(key);
+      // The parent's steer signals belong to its turns, which the edit withdrew.
+      this.pool.steerClear(parentKey);
+      // The process goes on for the fork, background commands and workers included; one that cannot be
+      // handed over (it serves a turn) is closed when that turn ends.
+      const live = this.pool.rekey(parentKey, key);
+      if (live) live.workerMcp?.retarget(session);
+      else await this.pool.retire(parentKey);
+      this.workers?.follow(parent, session);
+      this.log.info(`agy ${this.name}: Claude Code session ${session} forked from ${parent}; continuing ${parent}'s agy session ${binding.agySessionId}${live ? " in its warm process" : ""}`);
+    } finally {
+      lock.release();
+    }
   }
 
   /**
@@ -3001,6 +3121,8 @@ export class AntigravityAgentAdapter {
         }
       } else if (lockKey) {
         lock = await this.pool.lock(lockKey, signal, this.timings.lockWaitMs);
+        // A main session Claude Code forked from another (an edited message resent) continues its parent's agy session.
+        if (!work.who.agentId && work.who.session && !store.get(lockKey)) await this.adoptForkParent(lockKey, work.who.session, cwd, json.messages, signal);
         // A steer signal is this turn's only when it names this Claude Code turn (or names none).
         if (!work.who.agentId) this.pool.steerTurn(lockKey, work.who.turnId);
         // While this main turn runs, a worker's report goes to agy as a steer, not as a notification turn.
@@ -3287,7 +3409,10 @@ export class AntigravityAgentAdapter {
       // once it took the prompt in (`onDelivered`). A first turn cut before that (a refusal, a crash) left
       // them recorded as heard, and they were never told (red-team 2026-12-11).
       const heardBefore = replay ? undefined : binding?.instructions;
-      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(heardBefore ? { instructions: heardBefore } : {}), ...(priorChain ? { chain: priorChain } : {}), lastUsed: Date.now() }) && !replay) {
+      // A fork's stopped-turn warning (`Binding.cutBefore`) is told in this prompt; it stays on the claimed record until agy took
+      // the prompt in (`onDelivered`), so a retry after a cut before that is told it again. A replay tells no warning.
+      const cutBefore = replay ? undefined : binding?.cutBefore;
+      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(heardBefore ? { instructions: heardBefore } : {}), ...(priorChain ? { chain: priorChain } : {}), ...(cutBefore ? { cutBefore } : {}), lastUsed: Date.now() }) && !replay) {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
       // A replay (the session was lost) hears the summary with the message, as it came. A worker notification's
@@ -3463,6 +3588,11 @@ export class AntigravityAgentAdapter {
       const owe = (notified: { text: string; ids: string[] }): void => {
         notesOwed.push({ ...notified, pending: addNotesPending(notified) });
       };
+      // The fork's stopped-turn warning this prompt carried is agy's once agy took the prompt in: not before, so a turn
+      // cut first (agy gone, the client left) is told it again by the retry (`Binding.cutBefore`).
+      const recordCutTold = (sessionId: string | undefined): void => {
+        if (key && sessionId && store.get(key)?.cutBefore) store.update(key, sessionId, { cutBefore: undefined });
+      };
       const onDelivered = (): void => {
         // A delegated worker running here: agy's activity is its progress (its Claude Code agent counts no tool call).
         if (work.who.agentId && work.who.session) this.workers?.activity(work.who.session, work.who.agentId);
@@ -3473,7 +3603,7 @@ export class AntigravityAgentAdapter {
         const notified = "notified" in work ? work.notified : undefined;
         if (!delivered && notified && work.who.session) this.workers?.delivered(work.who.session, notified);
         // So are Claude Code's notifications a notification-only turn told.
-        if (!delivered) recordNotes(holder.sessionId);
+        if (!delivered) { recordNotes(holder.sessionId); recordCutTold(holder.sessionId); }
         delivered = true;
         recordTaken();
       };
@@ -3487,7 +3617,7 @@ export class AntigravityAgentAdapter {
       if ((end.kind === "done" || (end.kind === "question" && !end.held)) && !delivered && key && instructions && session.sessionId) store.update(key, session.sessionId, { instructions: instructions.known });
       // And so are a notification turn's reports, at the same point (the proxy leaves an agy route's to this).
       if ((end.kind === "done" || (end.kind === "question" && !end.held)) && !delivered && "notified" in work && work.notified && work.who.session) this.workers?.delivered(work.who.session, work.notified);
-      if ((end.kind === "done" || (end.kind === "question" && !end.held)) && !delivered) recordNotes(session.sessionId);
+      if ((end.kind === "done" || (end.kind === "question" && !end.held)) && !delivered) { recordNotes(session.sessionId); recordCutTold(session.sessionId); }
       /** The turn's end is the router's, not agy's (its mode could not be changed): no normal end. */
       let cutShort = false;
       // agy asked the person and Claude Code can show the card, or agy's task list changed and Claude Code

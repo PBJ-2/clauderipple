@@ -33,6 +33,12 @@ export type Binding = {
    * message with the person's queued words joined on continues the session with only those words.
    */
   cut?: { history: string; blocks: string[] };
+  /**
+   * Set when a Claude Code session forked from the one this record was made for took it over (`forkedRecord`) and
+   * that one's last turn was cut (it had `interrupted`, which the fork drops): the fork's first turn, told as any
+   * rewind is, names that cut turn among what is withdrawn. Kept by the fork's claim and gone only once agy took that turn's prompt in, so a turn cut before then is told it again.
+   */
+  cutBefore?: true;
   /** agy's own title for the main session's conversation, which answers Claude Code's title request. */
   title?: string;
   /**
@@ -212,6 +218,26 @@ export class BindingStore {
       entries.delete(old);
     }
     if (newest) entries.set(key, newest);
+  }
+
+  /**
+   * Move `from`'s record to `to`, in one write: a Claude Code session forked from another (the person
+   * edited a message and resent it) takes over its parent's agy session. A move, never a copy, so two
+   * Claude Code conversations never steer one agy session. `rewrite` makes the record the fork holds
+   * from the parent's. False, and nothing changed, when `from` has no usable record, `to` already has
+   * one, or the file could not be written.
+   */
+  move(from: string, to: string, rewrite: (record: Binding) => Binding = (record) => record): boolean {
+    if (from === to || this.unusable.has(from) || this.unusable.has(to)) return false;
+    const entries = this.load();
+    const record = entries.get(from);
+    if (!record || entries.has(to)) return false;
+    entries.set(to, { ...rewrite(record), lastUsed: Date.now() });
+    entries.delete(from);
+    if (this.persist()) return true;
+    entries.delete(to);
+    entries.set(from, record);
+    return false;
   }
 
   /**

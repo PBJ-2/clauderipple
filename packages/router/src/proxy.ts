@@ -644,7 +644,7 @@ export class Proxy {
     this.agyBindings ??= new BindingStore(bindingsFile(this.deps.home), warn);
     let pool = this.agyPools.get(name);
     if (!pool) this.agyPools.set(name, pool = new AgyPool(this.agyBindings, { idleMs: timings.idleMs, maxIdle: timings.maxIdle }, warn));
-    const adapter = new AntigravityAgentAdapter(name, cfg, this.deps.log, pool, { routerPort: this.deps.config().listen.port, timings, progress: this.agentProgress, workers: this.workerBridge, guard: guardDir(this.deps.home), skills: { root: path.join(this.deps.home, "antigravity-agent", "skills"), claudeDir: this.deps.claudeDir ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude")) }, ...(this.deps.agyConversations ? { conversations: this.deps.agyConversations } : {}) });
+    const adapter = new AntigravityAgentAdapter(name, cfg, this.deps.log, pool, { routerPort: this.deps.config().listen.port, timings, progress: this.agentProgress, workers: this.workerBridge, guard: guardDir(this.deps.home), skills: { root: path.join(this.deps.home, "antigravity-agent", "skills"), claudeDir: this.deps.claudeDir ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude")) }, claudeHome: this.deps.claudeHome ?? os.homedir(), ...(this.deps.agyConversations ? { conversations: this.deps.agyConversations } : {}) });
     this.agyAdapters.set(name, { key, adapter });
     return adapter;
   }

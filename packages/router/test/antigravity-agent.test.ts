@@ -13,6 +13,10 @@ import {
   AgyPool,
   AntigravityAgentAdapter,
   ATTACHMENTS_DIR,
+  WorkerBridge,
+  forkedRecord,
+  openWorkerMcp,
+  STEER_UNTOLD,
   attachmentsDirOf,
   dropAttachments,
   saveDocuments,
@@ -30,13 +34,14 @@ import {
   type StepInfo,
 } from "../src/providers/antigravity-cli/index.ts";
 import { thoughtStep, THOUGHT_STEP_MAX } from "../src/providers/antigravity-cli/progress.ts";
+import { MOD_CAP_STOP_AGENTS, formatStop } from "../src/providers/antigravity-cli/workers.ts";
 import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText, SKIP_LABEL } from "../src/providers/antigravity-cli/question.ts";
 import {
   agyModeFor, deniesAsks, permissionAction, permissionCard, permissionChoice, permissionShown, PERMISSION_SHOW_MAX, SHOW_ALL_NOTE, takesPreview,
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
   planListCall, planListKey, PLAN_TOOL, planShownIn, taskBookFrom,
 } from "../src/providers/antigravity-cli/cards.ts";
-import { changesThings, editDetail, sessionPlatform, finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
+import { changesThings, editDetail, forkParent, notificationsBeside, sessionPlatform, finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { agySummary, summaryHead, chainTail, sessionDelta, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
@@ -89,10 +94,10 @@ const MODELS: ProviderModel[] = [{ id: "agy-gemini-4-neon", effortLevels: ["low"
 const FAST: Partial<AgentTimings> = { holdMs: 5_000, pingMs: 1_000, settleMs: 400, watchdogMs: 5_000, idleMs: 60_000, maxIdle: 8 };
 const log = new Logger(null, 1e6, 1, false);
 
-function rig(timings: Partial<AgentTimings> = {}, store = new BindingStore(bindingsFile(home))) {
+function rig(timings: Partial<AgentTimings> = {}, store = new BindingStore(bindingsFile(home)), options: { claudeHome?: string; log?: Logger; workers?: WorkerBridge } = {}) {
   const full = { ...FAST, ...timings };
   const pool = new AgyPool(store, { idleMs: full.idleMs!, maxIdle: full.maxIdle! });
-  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: full, conversations: conversationsDir });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, options.log ?? log, pool, { timings: full, conversations: conversationsDir, ...(options.claudeHome ? { claudeHome: options.claudeHome } : {}), ...(options.workers ? { workers: options.workers } : {}) });
   return { adapter, pool, store };
 }
 
@@ -1734,6 +1739,759 @@ test("a new message after the person stopped the turn continues the same session
     assert.equal(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt, "(The person stopped your previous turn before it finished. Check what already ran before repeating any step.)\n\nand then this", "Claude Code's stop note is not passed on");
   } finally {
     await second.pool.close();
+  }
+});
+
+// ---- A Claude Code session forked from another (an edited message resent, 2026-12-16) ---------------
+
+/**
+ * A temp Claude home whose transcript of `session` opens as the Claude app writes a fork's (the rows
+ * before the lineage record, then `derived-from` with `sessions`, then the copied conversation).
+ */
+function forkHome(session: string, sessions: { id: string; via: string; started?: string }[]): string {
+  const claudeHome = path.join(root, `claude-${++counter}`);
+  const folder = path.join(claudeHome, ".claude", "projects", "-Users-someone-project");
+  fs.mkdirSync(folder, { recursive: true });
+  const rows = [
+    { type: "custom-title", customTitle: "a title", sessionId: session },
+    { type: "mode", mode: "default", sessionId: session },
+    { type: "derived-from", v: 1, sessionId: session, sessions: sessions.map((one) => ({ type: "claude_code_session", ...one })) },
+    { type: "user", sessionId: session, cwd: "/elsewhere", message: { role: "user", content: "x".repeat(200_000) } },
+  ];
+  fs.writeFileSync(path.join(folder, `${session}.jsonl`), rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+  return claudeHome;
+}
+
+const PARENT = "0370d64b-98a9-4a6b-a9d9-da8d3bed64a6";
+const FORK = "cdede7db-fd5c-4bae-87cf-4698d3d3d931";
+const OLDER = "867ddc3f-598b-419e-84b9-cf8e2f4228fa";
+/** The lineage observed on 2026-12-16 (older `clear` and `compact` entries, the fork, then `launch` entries). */
+const FORK_LINEAGE = [
+  { id: OLDER, via: "clear" }, { id: OLDER, via: "compact" }, { id: PARENT, via: "compact" },
+  { id: PARENT, via: "fork" }, { id: PARENT, via: "launch", started: FORK }, { id: OLDER, via: "launch", started: FORK },
+];
+
+async function logged(file: string, logger: Logger): Promise<string> {
+  await logger.flush();
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+}
+
+test("forkParent reads the lineage record at a transcript's head: the last fork or clear decides, launch entries do not", () => {
+  assert.equal(forkParent(FORK, forkHome(FORK, FORK_LINEAGE)), PARENT);
+  // A fork of a fork: the newer fork is the parent.
+  const second = "87bd9c9b-ba2b-4557-ac39-98aa0a210d1a";
+  assert.equal(forkParent(FORK, forkHome(FORK, [{ id: OLDER, via: "fork" }, { id: OLDER, via: "launch", started: second }, { id: second, via: "fork" }, { id: second, via: "launch", started: FORK }])), second);
+  // Forked, then cleared: a fresh conversation.
+  assert.equal(forkParent(FORK, forkHome(FORK, [{ id: PARENT, via: "fork" }, { id: PARENT, via: "clear" }, { id: PARENT, via: "launch", started: FORK }])), undefined);
+  assert.equal(forkParent(FORK, forkHome(FORK, [{ id: PARENT, via: "clear" }])), undefined);
+  assert.equal(forkParent(FORK, forkHome(FORK, [{ id: PARENT, via: "launch", started: FORK }])), undefined);
+  // No transcript, or not a session id: nothing.
+  assert.equal(forkParent("11111111-2222-3333-4444-555555555555", forkHome(FORK, FORK_LINEAGE)), undefined);
+  assert.equal(forkParent("../x", forkHome(FORK, FORK_LINEAGE)), undefined);
+});
+
+test("a fork after a cut turn, its message edited and resent, continues the parent's agy session told of the rewind; the record moves (2026-12-16)", async () => {
+  const cwd = workdir();
+  const file = path.join(root, `log-${++counter}.log`);
+  const logger = new Logger(file, 1e6, 1, false);
+  const { adapter, store, pool } = rig({ settleMs: 400 }, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE), log: logger });
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session: PARENT } });
+    const one = info(opened.text);
+    const history = [user("hello"), assistant(answer(opened.text))];
+    // The person stops the parent's turn while agy works, edits the message and resends it: the app goes on
+    // under a new session id, with the history up to the edited message.
+    const cut = await serve(adapter, request(cwd, [...history, user("slow")], { stream: true }), { abortAfterMs: 300, who: { session: PARENT } });
+    assert.equal(cut.outcome.status, 0);
+    const forked = await serve(adapter, request(cwd, [...history, user("faster please")]), { who: { session: FORK } });
+    assert.equal(forked.status, 200, forked.text);
+    const two = info(forked.text);
+    assert.deepEqual([two.sessionId, two.replay], [one.sessionId, false], "the parent's agy session, no replay");
+    assert.equal(agyLog().filter((e) => e.method === "session/new").length, 1, "no fresh agy session");
+    const told = agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
+    assert.match(told, /^The person went back to an earlier point in this conversation, right after your reply that begins [^\n]*Everything after that point is withdrawn[\s\S]*\n\nThe person's message now:\nfaster please$/);
+    assert.doesNotMatch(told, /Earlier in this conversation|User: slow/, "not the whole history, nor the withdrawn message");
+    assert.match(forked.outcome.note!, /previous turn not recorded as finished, the person went back to turn 2 of 2; told what changed/);
+    assert.equal(binding(store, `main\0${PARENT}`), undefined, "moved, not copied");
+    assert.equal(binding(store, `main\0${FORK}`)?.agySessionId, one.sessionId);
+    assert.match(await logged(file, logger), new RegExp(`Claude Code session ${FORK} forked from ${PARENT}; continuing ${PARENT}'s agy session ${one.sessionId}`));
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a fork that edits an earlier message of a finished conversation continues the parent's agy session, told what was withdrawn", async () => {
+  const cwd = workdir();
+  const { adapter, store, pool } = rig({}, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE) });
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session: PARENT } });
+    const one = info(opened.text);
+    const history = [user("hello"), assistant(answer(opened.text))];
+    const next = await serve(adapter, request(cwd, [...history, user("again")]), { who: { session: PARENT } });
+    assert.equal(info(next.text).sessionId, one.sessionId);
+    // "again" edited into "instead" and resent: a new session id, the history up to it.
+    const forked = await serve(adapter, request(cwd, [...history, user("instead")]), { who: { session: FORK } });
+    assert.equal(forked.status, 200, forked.text);
+    const two = info(forked.text);
+    assert.deepEqual([two.sessionId, two.replay, two.pid], [one.sessionId, false, one.pid], "the same agy session, in the same warm process the parent had");
+    const told = agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
+    assert.match(told, /^The person went back to an earlier point in this conversation, right after your reply that begins [^\n]*Everything after that point is withdrawn[\s\S]*\n\nThe person's message now:\ninstead$/);
+    assert.match(forked.outcome.note!, /the person went back to turn 2 of 2; told what changed/);
+    assert.equal(binding(store, `main\0${PARENT}`), undefined);
+    // The fork goes on in that session as any conversation does.
+    const after = await serve(adapter, request(cwd, [...history, user("instead"), assistant(answer(forked.text)), user("more")]), { who: { session: FORK } });
+    assert.deepEqual([info(after.text).sessionId, info(after.text).replay], [one.sessionId, false]);
+    assert.equal(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt, "more");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a fork whose edited message begins with the stopped message's words is told the rewind and the whole edited message, never Claude Code's \"send now\" (2026-12-16)", async () => {
+  const cwd = workdir();
+  const { adapter, store, pool } = rig({ settleMs: 400 }, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE) });
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session: PARENT } });
+    const one = info(opened.text);
+    const history = [user("hello"), assistant(answer(opened.text))];
+    // The person stops "slow" while agy works on it: the parent's record is marked cut and interrupted.
+    await serve(adapter, request(cwd, [...history, user("slow")], { stream: true }), { abortAfterMs: 300, who: { session: PARENT } });
+    const cut = binding(store, `main\0${PARENT}`)!;
+    assert.ok(cut.cut && cut.interrupted && cut.historyDigest === null, "the cut turn left its marks on the parent's record");
+    // The edit keeps the stopped words and adds to them: what "send now" would read as an appended "and steady".
+    const forked = await serve(adapter, request(cwd, [...history, user("slow and steady")]), { who: { session: FORK } });
+    assert.equal(forked.status, 200, forked.text);
+    const two = info(forked.text);
+    assert.deepEqual([two.sessionId, two.replay], [one.sessionId, false], "the parent's agy session, no replay");
+    const told = prompts().at(-1)!.prompt!;
+    assert.match(told, /^The person went back to an earlier point in this conversation, right after your reply that begins [^\n]*\. Everything after that point is withdrawn: disregard those messages and replies\. Files on disk are as they are now; work done after that point was not necessarily undone, so check before relying on it\. Your last turn was stopped or cut off before it finished and is withdrawn too, with the message it answered\. What it already did stays as it is \(files it changed, commands it ran\): check what it did before repeating or relying on it\.\n\nThe person's message now:\nslow and steady$/);
+    assert.doesNotMatch(told, /I sent this while you were working|interrupted your previous turn|stopped your previous turn/, "not the send-now or after-stop framing");
+    assert.doesNotMatch(forked.outcome.note!, /send now|resuming the interrupted turn|after the person stopped/);
+    assert.match(forked.outcome.note!, /the person went back to turn 2 of 2; told what changed/);
+    assert.equal(binding(store, `main\0${FORK}`)?.cut, undefined);
+  } finally {
+    await pool.close();
+  }
+});
+
+/** A Claude Code notification of a finished background agent, as Claude Code sends it (no key in it: the router derives that). */
+const taskNotice = (id: string, summary: string): string => `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n<summary>${summary}</summary>\n</task-notification>`;
+/** The keys the router gives the notifications of `messages` when it tells them (a user message after the notifications' own, as a fork's edited one is). */
+const noteKeysOf = (messages: unknown[]): string[] => notificationsBeside([...messages, user("x")])?.ids ?? [];
+
+test("a fork after a full compaction, its summary and the edited stopped message in one user row, is told the stopped turn is withdrawn, not that nothing was (2026-12-16)", async () => {
+  const cwd = workdir();
+  const { adapter, store, pool } = rig({ settleMs: 400 }, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE) });
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session: PARENT } });
+    const one = info(opened.text);
+    const history = [user("hello"), assistant(answer(opened.text))];
+    await serve(adapter, request(cwd, [...history, user("slow")], { stream: true }), { abortAfterMs: 300, who: { session: PARENT } });
+    assert.ok(binding(store, `main\0${PARENT}`)?.interrupted, "the parent's turn was stopped");
+    const summary = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary: we said hello and Claude fixed the header.";
+    const forked = await serve(adapter, request(cwd, [{ role: "user", content: [{ type: "text", text: summary }, { type: "text", text: "slow and steady" }] }]), { who: { session: FORK } });
+    assert.equal(forked.status, 200, forked.text);
+    assert.equal(info(forked.text).sessionId, one.sessionId, "the parent's agy session");
+    assert.match(forked.outcome.note!, /previous turn not recorded as finished, compacted \(summary told\)/);
+    const told = prompts().at(-1)!.prompt!;
+    assert.match(told, /^The conversation was summarized \(compacted\) on the person's side\. Nothing else was withdrawn, but your last turn was stopped or cut off before it finished and is withdrawn, with the message it answered\. What it already did stays as it is \(files it changed, commands it ran\): check what it did before repeating or relying on it\. Its summary, which may repeat what you already know/);
+    assert.doesNotMatch(told, /nothing was withdrawn\./);
+    assert.ok(told.endsWith("\n\nThe person's message now:\nslow and steady"));
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a fork's stopped-turn warning stays on its record until agy took the prompt that carried it in: a turn cut before then is told it again (2026-12-16)", async () => {
+  const cwd = workdir();
+  const { adapter, store, pool } = rig({ settleMs: 400 }, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE) });
+  const CUT = /Your last turn was stopped or cut off before it finished and is withdrawn too/;
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session: PARENT } });
+    const one = info(opened.text);
+    const history = [user("hello"), assistant(answer(opened.text))];
+    await serve(adapter, request(cwd, [...history, user("slow")], { stream: true }), { abortAfterMs: 300, who: { session: PARENT } });
+    // The fork's first turn is cut before agy said anything of its prompt ("silent": it may never have taken it in).
+    const lost = await serve(adapter, request(cwd, [...history, user("silent")], { stream: true }), { abortAfterMs: 300, who: { session: FORK } });
+    assert.equal(lost.outcome.status, 0);
+    assert.match(prompts().at(-1)!.prompt!, CUT, "the first prompt carried the warning");
+    const claimed = binding(store, `main\0${FORK}`)!;
+    assert.deepEqual([claimed.historyDigest, claimed.cutBefore], [null, true], "claimed, and the warning not yet agy's");
+    // The retry (the person sends the edit again) is told it again, and once agy has the prompt it is gone.
+    const retry = await serve(adapter, request(cwd, [...history, user("faster please")]), { who: { session: FORK } });
+    assert.equal(retry.status, 200, retry.text);
+    assert.equal(info(retry.text).sessionId, one.sessionId);
+    assert.match(prompts().at(-1)!.prompt!, CUT, "the retry carries it too");
+    assert.equal(binding(store, `main\0${FORK}`)?.cutBefore, undefined, "gone once agy took the prompt in");
+    // A later rewind in the fork is told as any other: no stopped turn.
+    const later = await serve(adapter, request(cwd, [...history, user("something else")]), { who: { session: FORK } });
+    assert.equal(later.status, 200, later.text);
+    assert.doesNotMatch(prompts().at(-1)!.prompt!, /stopped or cut off/);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("forkedRecord keeps only the pending items whose card or message the fork's history holds", () => {
+  const heldKey = noteKeysOf([{ role: "assistant", content: "ok" }, { role: "system", content: [{ type: "text", text: taskNotice("task-held", "Agent finished") }] }])[0]!;
+  const goneKey = noteKeysOf([{ role: "assistant", content: "ok" }, { role: "system", content: [{ type: "text", text: taskNotice("task-gone", "Agent gone") }] }])[0]!;
+  const record: Binding = {
+    agySessionId: "s", cwd: "/w", model: "m", historyDigest: null, interrupted: "x", cut: { history: "h", blocks: ["t:1:a"] }, lastUsed: 1,
+    steerPending: [
+      { id: "1", text: "also add tests", images: [] },
+      { id: "2", text: "keep the old API", images: [] },
+      { id: "3", text: "", images: [], cards: ["toolu_agys_gone"], notes: ["n"] },
+      { id: "4", text: "from a held card", images: [], cards: ["toolu_agys_held"] },
+      { id: "5", text: "Agent finished", images: [], notes: [heldKey] },
+      { id: "6", text: "Agent gone", images: [], notes: [goneKey] },
+    ],
+    relayOpen: [{ id: "toolu_agyr_held", told: "HELD RESULT" }, { id: "toolu_agyr_gone", told: "GONE RESULT" }],
+    question: "toolu_agyq_gone",
+    planWrite: { id: "toolu_agyp_gone", file: "/p" },
+  };
+  const messages = [
+    user("please keep   the old API"),
+    { role: "assistant", content: [{ type: "tool_use", id: "toolu_agys_held", name: "x", input: {} }, { type: "tool_use", id: "toolu_agyr_held", name: "y", input: {} }, { type: "text", text: "done" }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_agys_held", content: "ok" }] },
+    { role: "system", content: [{ type: "text", text: taskNotice("task-held", "Agent finished") }] },
+    user("also add tests"),
+  ];
+  assert.match(heldKey, /^task-held:[0-9a-f]{24}$/, "the key is generated: the notification's own text never holds it");
+  const kept = forkedRecord(record, messages);
+  assert.deepEqual(kept.steerPending?.map((one) => one.id), ["2", "4", "5"], "the newest message's words, a card or a notification the history lacks, are dropped");
+  assert.deepEqual(kept.relayOpen?.map((one) => one.id), ["toolu_agyr_held"]);
+  assert.deepEqual([kept.question, kept.planWrite, kept.cut, kept.interrupted], [undefined, undefined, undefined, undefined]);
+  assert.equal(kept.historyDigest, null);
+});
+
+test("forkedRecord reads a steer's words only in the person's own earlier words: an assistant reply or a tool's result that happens to contain them does not keep a withdrawn steer (2026-12-16)", () => {
+  const tail = "This is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.";
+  const record: Binding = {
+    agySessionId: "s", cwd: "/w", model: "m", historyDigest: null, lastUsed: 1,
+    steerPending: [
+      { id: "reply", text: "drop the table", images: [] },
+      { id: "result", text: "rm -rf build", images: [] },
+      { id: "reminder", text: "run the linter", images: [] },
+      { id: "own", text: "use tabs", images: [] },
+      { id: "note", text: "add logging", images: [] },
+    ],
+  };
+  const messages = [
+    user("please   use tabs <system-reminder>run the linter</system-reminder>"),
+    { role: "assistant", content: [{ type: "text", text: "I will drop the table, run the linter and add logging." }, { type: "tool_use", id: "toolu_a", name: "Bash", input: {} }] },
+    { role: "user", content: [
+      { type: "tool_result", tool_use_id: "toolu_a", content: [{ type: "text", text: "$ rm -rf build\nuse tabs everywhere" }] },
+      { type: "text", text: `<system-reminder>\nThe user sent a new message while you were working:\nadd logging\n\n${tail}\n</system-reminder>` },
+    ] },
+    assistant("done"),
+    user("edited"),
+  ];
+  const kept = forkedRecord(record, messages);
+  assert.deepEqual(kept.steerPending?.map((one) => one.id), ["own", "note"], "the person's message and the words Claude Code's note carried stay; what only a reply, a tool result or a reminder holds goes");
+});
+
+test("a rewind is told a turn of the person's was cut only when one was: not after an interrupted in-session compaction, in a fork or in the same session (2026-12-16)", async () => {
+  const cwd = workdir();
+  const { adapter, store, pool } = rig({ settleMs: 400 }, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE) });
+  const told = (): string => agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
+  const CUT = /stopped or cut off before it finished/;
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session: PARENT } });
+    const one = info(opened.text);
+    const history = [user("hello"), assistant(answer(opened.text))];
+    const next = await serve(adapter, request(cwd, [...history, user("again")]), { who: { session: PARENT } });
+    assert.equal(info(next.text).sessionId, one.sessionId);
+    // What an in-session compaction whose summary never reached Claude Code leaves (`forgetCompaction`): the digest cleared, no cut or interrupted mark.
+    assert.ok(store.update(conversationKey("agy", `main\0${PARENT}`), one.sessionId, { historyDigest: null }));
+    const forked = await serve(adapter, request(cwd, [...history, user("instead")]), { who: { session: FORK } });
+    assert.equal(forked.status, 200, forked.text);
+    assert.equal(info(forked.text).sessionId, one.sessionId);
+    assert.match(told(), /Everything after that point is withdrawn/);
+    assert.doesNotMatch(told(), CUT, "a fork after an interrupted compaction");
+    assert.equal(binding(store, `main\0${FORK}`)?.cutBefore, undefined);
+    // The same again in the session itself (no fork).
+    assert.ok(store.update(conversationKey("agy", `main\0${FORK}`), one.sessionId, { historyDigest: null }));
+    const back = await serve(adapter, request(cwd, [...history, user("or this")]), { who: { session: FORK } });
+    assert.equal(back.status, 200, back.text);
+    assert.match(told(), /Everything after that point is withdrawn/);
+    assert.doesNotMatch(told(), CUT, "a rewind in the session after an interrupted compaction");
+    // A turn the person stopped, then a rewind in the same session: that turn is named (the record's own interrupted mark).
+    await serve(adapter, request(cwd, [...history, user("or this"), assistant(answer(back.text)), user("slow")], { stream: true }), { abortAfterMs: 300, who: { session: FORK } });
+    assert.ok(binding(store, `main\0${FORK}`)?.interrupted, "the cut turn left its mark");
+    const again = await serve(adapter, request(cwd, [...history, user("faster")]), { who: { session: FORK } });
+    assert.equal(again.status, 200, again.text);
+    assert.match(told(), CUT, "a rewind after a turn the person stopped");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a fork is not told what its parent's later turns left pending: an unreceived steer, a stored relay result and an open question that its history does not hold", async () => {
+  const cwd = workdir();
+  const { adapter, store, pool } = rig({}, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE) });
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello keep the old API")]), { who: { session: PARENT } });
+    const one = info(opened.text);
+    const history = [user("hello keep the old API"), assistant(answer(opened.text))];
+    const parentKey = conversationKey("agy", `main\0${PARENT}`);
+    // What a later, cut turn of the parent left on its record.
+    assert.ok(store.update(parentKey, one.sessionId, {
+      steerPending: [{ id: "a", text: "SECRET-STEER-FROM-THE-WITHDRAWN-TURN", images: [] }, { id: "b", text: "keep the old API", images: [] }],
+      relayOpen: [{ id: "toolu_agyr_withdrawn", real: "mcp__browser__x", told: "RELAY-RESULT-FROM-THE-WITHDRAWN-TURN" }],
+      question: "toolu_agyq_withdrawn",
+    }));
+    const forked = await serve(adapter, request(cwd, [...history, user("something else")]), { who: { session: FORK } });
+    assert.equal(forked.status, 200, forked.text);
+    assert.equal(info(forked.text).sessionId, one.sessionId);
+    const told = prompts().at(-1)!.prompt!;
+    assert.doesNotMatch(told, /SECRET-STEER-FROM-THE-WITHDRAWN-TURN|RELAY-RESULT-FROM-THE-WITHDRAWN-TURN/, "nothing the edit withdrew is delivered");
+    assert.ok(told.includes(`${STEER_UNTOLD}keep the old API`), "a steer the history holds still is");
+    assert.ok(told.endsWith("\n\nsomething else"), "then the person's message");
+    const mine = binding(store, `main\0${FORK}`)!;
+    assert.equal(mine.question, undefined);
+    assert.equal(mine.relayOpen, undefined);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a fork keeps a background notification its parent never gave agy when the fork's history holds it, and drops one it does not: the keys are derived from the notifications, not looked for in their text (2026-12-16)", async () => {
+  const cwd = workdir();
+  const { adapter, store, pool } = rig({}, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE) });
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session: PARENT } });
+    const one = info(opened.text);
+    const notice = { role: "system", content: [{ type: "text", text: taskNotice("task-kept", "Kept agent") }] };
+    const history = [user("hello"), assistant(answer(opened.text)), notice, assistant("noted")];
+    const kept = noteKeysOf([{ role: "assistant", content: "ok" }, notice])[0]!;
+    const withdrawn = noteKeysOf([{ role: "assistant", content: "ok" }, { role: "system", content: [{ type: "text", text: taskNotice("task-withdrawn", "Withdrawn agent") }] }])[0]!;
+    assert.ok(store.update(conversationKey("agy", `main\0${PARENT}`), one.sessionId, {
+      steerPending: [
+        { id: "k", text: "NOTE-THE-FORK-HOLDS", images: [], notes: [kept] },
+        { id: "w", text: "NOTE-THE-EDIT-WITHDREW", images: [], notes: [withdrawn] },
+      ],
+    }));
+    const forked = await serve(adapter, request(cwd, [...history, user("edited")]), { who: { session: FORK } });
+    assert.equal(forked.status, 200, forked.text);
+    assert.equal(info(forked.text).sessionId, one.sessionId);
+    const told = prompts().at(-1)!.prompt!;
+    assert.match(told, /NOTE-THE-FORK-HOLDS/, "a notification the fork's history holds still reaches agy");
+    assert.doesNotMatch(told, /NOTE-THE-EDIT-WITHDREW/, "one the history lacks does not");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a fork continues its parent's warm process: a dev server the parent left running is not killed by the fork (2026-12-16)", async () => {
+  const cwd = workdir();
+  const { adapter, store, pool } = rig({ idleMs: 200, backgroundMs: 5_000 }, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE) });
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  try {
+    const opened = await serve(adapter, request(cwd, [user("dev server")]), { who: { session: PARENT } });
+    const pid = prompts().at(-1)!.pid;
+    const agySession = binding(store, `main\0${PARENT}`)!.agySessionId;
+    assert.ok(alive(pid));
+    const history = [user("dev server"), assistant(answer(opened.text))];
+    const forked = await serve(adapter, request(cwd, [...history, user("edited")]), { who: { session: FORK } });
+    assert.equal(forked.status, 200, forked.text);
+    assert.equal(prompts().at(-1)!.pid, pid, "the same process, not a reopened one");
+    assert.equal(binding(store, `main\0${FORK}`)!.agySessionId, agySession);
+    assert.equal(agyLog().filter((e) => e.method === "session/new" || e.method === "session/load" || e.method === "session/resume").length, 1, "agy's session was opened once");
+    assert.match(forked.outcome.note!, /continuing warm session/);
+    assert.equal(binding(store, `main\0${PARENT}`), undefined);
+    // Past the idle window the process is still the background command's, kept for the fork now.
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(alive(pid), true, "kept for the dev server it holds, under the fork's key");
+    assert.equal(pool.idleCount(), 1);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a fork keeps its parent's running workers: their report comes to the fork, which can stop them, and its worker tools start new ones under it (2026-12-16)", async () => {
+  const cwd = workdir();
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000 });
+  const { adapter, pool } = rig({ delegateWaitMs: 50 }, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE), workers: bridge });
+  // The parent's mod claims what agy delegates and keeps the worker running.
+  const claimed: string[] = [];
+  const mod = setInterval(() => {
+    for (const job of bridge.poll(PARENT).jobs) if (!claimed.includes(job.jobId) && bridge.claim(job.jobId, PARENT, { agentId: `ag_${job.jobId.slice(-4)}` }) === "claimed") claimed.push(job.jobId);
+  }, 15);
+  try {
+    const opened = await serve(adapter, request(cwd, [user("delegate worker")]), { who: { session: PARENT } });
+    const pid = prompts().at(-1)!.pid;
+    assert.equal(opened.status, 200, opened.text);
+    assert.equal(claimed.length, 1, "agy delegated one worker, which the parent's mod runs");
+    const [job] = claimed as [string];
+    assert.equal(bridge.hasInflight(PARENT), true);
+    const history = [user("delegate worker"), assistant(answer(opened.text))];
+    const forked = await serve(adapter, request(cwd, [...history, user("edited")]), { who: { session: FORK } });
+    assert.equal(forked.status, 200, forked.text);
+    assert.equal(prompts().at(-1)!.pid, pid, "the process whose worker tools the worker was started through");
+    // Still running, now the fork's: it can wait for it and stop it, and the parent's mod hears of the stop.
+    assert.equal(bridge.hasInflight(FORK), true);
+    assert.equal(bridge.stop(FORK, job).kind, "stopped");
+    assert.ok(bridge.poll(PARENT).cancelled.includes(job), "the mod that runs the worker is told to end it");
+    assert.equal(bridge.hasInflight(FORK), false);
+  } finally {
+    clearInterval(mod);
+    await pool.close();
+    bridge.close();
+  }
+});
+
+test("WorkerBridge.follow: a running worker's report goes to the fork, queued jobs and unseen reports move to it, and the worker tools of the process start new workers under it", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000 });
+  const life = new AbortController();
+  const mcp = await openWorkerMcp({ bridge, session: PARENT, cwd: "/work", delegateWaitMs: 50 });
+  try {
+    bridge.poll(PARENT);
+    const running = bridge.start(PARENT, { description: "Running", task: "r" }, life.signal);
+    assert.equal(bridge.claim(running.jobId, PARENT, { agentId: "ag-run" }), "claimed");
+    const queued = bridge.start(PARENT, { description: "Queued", task: "q" }, life.signal);
+    // A worker that finished before the fork, whose report agy was not given.
+    const done = bridge.start(PARENT, { description: "Done", task: "d" }, life.signal);
+    bridge.claim(done.jobId, PARENT, { agentId: "ag-done" });
+    bridge.complete(done.jobId, PARENT, { ok: true, status: "completed", text: "DONE-REPORT", agentId: "ag-done" });
+    assert.match(bridge.dueForSteer(PARENT)?.text ?? "", /DONE-REPORT/);
+
+    bridge.follow(PARENT, FORK);
+    mcp.retarget(FORK);
+    assert.equal(bridge.dueForSteer(PARENT), undefined, "nothing is left for the parent");
+    assert.match(bridge.dueForSteer(FORK)?.text ?? "", /DONE-REPORT/);
+    assert.deepEqual(bridge.poll(FORK).jobs.map((job) => job.jobId), [queued.jobId], "a job no mod claimed is the fork's mod's now");
+    assert.deepEqual(bridge.poll(PARENT).jobs, []);
+    assert.equal(bridge.hasInflight(FORK), true);
+
+    // The running worker still reports through the mod that runs it, under the parent's session; agy hears it as the fork's.
+    assert.equal(bridge.complete(running.jobId, PARENT, { ok: true, status: "completed", text: "RUNNING-REPORT", agentId: "ag-run" }), true);
+    assert.equal((await running.promise).text, "RUNNING-REPORT");
+    assert.match(bridge.dueForSteer(FORK)?.text ?? "", /RUNNING-REPORT/);
+    assert.equal(bridge.dueForSteer(PARENT), undefined);
+    // A later report of that agent too.
+    assert.equal(bridge.complete(running.jobId, PARENT, { ok: true, status: "completed", text: "LATER-REPORT", agentId: "ag-run" }, { followUp: 1 }), true);
+    assert.match(bridge.dueForSteer(FORK, new Set([running.jobId, done.jobId]))?.text ?? "", /LATER-REPORT/);
+
+    // The process's worker tools, retargeted, start workers under the fork.
+    const call = await fetch(mcp.config.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "delegate_worker", arguments: { description: "New", task: "n" } } }) });
+    assert.match(JSON.stringify(await call.json()), /status: running/);
+    assert.ok(bridge.poll(FORK).jobs.some((job) => job.description === "New"));
+    assert.equal(bridge.poll(PARENT).jobs.length, 0);
+    // The fork's session ending ends the workers it answers for, and the mod that runs one is told.
+    const stillRunning = bridge.start(PARENT, { description: "Another", task: "a" }, life.signal);
+    assert.equal(bridge.claim(stillRunning.jobId, PARENT), "claimed");
+    bridge.follow(PARENT, FORK);
+    assert.ok(bridge.endSession(FORK) >= 1);
+    assert.equal((await stillRunning.promise).status, "cancelled");
+    assert.ok(bridge.poll(PARENT).cancelled.includes(stillRunning.jobId));
+  } finally {
+    mcp.close();
+    bridge.close();
+  }
+});
+
+const done = (text: string, agentId?: string) => ({ ok: true, status: "completed" as const, text, ...(agentId ? { agentId } : {}) });
+
+test("WorkerBridge.follow moves jobs by id, not the session: the parent, reopened on an agy session of its own, keeps the worker it starts afterwards (2026-12-16)", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000 });
+  try {
+    bridge.poll(PARENT);
+    const before = bridge.start(PARENT, { description: "Before", task: "b" }, bridge.sessionSignal(PARENT));
+    assert.equal(bridge.claim(before.jobId, PARENT, { agentId: "ag-before" }), "claimed");
+    bridge.follow(PARENT, FORK);
+    // The person goes back to the parent; its fresh agy session delegates a worker.
+    const after = bridge.start(PARENT, { description: "After", task: "a" }, bridge.sessionSignal(PARENT));
+    assert.equal(bridge.claim(after.jobId, PARENT, { agentId: "ag-after" }), "claimed");
+    assert.deepEqual([bridge.hasInflight(PARENT), bridge.hasInflight(FORK)], [true, true]);
+    assert.equal(bridge.stop(PARENT, before.jobId).kind, "missing", "the parent's agy never asks for the fork's worker");
+    assert.equal(bridge.stop(FORK, after.jobId).kind, "missing", "nor the fork's for the parent's");
+    assert.deepEqual((await bridge.waitFor(FORK, [before.jobId, after.jobId], 0)).map((one) => one.kind), ["running", "missing"]);
+    assert.equal(bridge.complete(after.jobId, PARENT, done("AFTER-REPORT", "ag-after")), true);
+    assert.equal(bridge.complete(before.jobId, PARENT, done("BEFORE-REPORT", "ag-before")), true);
+    assert.match(bridge.dueForSteer(PARENT)?.text ?? "", /AFTER-REPORT/);
+    assert.doesNotMatch(bridge.dueForSteer(PARENT)?.text ?? "", /BEFORE-REPORT/);
+    assert.match(bridge.dueForSteer(FORK)?.text ?? "", /BEFORE-REPORT/);
+    assert.doesNotMatch(bridge.dueForSteer(FORK)?.text ?? "", /AFTER-REPORT/);
+    // Their later reports follow each its own job.
+    assert.equal(bridge.complete(after.jobId, PARENT, done("AFTER-LATER", "ag-after"), { followUp: 1 }), true);
+    assert.equal(bridge.complete(before.jobId, PARENT, done("BEFORE-LATER", "ag-before"), { followUp: 1 }), true);
+    assert.match(bridge.dueForSteer(PARENT, new Set([after.jobId]))?.text ?? "", /AFTER-LATER/);
+    assert.doesNotMatch(bridge.dueForSteer(PARENT, new Set([after.jobId]))?.text ?? "", /BEFORE-LATER/);
+    assert.match(bridge.dueForSteer(FORK, new Set([before.jobId]))?.text ?? "", /BEFORE-LATER/);
+  } finally {
+    bridge.close();
+  }
+});
+
+test("WorkerBridge.follow: ending the parent does not cancel the jobs the fork took over, ending the fork does, and the mod that runs one is told (2026-12-16)", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000 });
+  try {
+    bridge.poll(PARENT);
+    const queued = bridge.start(PARENT, { description: "Queued", task: "q" }, bridge.sessionSignal(PARENT));
+    const running = bridge.start(PARENT, { description: "Running", task: "r" }, bridge.sessionSignal(PARENT));
+    assert.equal(bridge.claim(running.jobId, PARENT), "claimed");
+    bridge.follow(PARENT, FORK);
+    assert.equal(bridge.endSession(PARENT), 0, "nothing the parent still answers for");
+    assert.deepEqual(bridge.poll(FORK).jobs.map((job) => job.jobId), [queued.jobId], "the queued job is alive and the fork's mod offers it");
+    assert.deepEqual([bridge.hasInflight(FORK), bridge.hasInflight(PARENT)], [true, false]);
+    assert.equal(bridge.claim(queued.jobId, FORK), "claimed");
+    assert.equal(bridge.endSession(FORK), 2);
+    assert.equal((await queued.promise).status, "cancelled");
+    assert.equal((await running.promise).status, "cancelled");
+    assert.ok(bridge.poll(FORK).cancelled.includes(queued.jobId), "the mod that holds the queued job is told");
+    assert.ok(bridge.poll(PARENT).cancelled.includes(running.jobId), "the mod that runs the running one is told");
+  } finally {
+    bridge.close();
+  }
+});
+
+test("WorkerBridge.follow: a report submitted under the parent but never given to agy is offered and steered to the fork again (2026-12-16)", () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000 });
+  try {
+    bridge.poll(PARENT);
+    const job = bridge.start(PARENT, { description: "Report", task: "r" }, bridge.sessionSignal(PARENT));
+    bridge.claim(job.jobId, PARENT, { agentId: "ag-r" });
+    bridge.complete(job.jobId, PARENT, done("KEPT-REPORT", "ag-r"));
+    assert.match(bridge.poll(PARENT).deliver?.text ?? "", /KEPT-REPORT/);
+    // The engine held the notification, then a request carried it to a model: no longer the mod's to offer under the parent.
+    assert.equal(bridge.queued(PARENT, [job.jobId]), 1);
+    assert.equal(bridge.submitted(PARENT, [job.jobId]), 1);
+    assert.equal(bridge.poll(PARENT).deliver, undefined);
+    assert.equal(bridge.dueForSteer(PARENT), undefined);
+    bridge.follow(PARENT, FORK);
+    assert.match(bridge.poll(FORK).deliver?.text ?? "", /KEPT-REPORT/, "offered to the fork's mod");
+    assert.match(bridge.dueForSteer(FORK)?.text ?? "", /KEPT-REPORT/, "and steered into the fork's running turn");
+    // What the parent's mod held or submitted for it no longer names anything.
+    assert.equal(bridge.queued(PARENT, [job.jobId]), 0);
+    assert.equal(bridge.submitted(PARENT, [job.jobId]), 0);
+  } finally {
+    bridge.close();
+  }
+});
+
+test("WorkerBridge.follow: a worker that ends after the handoff leaves its later reports to the fork, and the fork's end drops them and refuses the rest (2026-12-16)", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000 });
+  try {
+    bridge.poll(PARENT);
+    const job = bridge.start(PARENT, { description: "Late", task: "l" }, bridge.sessionSignal(PARENT));
+    bridge.claim(job.jobId, PARENT, { agentId: "ag-late" });
+    bridge.follow(PARENT, FORK);
+    assert.equal(bridge.complete(job.jobId, PARENT, done("FIRST", "ag-late")), true);
+    assert.equal(bridge.complete(job.jobId, PARENT, done("SECOND", "ag-late"), { followUp: 1 }), true);
+    const due = bridge.dueForSteer(FORK)?.text ?? "";
+    assert.match(due, /FIRST/);
+    assert.match(due, /SECOND/);
+    assert.equal(bridge.dueForSteer(PARENT), undefined);
+    assert.equal(bridge.endSession(FORK), 0);
+    assert.equal(bridge.dueForSteer(FORK), undefined, "the fork's pending reports are gone with it");
+    assert.equal(bridge.complete(job.jobId, PARENT, done("THIRD", "ag-late"), { followUp: 2 }), false, "a later report queued for the ended fork is refused");
+    assert.equal(bridge.dueForSteer(FORK), undefined);
+    assert.equal(bridge.dueForSteer(PARENT), undefined);
+  } finally {
+    bridge.close();
+  }
+});
+
+test("WorkerBridge.follow: a Claude Code Agent the fork inherited is stopped by the capability of the mod that dispatches the stop, the parent's, not the fork's (2026-12-16)", () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000 });
+  const caps = [MOD_CAP_STOP_AGENTS];
+  const poll = (session: string, announce: boolean) => bridge.poll(session, [], new Map(), new Map(), undefined, announce ? caps : []);
+  try {
+    bridge.noteLaunch(PARENT, "toolu_agyw_aaaa", "wk_aaaaaaaaaaaaaaaa", "Inherited");
+    bridge.noteLaunchAgent("toolu_agyw_aaaa", "aInherit0000001");
+    poll(PARENT, true);
+    poll(FORK, false);
+    bridge.follow(PARENT, FORK);
+    assert.equal(bridge.stop(PARENT, "wk_aaaaaaaaaaaaaaaa").kind, "missing", "no longer the parent's to ask");
+    assert.deepEqual(bridge.stop(FORK, "wk_aaaaaaaaaaaaaaaa"), { kind: "requested", named: true }, "the parent's mod can end it, though the fork's cannot");
+    assert.deepEqual(poll(PARENT, true).stopAgents, ["aInherit0000001"], "the mod that runs the agent is asked");
+    assert.equal(poll(FORK, false).stopAgents, undefined);
+    assert.equal(bridge.stopOutcome(PARENT, "aInherit0000001", true), "stopped");
+    assert.equal(bridge.launchedWorker(FORK, { toolUseId: "toolu_agyw_aaaa", noteId: "n1" })?.stopped, true, "its reports are the fork's, and dropped");
+    assert.deepEqual(bridge.launchedWorker(PARENT, { toolUseId: "toolu_agyw_aaaa", noteId: "n2" }), { jobId: "wk_aaaaaaaaaaaaaaaa", description: "Inherited", stopped: true, elsewhere: true }, "the launching session's notification of it is read too, as the fork's, and dropped as a stopped worker's");
+    // The other way round: the fork's mod can, the parent's cannot: nothing is asked.
+    bridge.noteLaunch(PARENT, "toolu_agyw_bbbb", "wk_bbbbbbbbbbbbbbbb", "Inherited too");
+    bridge.noteLaunchAgent("toolu_agyw_bbbb", "aInherit0000002");
+    bridge.follow(PARENT, FORK);
+    poll(PARENT, false);
+    poll(FORK, true);
+    assert.deepEqual(bridge.stop(FORK, "wk_bbbbbbbbbbbbbbbb"), { kind: "unsupported" });
+  } finally {
+    bridge.close();
+  }
+});
+
+test("WorkerBridge.follow: a Claude Code Agent the fork inherited reports in the launching session: its notification teaches the agent id, and its report is kept for the fork, once (2026-12-16)", () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000 });
+  const poll = (session: string) => bridge.poll(session, [], new Map(), new Map(), undefined, [MOD_CAP_STOP_AGENTS]);
+  const ids = { toolUseId: "toolu_agyw_cccc", taskId: "aMissing0000001" };
+  try {
+    // Claude Code's launch result never named the agent (a compaction took it), then a fork took the agy session over.
+    bridge.noteLaunch(PARENT, "toolu_agyw_cccc", "wk_cccccccccccccccc", "Inherited report");
+    bridge.follow(PARENT, FORK);
+    poll(PARENT);
+    // A waiting notice carries no report: nothing is kept, the agent id is still learned.
+    assert.deepEqual(bridge.launchedWorker(PARENT, { ...ids, noteId: "n0" }), { jobId: "wk_cccccccccccccccc", description: "Inherited report", elsewhere: true });
+    assert.equal(bridge.dueForSteer(FORK), undefined);
+    // Its finished report arrives in the launching session, where its Claude Code ran the agent.
+    const report = { status: "completed", text: "INHERITED-REPORT" };
+    assert.equal(bridge.launchedWorker(PARENT, { ...ids, noteId: "n1", report })?.elsewhere, true);
+    assert.match(bridge.dueForSteer(FORK)?.text ?? "", /^Worker 'Inherited report' finished \(completed\): INHERITED-REPORT$/);
+    assert.equal(bridge.dueForSteer(PARENT), undefined, "not the launching session's agy's");
+    // The same notification again (a retried request) is not kept twice.
+    bridge.launchedWorker(PARENT, { ...ids, noteId: "n1", report });
+    assert.deepEqual(bridge.dueForSteer(FORK)?.jobs, ["wk_cccccccccccccccc"]);
+    // The agent id it supplied is what a stop now names.
+    assert.deepEqual(bridge.stop(FORK, "wk_cccccccccccccccc"), { kind: "requested", named: true });
+    assert.deepEqual(poll(PARENT).stopAgents, ["aMissing0000001"]);
+    // The fork's own session reads its notification as before, and tells it.
+    assert.equal(bridge.launchedWorker(FORK, { ...ids, noteId: "n2" })?.elsewhere, undefined);
+    // Another session's notification is nobody's.
+    assert.equal(bridge.launchedWorker(OLDER, { ...ids, noteId: "n3" }), undefined);
+  } finally {
+    bridge.close();
+  }
+});
+
+test("a Claude Code Agent the fork inherited ends in the launching session: its notification there is kept for the fork's agy, and that session's agy is not run (2026-12-16)", async () => {
+  const cwd = workdir();
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000 });
+  const { adapter, store, pool } = rig({}, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE), workers: bridge });
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session: PARENT } });
+    const history = [user("hello"), assistant(answer(opened.text))];
+    bridge.noteLaunch(PARENT, "toolu_agyw_aaaa", "wk_aaaaaaaaaaaaaaaa", "Inherited");
+    const forked = await serve(adapter, request(cwd, [...history, user("edited")]), { who: { session: FORK } });
+    assert.equal(forked.status, 200, forked.text);
+    const before = prompts().length;
+    const notice = "<task-notification>\n<task-id>aInherit0000001</task-id>\n<tool-use-id>toolu_agyw_aaaa</tool-use-id>\n<status>completed</status>\n<summary>Inherited done</summary>\n<result>INHERITED-REPORT</result>\n</task-notification>";
+    const woke = await serve(adapter, request(cwd, [...history, { role: "system", content: [{ type: "text", text: notice }] }]), { who: { session: PARENT } });
+    assert.equal(woke.status, 200, woke.text);
+    assert.equal(prompts().length, before, "agy is not run for the launching session");
+    assert.equal(binding(store, `main\0${PARENT}`), undefined, "and it holds no agy session of its own");
+    assert.match(bridge.dueForSteer(FORK)?.text ?? "", /Worker 'Inherited' finished \(completed\): INHERITED-REPORT/);
+    // The fork's mod is offered it as a notification turn, as any report agy has not been given.
+    assert.match(bridge.poll(FORK).deliver?.text ?? "", /INHERITED-REPORT/);
+    assert.equal(bridge.poll(PARENT).deliver, undefined);
+  } finally {
+    await pool.close();
+    bridge.close();
+  }
+});
+
+test("WorkerBridge.stop: a stop of an inherited Claude Code Agent is requested only while the launching session's mod polls; otherwise agy is told it could not be delivered, and nothing is left to lapse (2026-12-16)", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000, modAliveMs: 80 });
+  const poll = (session: string) => bridge.poll(session, [], new Map(), new Map(), undefined, [MOD_CAP_STOP_AGENTS]);
+  try {
+    bridge.noteLaunch(PARENT, "toolu_agyw_aaaa", "wk_aaaaaaaaaaaaaaaa", "Inherited");
+    bridge.noteLaunchAgent("toolu_agyw_aaaa", "aInherit0000001");
+    poll(PARENT);
+    bridge.follow(PARENT, FORK);
+    poll(FORK);
+    // The person went on in the fork: the launching session goes idle and polls no more.
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(bridge.modAlive(PARENT), false);
+    const lost = bridge.stop(FORK, "wk_aaaaaaaaaaaaaaaa");
+    assert.deepEqual(lost, { kind: "unreachable" });
+    assert.match(formatStop("wk_aaaaaaaaaaaaaaaa", lost), /^wk_aaaaaaaaaaaaaaaa: not stopped, and the stop could not be delivered\..*still come to you\.$/);
+    // Nothing was asked: when the launching session polls again it is not told to end the agent.
+    assert.equal(poll(PARENT).stopAgents, undefined);
+    // Polling again, the request goes to it and is honest as before.
+    assert.deepEqual(bridge.stop(FORK, "wk_aaaaaaaaaaaaaaaa"), { kind: "requested", named: true });
+    assert.deepEqual(poll(PARENT).stopAgents, ["aInherit0000001"]);
+    // A worker the session launched itself, never handed over, is asked as before whatever its mod does.
+    bridge.noteLaunch(FORK, "toolu_agyw_bbbb", "wk_bbbbbbbbbbbbbbbb", "Own");
+    bridge.noteLaunchAgent("toolu_agyw_bbbb", "aOwn0000000001");
+    await new Promise((r) => setTimeout(r, 120));
+    poll(FORK);
+    assert.deepEqual(bridge.stop(FORK, "wk_bbbbbbbbbbbbbbbb"), { kind: "requested", named: true });
+  } finally {
+    bridge.close();
+  }
+});
+
+test("WorkerBridge.follow has no hop limit: forks of forks carry the jobs, reports and the end to the latest fork (2026-12-16)", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000 });
+  const chain = [PARENT, FORK, OLDER, "87bd9c9b-ba2b-4557-ac39-98aa0a210d1a"];
+  const last = chain.at(-1)!;
+  try {
+    bridge.poll(PARENT);
+    const running = bridge.start(PARENT, { description: "Running", task: "r" }, bridge.sessionSignal(PARENT));
+    bridge.claim(running.jobId, PARENT, { agentId: "ag-run" });
+    const queued = bridge.start(PARENT, { description: "Queued", task: "q" }, bridge.sessionSignal(PARENT));
+    for (let i = 1; i < chain.length; i++) bridge.follow(chain[i - 1]!, chain[i]!);
+    assert.deepEqual(chain.map((session) => bridge.hasInflight(session)), [false, false, false, true]);
+    assert.deepEqual(bridge.poll(last).jobs.map((job) => job.jobId), [queued.jobId]);
+    assert.equal(bridge.complete(running.jobId, PARENT, done("CHAIN-REPORT", "ag-run")), true);
+    assert.match(bridge.dueForSteer(last)?.text ?? "", /CHAIN-REPORT/);
+    for (const session of chain.slice(0, -1)) assert.equal(bridge.dueForSteer(session), undefined);
+    for (const session of chain.slice(0, -1)) assert.equal(bridge.endSession(session), 0);
+    assert.equal(bridge.endSession(last), 1);
+    assert.equal((await queued.promise).status, "cancelled");
+  } finally {
+    bridge.close();
+  }
+});
+
+test("WorkerBridge.follow survives a router restart: the fork still owns what it took over (2026-12-16)", async () => {
+  const file = path.join(root, `workers-${++counter}.json`);
+  const first = new WorkerBridge({ file });
+  first.poll(PARENT);
+  const running = first.start(PARENT, { description: "Running", task: "r" }, first.sessionSignal(PARENT));
+  first.claim(running.jobId, PARENT, { agentId: "ag-run" });
+  first.follow(PARENT, FORK);
+  first.close();
+  const second = new WorkerBridge({ file });
+  try {
+    assert.deepEqual([second.hasInflight(FORK), second.hasInflight(PARENT)], [true, false]);
+    assert.equal(second.complete(running.jobId, PARENT, done("RESTORED", "ag-run")), true);
+    assert.match(second.dueForSteer(FORK)?.text ?? "", /RESTORED/);
+    assert.equal(second.dueForSteer(PARENT), undefined);
+  } finally {
+    second.close();
+  }
+});
+
+test("a session begun by a clear does not take over the session it came from: it starts fresh, the other keeps its record", async () => {
+  const cwd = workdir();
+  const { adapter, store, pool } = rig({}, undefined, { claudeHome: forkHome(FORK, [{ id: PARENT, via: "clear" }, { id: PARENT, via: "launch", started: FORK }]) });
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session: PARENT } });
+    const one = info(opened.text);
+    const fresh = await serve(adapter, request(cwd, [user("something new")]), { who: { session: FORK } });
+    assert.equal(fresh.status, 200, fresh.text);
+    assert.notEqual(info(fresh.text).sessionId, one.sessionId);
+    assert.equal(info(fresh.text).opened, "new");
+    assert.equal(binding(store, `main\0${PARENT}`)?.agySessionId, one.sessionId);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a fork whose parent's turn still holds the conversation starts a fresh agy session and leaves the parent untouched", async () => {
+  const cwd = workdir();
+  const file = path.join(root, `log-${++counter}.log`);
+  const logger = new Logger(file, 1e6, 1, false);
+  const { adapter, store, pool } = rig({ settleMs: 200, sendNowMs: 100 }, undefined, { claudeHome: forkHome(FORK, FORK_LINEAGE), log: logger });
+  try {
+    const opened = await serve(adapter, request(cwd, [user("hello")]), { who: { session: PARENT } });
+    const one = info(opened.text);
+    const before = binding(store, `main\0${PARENT}`);
+    // A turn of the parent holds its lock past the short wait.
+    const held = await pool.lock(conversationKey("agy", `main\0${PARENT}`), new AbortController().signal, 0);
+    try {
+      const forked = await serve(adapter, request(cwd, [user("hello"), assistant(answer(opened.text)), user("edited")]), { who: { session: FORK } });
+      assert.equal(forked.status, 200, forked.text);
+      assert.notEqual(info(forked.text).sessionId, one.sessionId);
+      assert.equal(info(forked.text).replay, true);
+    } finally {
+      held.release();
+    }
+    assert.deepEqual(binding(store, `main\0${PARENT}`), before, "the parent's record is untouched");
+    assert.notEqual(binding(store, `main\0${FORK}`)?.agySessionId, one.sessionId);
+    assert.match(await logged(file, logger), new RegExp(`Claude Code session ${FORK} forked from ${PARENT}, whose agy turn is still running; it starts a fresh agy session`));
+  } finally {
+    await pool.close();
   }
 });
 

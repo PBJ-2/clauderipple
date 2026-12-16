@@ -355,6 +355,41 @@ export class AgyPool {
     session.kill();
   }
 
+  /**
+   * The conversation's warm process goes to the conversation that took over its agy session (a fork):
+   * the process is the same agy, so the commands it left running in the background (a dev server, kept
+   * until `backgroundUntil`) and its workers go on, and the fork's turn finds it warm. Undefined, and
+   * nothing changed, when there is none to hand over: no live process, one serving a turn, or one the
+   * target conversation already has.
+   */
+  rekey(from: string, to: string): AgySession | undefined {
+    const session = this.lives.get(from);
+    if (!session || from === to || this.lives.has(to) || this.busy.has(session) || !session.alive || this.closed) return undefined;
+    clearTimeout(this.idle.get(from));
+    this.idle.delete(from);
+    this.lives.delete(from);
+    this.lives.set(to, session);
+    const delay = Math.max(this.timings.idleMs, session.backgroundUntil - Date.now());
+    this.idle.set(to, setTimeout(() => this.expire(to, session), delay).unref());
+    while (this.idle.size > this.timings.maxIdle) this.expire(this.evictable());
+    return session;
+  }
+
+  /**
+   * The conversation's warm process leaves it and is closed (its agy session stays resumable): its
+   * record moved to another conversation (a fork) and `rekey` could not hand the process over (one
+   * still serving a turn). Closed when that turn ends.
+   */
+  async retire(key: string): Promise<void> {
+    const session = this.lives.get(key);
+    clearTimeout(this.idle.get(key));
+    this.idle.delete(key);
+    if (!session) return;
+    this.lives.delete(key);
+    if (this.busy.has(session)) return;
+    await session.close().catch((error: Error) => this.warn(`Antigravity agent: closing a session failed: ${error.message}`));
+  }
+
   private expire(key: string, expected?: AgySession): void {
     const session = this.lives.get(key);
     clearTimeout(this.idle.get(key));

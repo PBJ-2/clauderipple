@@ -2981,6 +2981,54 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   read-only home) leaves the old digest on disk, so that turn replays into a fresh session instead, the
   key is marked unusable in memory (never continued again by this process) and the router logs it. A
   continued session whose claim fails right before the prompt is not prompted (503, unwritten).
+  **A fork continues its parent's agy session (2026-12-16).** When the person edits a stopped or earlier
+  message and resends it, the Claude app goes on under a *new* session id, so the key had no record and
+  the conversation replayed into a fresh agy session (incident 2026-12-16: parent `0370d64b…` bound to
+  agy `44ba0bbb…`, fork `cdede7db…` got a new agy session `e899ed2e…`). Owner: a fork after an edit is
+  the same conversation to the person. Source: the fork's own transcript
+  (`~/.claude/projects/<folder>/<new id>.jsonl`) carries near its head (row 6, before the first
+  request's rows) `{"type":"derived-from","v":1,"sessionId":<new id>,"sessions":[…]}`, entries
+  `{"type":"claude_code_session","id","via"}` with inherited lineage (`clear`, `compact`, `launch` with
+  `started`, and `fork`); a fork of a fork lists both forks, older first (observed across the local
+  transcripts 2026-12-16). `forkParent` (transcript.ts) reads the first 64 KiB only: the last `fork` or
+  `clear` entry naming another session decides — `fork` gives the parent, `clear` (also a fork then
+  cleared) gives none; `launch` entries are ignored. On a main-session turn (never a compaction or a
+  worker) whose key has no record, under the parent's lock (a cut turn still settling is waited for up
+  to `settleMs + sendNowMs`; a parent turn waiting on a card is not), a parent record with the same cwd is
+  **moved** to the new key (`BindingStore.move`, one write; never copied, so two Claude Code
+  conversations never steer one agy session). The moved record is rewritten (`forkedRecord`): the `cut`
+  and `interrupted` marks go, so the fork's turn is never read as Claude Code's "send now" (an edit that
+  begins with the stopped words would hand agy only the appended words), a resume or a message after a
+  stop; and every pending item whose card or message the fork's history does not hold goes
+  (`steerPending` entries, `relayOpen` stored results, `question`, `planWrite`), so nothing the edit
+  withdrew reaches agy. A steer's words are looked for only in the person's own earlier words (their
+  messages and the words of Claude Code's mid-turn notes: `forkHistory`), never in an assistant reply or
+  a tool result, which may quote anything. The turn then goes the rewind path (`continuation`): "The
+  person went back to an earlier point …, right after …", and, when the parent's last turn was a turn the
+  person stopped or that was cut (its `interrupted` mark, kept as `Binding.cutBefore` across the fork's
+  rewrite; not an interrupted in-session compaction, which also leaves the digest cleared),
+  "Your last turn was stopped or cut off before it finished and is withdrawn too, with
+  the message it answered. What it already did stays as it is …", then the edited message in full.
+  The parent's warm process is **handed over** to the fork (`AgyPool.rekey`; the commands it left
+  running, kept until `backgroundUntil`, go on and the turn continues it warm); one still serving a
+  turn is closed when that turn ends (`retire`). Its worker MCP is retargeted to the fork
+  (`WorkerMcpHandle.retarget`) and the bridge follows (`WorkerBridge.follow`), job by job, as things stand
+  at that moment (each job has an `owner`, persisted; there is no session-level route, so the parent,
+  reopened on an agy session of its own, keeps the workers it starts afterwards, and chained forks carry
+  a job to the latest fork with no hop limit): unseen reports (their queued and submitted marks reset,
+  so they are offered and steered to the fork again), kept wait results, the finished and launched
+  workers (their later reports and stops) and the unfinished jobs move to the fork. A queued (unclaimed)
+  job moves to the fork's mod and takes the fork's lifetime; a running one stays with the mod that
+  claimed it (its session id is what that mod says, and it runs in the parent's Claude process; its
+  claim, progress and complete calls are unchanged), but its report, agy's waits and stops for it, and
+  its end through the fork's `endSession` belong to the fork, and the parent's end does not cancel them.
+  An inherited Claude Code `Agent` is stopped by the capability of the mod that launched it (the
+  parent's), not the fork's. Limits: a worker launched as a Claude Code `Agent`
+  call reports to the parent's Claude session as a `<task-notification>`, which the fork never receives
+  there; a parent session that ends still cancels its workers. Log:
+  `Claude Code session <new> forked from <parent>; continuing <parent>'s agy session <id>`; a parent
+  with no record, another folder, or a running turn leaves the fork a fresh session, said in one line.
+  The parent, if the person goes back to it, then has no record and starts fresh.
 - **Process and session.** One `agy acp` per live conversation, spawned in the session's cwd, in its own
   process group, with the delegate's deny-list environment (`agyEnvironment`: no `ANTHROPIC_*`,
   `OPENAI_*`, `GEMINI_*`, `CLAUDERIPPLE_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`…, no proxy

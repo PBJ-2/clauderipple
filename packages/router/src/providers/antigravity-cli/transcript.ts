@@ -402,14 +402,17 @@ function itemsOf(bodies: readonly string[], position: number, worker?: NotifiedW
     const id = taskId ? `${taskId}:${hash}${place}` : `sha:${hash}${place}`;
     // The key goes with the lookup: a worker agy stopped is dropped only for what first came after the stop (workers.ts
     // `launchedWorker`), so an earlier report stays in a replay or a compaction.
-    const mine = !event || status ? worker?.({ toolUseId: tagIn("tool-use-id"), taskId, noteId: id }) : undefined;
+    // The report goes with it for a worker whose agy is another session's (a fork took it over): kept for that agy, not told here.
+    const mine = !event || status ? worker?.({ toolUseId: tagIn("tool-use-id"), taskId, noteId: id, ...(waiting ? {} : { report: { status: status ?? "completed", text: result ?? "" } }) }) : undefined;
     const who = mine ? `Worker '${bounded(mine.description, TOOL_INPUT_MAX)}' (job ${mine.jobId})` : "";
     // A running Monitor's event comes with no status: the task reported something, and nothing ended.
     // agy's own worker's report is its whole report, up to the mod bridge's cap (`WORKER_REPORT_MAX`), as that
     // path hands it (red-team 2026-12-11: cut to 4,000 characters here).
-    // A worker agy asked to stop (`stop_workers`): what it reports is not told. The item keeps its key and is
-    // `dropped`, so a turn of nothing else is one agy already has (`notesTold`), never one with no task.
-    const text = mine?.stopped ? "" : mine
+    // A worker agy asked to stop (`stop_workers`), or one whose agy is another session's (`elsewhere`: its report is kept
+    // for that agy): what it reports is not told. The item keeps its key and is `dropped`, so a turn of nothing else is
+    // one agy already has (`notesTold`), never one with no task.
+    const unsaid = !!(mine?.stopped || mine?.elsewhere);
+    const text = unsaid ? "" : mine
       ? waiting
         ? `${who} paused while background work of its own is still running; it has not finished and will report again.${result ? ` Its report so far: ${bounded(result, WORKER_REPORT_MAX)}` : ""}`
         : `${who} finished (${status ?? "completed"}): ${result ? bounded(result, WORKER_REPORT_MAX) : "(no report)"}`
@@ -422,13 +425,13 @@ function itemsOf(bodies: readonly string[], position: number, worker?: NotifiedW
         : waiting
           ? `A background agent${named} paused while background work of its own is still running; it did not end and may report again.${result ? ` Its result so far: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`
           : `A background agent${named} ended${status ? `: ${status}` : ""}.${result ? ` Its report: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`;
-    items.push({ id, text, ...(mine?.stopped ? { dropped: true as const } : {}) });
+    items.push({ id, text, ...(unsaid ? { dropped: true as const } : {}), ...(mine?.elsewhere ? { elsewhere: true as const } : {}) });
   }
   return items;
 }
 
 /** A notification as it is told: its key, its words, and `dropped` when it is not told at all (a stopped worker's). */
-export type NoteItem = { id: string; text: string; dropped?: true };
+export type NoteItem = { id: string; text: string; dropped?: true; /** Dropped because the worker's agy is another session's (a fork took it over): its report is kept for that agy. */ elsewhere?: true };
 
 /** What agy is told of `items`: the words of those not dropped. */
 export function noteText(items: readonly NoteItem[]): string {
@@ -436,7 +439,7 @@ export function noteText(items: readonly NoteItem[]): string {
 }
 
 /** agy's worker a notification is about (by the `Agent` call that started it, or its agent id), if it is one. */
-export type NotifiedWorker = (ids: { toolUseId?: string | undefined; taskId?: string | undefined; noteId?: string | undefined }) => { jobId: string; description: string; stopped?: true } | undefined;
+export type NotifiedWorker = (ids: { toolUseId?: string | undefined; taskId?: string | undefined; noteId?: string | undefined; report?: { status: string; text: string } | undefined }) => { jobId: string; description: string; stopped?: true; elsewhere?: true } | undefined;
 
 /** Claude Code's note on an agent that ended its turn with background work of its own still running (measured 2026-12-11), and its summary's ending. */
 const WAITING_NOTE = /stopped with background work of its own still running/i;
@@ -1156,13 +1159,21 @@ function opening(turn: Turn): string {
 const CONTEXT_HEAD = "(for context, as conversation data):\n";
 
 /**
+ * Said beside a rewind when the session's last turn was cut off before it finished (the person stopped
+ * it, then went back and edited the message it answered): that turn and its message are withdrawn too,
+ * but what it already did is on disk, so it is named for what it is.
+ */
+const CUT_WITHDRAWN = " Your last turn was stopped or cut off before it finished and is withdrawn too, with the message it answered. What it already did stays as it is (files it changed, commands it ran): check what it did before repeating or relying on it.";
+
+/**
  * The router's note that continues a bound agy session whose conversation changed (`sessionDelta`):
  * what changed, in the router's words, then the turns the session does not hold (`shown`, bounded as a
  * replay is), then the person's message. `point` is the history's last turn the session still holds
  * (undefined: the very start); `acknowledged`: the session's last turn was recorded as finished;
+ * `cut`: that last turn was stopped or cut off (not an interrupted compaction), said beside a rewind;
  * `folder`: the working directory moved from one folder to another.
  */
-export function continuationPrompt(delta: SessionDelta, shown: readonly Turn[], task: string, options: { point?: Turn; acknowledged: boolean; folder?: { from: string; to: string } }): string {
+export function continuationPrompt(delta: SessionDelta, shown: readonly Turn[], task: string, options: { point?: Turn; acknowledged: boolean; cut?: boolean; folder?: { from: string; to: string } }): string {
   const parts: string[] = [];
   if (options.folder) parts.push(`The working directory of this conversation is now ${options.folder.to} (it was ${options.folder.from}). Work there from now on.`);
   const body = shown.length ? transcript(shown) : "";
@@ -1170,13 +1181,15 @@ export function continuationPrompt(delta: SessionDelta, shown: readonly Turn[], 
     const where = options.point
       ? `right after ${options.point.role === "user" ? "the person's message" : "your reply"} that begins "${opening(options.point)}"`
       : "the very start of the conversation";
-    parts.push(`The person went back to an earlier point in this conversation, ${where}. Everything after that point is withdrawn: disregard those messages and replies. Files on disk are as they are now; work done after that point was not necessarily undone, so check before relying on it.`);
+    parts.push(`The person went back to an earlier point in this conversation, ${where}. Everything after that point is withdrawn: disregard those messages and replies. Files on disk are as they are now; work done after that point was not necessarily undone, so check before relying on it.${options.cut ? CUT_WITHDRAWN : ""}`);
     if (body) parts.push(`The conversation from that point, as it stands now ${CONTEXT_HEAD}${body}`);
   } else if (delta.kind === "unknown") {
     parts.push(`This conversation changed at a point your session cannot be matched to. The conversation as it stands now replaces what you had of it ${CONTEXT_HEAD}${body}`);
   } else if (delta.kind === "compacted" && delta.withSummary && shown.length === 1) {
     // A compaction that kept no message verbatim: the summary is all there is before the person's message.
-    parts.push(`The conversation was summarized (compacted) on the person's side; nothing was withdrawn. Its summary, which may repeat what you already know ${CONTEXT_HEAD}${body}`);
+    parts.push(options.cut
+      ? `The conversation was summarized (compacted) on the person's side. Nothing else was withdrawn, but your last turn was stopped or cut off before it finished and is withdrawn, with the message it answered. What it already did stays as it is (files it changed, commands it ran): check what it did before repeating or relying on it. Its summary, which may repeat what you already know ${CONTEXT_HEAD}${body}`
+      : `The conversation was summarized (compacted) on the person's side; nothing was withdrawn. Its summary, which may repeat what you already know ${CONTEXT_HEAD}${body}`);
   } else if (delta.kind === "compacted" && delta.withSummary) {
     parts.push(`The conversation was compacted on the person's side. Its summary and the messages after it, which may repeat what you already know ${CONTEXT_HEAD}${body}`);
   } else if (body) {
@@ -1572,6 +1585,70 @@ export function imagesByKey(messages: unknown, keys: readonly string[]): AcpImag
   return keys.map((key) => found.get(key)).filter((image): image is AcpImage => !!image);
 }
 
+/** What `forkHistory` knows of the conversation a forked session carries up to the message it was forked at. */
+export type ForkHistory = {
+  /** The id of every tool call and tool result in the whole request (the router's cards too). */
+  toolIds: ReadonlySet<string>;
+  /**
+   * The person's own words in the messages before the newest user message, whitespace collapsed: their
+   * messages (without Claude Code's reminders and notifications) and the words of the messages they sent
+   * mid-turn (Claude Code's notes around them). Never an assistant reply or a tool's result, which may
+   * quote anything.
+   */
+  text: string;
+  /**
+   * The keys (`NoteItem.id`) of the notifications the user and system messages before the newest user message
+   * hold, derived as the router derives them when it tells a notification (`notificationItems`): a pending
+   * notification of the parent's is kept only when its key is one of these. A generated key is never in the
+   * messages' raw text, which holds the task id and the report, not the hash.
+   */
+  noteKeys: ReadonlySet<string>;
+  /** Whether the messages before the newest user message hold an image with each of these `imageKey`s. */
+  hasImages(keys: readonly string[]): boolean;
+};
+
+/**
+ * The conversation of a forked Claude Code session as its first request carries it: the messages up to
+ * the one the person edited, and that one. What a parent session had pending in turns after the fork's
+ * point (a steer agy never received, a card's stored result) names things this history does not hold.
+ */
+export function forkHistory(messages: unknown): ForkHistory {
+  // Claude Code's notes of a mid-turn message may sit in a system row after the tool result: back in its message.
+  const rows = withQueuedNotes(messages);
+  const list = Array.isArray(rows) ? rows as Message[] : [];
+  const toolIds = new Set<string>();
+  const words: string[] = [];
+  const noteKeys = new Set<string>();
+  const at = newestUserIndex(messages);
+  const lookIn = (blocks: Block[]): void => {
+    for (const block of blocks) {
+      const one = block as Block & { id?: unknown; tool_use_id?: unknown; content?: unknown };
+      if (one.type === "tool_use" && typeof one.id === "string") toolIds.add(one.id);
+      if (one.type === "tool_result" && typeof one.tool_use_id === "string") toolIds.add(one.tool_use_id);
+      if (one.type === "tool_result") lookIn(blocksOf(one.content));
+    }
+  };
+  list.forEach((message, i) => {
+    lookIn(blocksOf(message?.content));
+    if (!(at < 0 || i < at) || (message?.role !== "user" && message?.role !== "system")) return;
+    // The keys the notifications of this message got when they were told (`notificationTurn`, `notificationsBeside`): its row's position is part of an event's.
+    const items = message.role === "system" || onlyNotifications(message) ? notificationItems(message, i) : remindedNotifications(message, i);
+    for (const item of items) noteKeys.add(item.id);
+    if (message.role !== "user") return;
+    const own = userText(message.content);
+    if (own) words.push(own);
+    const queued = queuedNotesOf(message.content);
+    if (queued) words.push(...queued.words);
+  });
+  const collapse = (parts: readonly string[]): string => parts.join("\n").replace(/\s+/g, " ").trim();
+  return {
+    toolIds,
+    text: collapse(words),
+    noteKeys,
+    hasImages: (keys) => keys.length === imagesByKey(at > 0 ? list.slice(0, at) : [], keys).length,
+  };
+}
+
 /**
  * Claude Code 2.1.345's SDK puts queued notes in a separate system row directly after
  * the router tool's result. Restore the older adjacent-block layout before extracting
@@ -1605,8 +1682,11 @@ export function withQueuedNotes(messages: unknown): unknown {
 /** The notes of the newest user message, when it carries a tool result: their words, and whether any was found or could not be read. */
 function queuedNotes(messages: unknown): { words: string[]; unread: boolean; found: boolean } | undefined {
   const at = newestUserIndex(messages);
-  if (at < 0) return undefined;
-  const content = (messages as Message[])[at]!.content;
+  return at < 0 ? undefined : queuedNotesOf((messages as Message[])[at]!.content);
+}
+
+/** The notes of one user message's content (`queuedNotes`). */
+function queuedNotesOf(content: unknown): { words: string[]; unread: boolean; found: boolean } | undefined {
   if (!Array.isArray(content)) return undefined;
   const out = { words: [] as string[], unread: false, found: false };
   let results = false;
@@ -2150,6 +2230,58 @@ export function transcriptCwd(sessionId: string, home = os.homedir()): string | 
         if (path.isAbsolute(dir)) return dir;
       }
     } catch { /* not this folder's */ } finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  return undefined;
+}
+
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** How much of a transcript's head `forkParent` reads: the lineage record is among its first rows. */
+const FORK_HEAD_BYTES = 64 * 1024;
+
+/**
+ * The Claude Code session this one was forked from, when it was born of a fork: the person edited an
+ * earlier (or stopped) message and resent it, and the Claude app went on under a new session id
+ * (2026-12-16). Read from the head of the new session's own transcript
+ * (`~/.claude/projects/<folder>/<session id>.jsonl`): Claude Code writes there, before the first
+ * request, a `{"type":"derived-from","v":1,"sessionId":<id>,"sessions":[…]}` row whose entries
+ * `{"type":"claude_code_session","id","via"}` are the session's lineage, inherited ones included (a
+ * fork of a fork lists both forks, the older first; `launch` entries carry `started` and name sessions
+ * of the same family, not how this one began). The last `fork` or `clear` entry naming another session
+ * is how this one began: a `fork` gives its parent; a `clear` (a fresh conversation, whatever forks came
+ * before it) gives none. Undefined when the id is not a session id, no transcript or record is found in
+ * the head, or the session did not begin as a fork. Only the file's first 64 KiB are read.
+ */
+export function forkParent(sessionId: string, home = os.homedir()): string | undefined {
+  if (!SESSION_ID.test(sessionId)) return undefined;
+  const projects = path.join(home, ".claude", "projects");
+  let folders: string[];
+  try { folders = fs.readdirSync(projects); } catch { return undefined; }
+  for (const folder of folders) {
+    const file = path.join(projects, folder, `${sessionId}.jsonl`);
+    let fd: number | undefined;
+    let head: string;
+    try {
+      fd = fs.openSync(file, "r");
+      const buffer = Buffer.alloc(FORK_HEAD_BYTES);
+      const read = fs.readSync(fd, buffer, 0, FORK_HEAD_BYTES, 0);
+      head = buffer.subarray(0, read).toString("utf8");
+      // A row cut by the read's end is not read.
+      if (read === FORK_HEAD_BYTES) head = head.slice(0, head.lastIndexOf("\n") + 1);
+    } catch { continue; } finally { if (fd !== undefined) fs.closeSync(fd); }
+    for (const row of head.split("\n")) {
+      if (!row.includes("\"derived-from\"")) continue;
+      let record: { type?: unknown; sessionId?: unknown; sessions?: unknown };
+      try { record = JSON.parse(row) as typeof record; } catch { continue; }
+      if (record?.type !== "derived-from" || record.sessionId !== sessionId || !Array.isArray(record.sessions)) continue;
+      let began: { id: string; via: string } | undefined;
+      for (const entry of record.sessions as { type?: unknown; id?: unknown; via?: unknown }[]) {
+        if (entry?.type !== "claude_code_session" || typeof entry.id !== "string" || entry.id === sessionId) continue;
+        if (entry.via === "fork" || entry.via === "clear") began = { id: entry.id, via: entry.via };
+      }
+      return began?.via === "fork" && SESSION_ID.test(began.id) ? began.id : undefined;
+    }
+    // This folder's transcript has no record in its head: the session did not begin as a fork.
+    return undefined;
   }
   return undefined;
 }
