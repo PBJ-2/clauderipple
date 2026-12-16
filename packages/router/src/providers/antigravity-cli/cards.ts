@@ -610,25 +610,43 @@ export function planReply(messages: unknown): { exitId: string; result: { text: 
 export const PERMISSION_MODES: ReadonlySet<string> = new Set(["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"]);
 
 /** How strict each of agy's modes is: a failed switch to a stricter one stops agy's turn (`modeNotChanged`). */
-export const MODE_STRICTNESS = { auto: 0, "accept-edits": 1, default: 2, plan: 3 } as const;
+export const MODE_STRICTNESS = { unsandboxed: 0, auto: 1, "accept-edits": 2, default: 3, plan: 4 } as const;
 
 /** What the person reads when agy's mode could not be changed to the stricter one their Claude Code mode asks for: agy's turn was stopped. */
 export function modeNotChanged(mode: keyof typeof MODE_STRICTNESS): string {
-  const name = mode === "plan" ? "plan mode" : mode === "default" ? "its mode that asks before edits and commands" : mode === "accept-edits" ? "its mode that asks before commands" : "auto mode";
+  const name = mode === "plan" ? "plan mode" : mode === "default" ? "its mode that asks before edits and commands" : mode === "accept-edits" ? "its mode that asks before commands" : mode === "unsandboxed" ? "its mode without the terminal sandbox" : "auto mode";
   return `Antigravity could not be switched into ${name} to match your Claude Code permission mode, so its turn was stopped before it did anything more. Send your message again to continue.`;
 }
 
 /**
  * agy's mode for the person's Claude Code permission mode outside plan mode, where Claude Code's card
- * can ask them. `bypassPermissions` and `auto` approve (agy's `auto`); `acceptEdits` asks before commands; `default`
+ * can ask them. `bypassPermissions` approves everything with agy's terminal sandbox off (`unsandboxed`,
+ * owner 2026-12-16: Claude Code in that mode has no such limit); `auto` approves (agy's `auto`, sandboxed);
+ * `acceptEdits` asks before commands; `default`
  * asks before edits and commands, and so does `dontAsk`, whose asks are denied (`deniesAsks`). Anything
  * else, and no word from the mod, fails closed in `default`: agy asks, never approves on its own (audit
  * 2026-12-11: no word ran in `auto`, so a Model Links route the mod did not report for, and `dontAsk`,
  * approved everything).
  */
-export function agyModeFor(permissionMode: string | undefined): "auto" | "default" | "accept-edits" {
-  if (permissionMode === "bypassPermissions" || permissionMode === "auto") return "auto";
+export function agyModeFor(permissionMode: string | undefined): "unsandboxed" | "auto" | "default" | "accept-edits" {
+  if (permissionMode === "bypassPermissions") return "unsandboxed";
+  if (permissionMode === "auto") return "auto";
   return permissionMode === "acceptEdits" ? "accept-edits" : "default";
+}
+
+/**
+ * agy's mode outside plan mode: where a card can ask (`asks`), the person's (`agyModeFor`); for a turn no
+ * card can ask on, `auto` as before. `unsandboxed` only for a main session whose mod reported
+ * `bypassPermissions` for this very request (`bypassReported`): a `bypassPermissions` remembered from an
+ * earlier report is taken as `auto`, agy's sandboxed `auto` that bypass ran in before 2026-12-16 (security
+ * round 2026-12-16: a stale report must never turn the sandbox off). A worker's turn carries no mode of
+ * its own (the proxy hands the mod's report to main-session turns only), so it stays sandboxed.
+ */
+export function ordinaryAgyMode(permissionMode: string | undefined, asks: boolean, worker: boolean, bypassReported: boolean): "unsandboxed" | "auto" | "default" | "accept-edits" {
+  if (worker) return "auto";
+  const person = permissionMode === "bypassPermissions" && !bypassReported ? "auto" : permissionMode;
+  if (asks) return agyModeFor(person);
+  return person === "bypassPermissions" ? "unsandboxed" : "auto";
 }
 
 /** Whether the person's mode denies whatever would ask them (Claude Code's `dontAsk`): agy's asks are refused, no card goes out. */

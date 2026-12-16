@@ -113,6 +113,12 @@ function providerKey(cfg: object): string {
 
 /** How long Claude Code's title request waits for agy to name a session whose first turn is running. */
 const AGY_TITLE_WAIT_MS = 3_000;
+/**
+ * How long the mod's newest permission-mode report counts (`Proxy.bypassReported`): the mod reports before
+ * every agy request, and at least every 5 minutes on a model linked to agy (`modeReportDue`), so a newer
+ * report replaces it well within this; one older came before a report that never arrived.
+ */
+const MODE_REPORT_MS = 6 * 60_000;
 
 /** One text answer the router writes itself, streamed or buffered; the bytes written. */
 function writeLocalAnswer(res: http.ServerResponse, model: unknown, text: string, stream: boolean, stopReason = "end_turn"): number {
@@ -392,6 +398,8 @@ export class Proxy {
   private readonly permissionModes = new Map<string, { mode: string; at: number }>();
   /** Claude Code session id → the turn the mod said its next Antigravity agent request belongs to (`AgentRequest.turnId`); memory only. */
   private readonly modTurns = new Map<string, { turnId: string; at: number }>();
+  /** Claude Code session id → the mod's newest permission-mode report (`bypassReported`); memory only. */
+  private readonly modeReports = new Map<string, { mode: string | undefined; turnId: string | undefined; at: number }>();
   private readonly claudeAccounts: ClaudeAccountAuthPool;
   /** Each Claude subscription account's usage, for the admin status (never a token). */
   readonly claudeUsage: ClaudeUsage;
@@ -738,6 +746,22 @@ export class Proxy {
     };
     if (mode !== undefined) remember(this.permissionModes, { mode, at: Date.now() });
     if (turnId !== undefined) remember(this.modTurns, { turnId, at: Date.now() });
+    // Every report replaces the one waiting, a report that could not read the mode included: only the
+    // report just made can say the session is in bypass for the request it precedes (`bypassReported`).
+    remember(this.modeReports, { mode, turnId, at: Date.now() });
+  }
+
+  /**
+   * Whether the mod's newest report says `bypassPermissions`, names a turn, and is under `MODE_REPORT_MS`
+   * old. The only evidence that lets an agy turn run without its terminal sandbox (§4d-iii "Terminal
+   * sandbox", 2026-12-16): the remembered mode (`permissionModeOf`) may come from a report that could not
+   * read the mode, which the newest report then replaces. Not used up by a request: a side request
+   * (token count, title) or a step the mod does not report again (Model Links) must not turn a bypass
+   * turn's later requests sandboxed and restart agy (review round 2, owner's ruling 2026-12-16).
+   */
+  private bypassReported(session: string): boolean {
+    const report = this.modeReports.get(session);
+    return !!report && report.mode === "bypassPermissions" && report.turnId !== undefined && Date.now() - report.at < MODE_REPORT_MS;
   }
 
   /** The turn the mod reported for a session's request, in the last 10 minutes (it reports just before every request). */
@@ -2133,6 +2157,8 @@ export class Proxy {
                 ...(record.conversation ? { conversation: record.conversation } : {}),
                 ...(route.kind === "compaction" ? { compaction: true } : {}),
                 ...(record.session && !subagent && this.permissionModeOf(record.session) ? { permissionMode: this.permissionModeOf(record.session)! } : {}),
+                // Bypass counts only on the report made for this very request (never a worker's).
+                ...(record.session && !subagent && this.bypassReported(record.session) ? { bypassReported: true as const } : {}),
                 ...(record.session && !subagent && this.modTurnOf(record.session) ? { turnId: this.modTurnOf(record.session)! } : {}),
                 ...(record.session ? (() => {
                   // A session whose requests no longer carry the environment block (rewound to its start)

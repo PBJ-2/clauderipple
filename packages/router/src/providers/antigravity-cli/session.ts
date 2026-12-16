@@ -9,6 +9,7 @@
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { Readable, Writable } from "node:stream";
 import type { ContentBlock, PromptResponse, RequestPermissionRequest, SessionConfigOption, SessionNotification } from "@agentclientprotocol/sdk";
 import { VERSION } from "../../version.ts";
@@ -21,9 +22,44 @@ import { AGY_TURN_ENV } from "../../restart-wait.ts";
 /**
  * The modes the router puts agy in: `auto` for ordinary turns, `plan` in Claude Code's plan mode,
  * `default` for a compaction; `default` and `accept-edits` also where the person's Claude Code asks
- * before edits and commands, or before commands, and its card can ask them.
+ * before edits and commands, or before commands, and its card can ask them. `unsandboxed` is the
+ * router's own: a main session whose Claude Code runs in `bypassPermissions` (2026-12-16, owner). agy's
+ * `auto` always runs commands in its terminal sandbox (Antigravity docs, "CLI commands": Auto mode
+ * requires the sandbox and enables it), which refuses `~/.config`, `~/Library/Application Support`,
+ * `~/.docker` and the rest outside the workspace; agy's other modes follow the `enableTerminalSandbox`
+ * setting, off by default. So `unsandboxed` sets agy's `accept-edits` (edits run unasked, commands ask)
+ * and the router allows every request, as in `auto` (ARCHITECTURE §4d-iii "Terminal sandbox").
  */
-export type AgyMode = "auto" | "plan" | "default" | "accept-edits";
+export type AgyMode = "auto" | "plan" | "default" | "accept-edits" | "unsandboxed";
+
+/** agy's own mode for the router's `unsandboxed`: the loosest that leaves its terminal sandbox to `enableTerminalSandbox`. */
+export const UNSANDBOXED_AGY_MODE = "accept-edits";
+
+/**
+ * Which `agy` executable a process was started from: its resolved path, and the file's identity there
+ * (device and inode, size and modification time). agy updates itself by replacing its binary
+ * (2026-12-16: `~/.local/bin/agy` 1.5.31 → 1.5.32 at 15:50); a process started before keeps running the
+ * deleted file, and macOS's privacy checks (TCC) then cannot resolve its path (`proc_pidpath_audittoken()
+ * failed`), cache a refusal for the router, and every agy under the router loses its file access
+ * (ARCHITECTURE §4d-iii "agy updated under a running process").
+ */
+export type AgyBinary = { path: string; dev: number; ino: number; size: number; mtimeMs: number };
+
+/** The identity of the executable `cli` names now; undefined when it cannot be read (gone mid-update). */
+export function agyBinary(cli: string): AgyBinary | undefined {
+  try {
+    const real = fs.realpathSync(cli);
+    const stat = fs.statSync(real);
+    return { path: real, dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether two identities name the same file content as started. */
+export function sameBinary(a: AgyBinary, b: AgyBinary): boolean {
+  return a.path === b.path && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
 
 export class AgyRestoreFailed extends Error {}
 export class AgyModelMissing extends Error {}
@@ -136,6 +172,18 @@ export class AgySession {
   private thought: string | undefined;
   /** agy refused `auto` in this process: `accept-edits` is set instead without asking again. */
   private autoRefused = false;
+  /**
+   * The router set agy's `auto` in this process. `auto` turns agy's terminal sandbox on, and whether a
+   * later switch to another mode turns it off again in the same process is not measured, so an
+   * `unsandboxed` turn does not run in such a process (the adapter restarts it, the binding kept).
+   */
+  sandboxedOnce = false;
+  /** The executable this process was started from (`agyBinary`, read just before the spawn); undefined when unreadable. */
+  binary: AgyBinary | undefined;
+  /** The `cli` path it was started by, read again to see whether agy was replaced since (`outdated`). */
+  cli = "";
+  /** Set once `outdated` saw another binary: it stays so. */
+  private replaced: string | undefined;
   /** The running turn's hooks; between turns agy's notifications (a load's replay) go nowhere. */
   hooks: TurnHooks | undefined;
   /** Session-local loopback MCP server for main-session worker delegation, closed with this process. */
@@ -239,6 +287,9 @@ export class AgySession {
     signal.throwIfAborted();
     // One process runs one turn at a time, so its id names the turn running in it (restart-wait.ts).
     const turnId = randomUUID();
+    // Read before the spawn: a binary replaced in between is then taken for a change once (the process
+    // retired needlessly), never a new binary recorded for a process running the old one.
+    const binary = agyBinary(cli);
     const child = spawn(cli, ["acp", ...(options.guard ? ["--add-dir", options.guard] : []), ...(options.skills ? ["--add-dir", options.skills] : [])], {
       cwd, env: { ...env, [AGY_TURN_ENV]: turnId }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
       // Its own process group (POSIX), so a kill stops the tools it started too.
@@ -270,6 +321,8 @@ export class AgySession {
     const conn = app.connect(ndJsonStream(Writable.toWeb(child.stdin!), Readable.toWeb(child.stdout!))) as unknown as Connection;
     session = new AgySession(cwd, child, conn, setupMs, turnId);
     session.nativeSubagents = options.nativeSubagents === true;
+    session.binary = binary;
+    session.cli = cli;
     child.stderr!.setEncoding("utf8");
     child.stderr!.on("data", (chunk: string) => { session!.stderr = (session!.stderr + chunk).slice(-MAX_STDERR); });
     child.once("error", (error) => conn.close(error));
@@ -414,10 +467,14 @@ export class AgySession {
         this.thought = value;
       }
     }
-    const wanted = mode === "auto" && this.autoRefused ? AUTO_FALLBACK : mode;
-    if (this.mode === wanted) return {};
+    const wanted = mode === "unsandboxed" ? UNSANDBOXED_AGY_MODE : mode === "auto" && this.autoRefused ? AUTO_FALLBACK : mode;
+    if (this.mode === wanted) {
+      if (wanted === "auto") this.sandboxedOnce = true;
+      return {};
+    }
     try {
       await this.setMode(wanted, signal);
+      if (wanted === "auto") this.sandboxedOnce = true;
       return {};
     } catch (error) {
       if (wanted !== "auto" || signal?.aborted || error instanceof AgySetupStalled || !this.alive) throw error;
@@ -436,6 +493,21 @@ export class AgySession {
       this.remember(changed.configOptions);
     }
     this.mode = mode;
+  }
+
+  /**
+   * Why this process no longer runs the `agy` its `cli` path names (agy updated itself, or the file is
+   * gone), else undefined. A process whose start could not read its binary is never called outdated.
+   * Once outdated, always: the reason is kept.
+   */
+  outdated(): string | undefined {
+    if (this.replaced || !this.binary) return this.replaced;
+    const now = agyBinary(this.cli);
+    if (now && sameBinary(now, this.binary)) return undefined;
+    this.replaced = !now ? `its executable ${this.cli} is gone`
+      : now.path !== this.binary.path ? `${this.cli} now resolves to ${now.path}, not ${this.binary.path}`
+      : `${now.path} was replaced (${now.ino !== this.binary.ino || now.dev !== this.binary.dev ? "another file" : "rewritten"}, modified ${new Date(now.mtimeMs).toISOString()})`;
+    return this.replaced;
   }
 
   /** The current mode, as last set or reported. */

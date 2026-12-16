@@ -34,7 +34,7 @@ import { deliverablesFor, type Deliverables } from "./deliverables.ts";
 import { stepLine, thoughtStep, type AgentProgress, type StepInfo } from "./progress.ts";
 import { answerFor, answerLines, ASK_TOOL, askTool, cardQuestions, mapElicitation, questionText, questionToolId, rendersTextQuestions, type QuestionMapping } from "./question.ts";
 import {
-  agyModeFor, deniesAsks, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
+  ordinaryAgyMode, deniesAsks, approvedPrompt, callKey, isTaskToolId, listKey, MODE_STRICTNESS, modeNotChanged, noteResults, offeredTools, permissionAction, permissionCard, permissionChoice, permissionNotes, permissionSubject, PERMISSION_SHOW_MAX, takesPreview, closedPrompt, PLAN_NOT_SAVED, planExitCall, planFile, planReply,
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall, isSteerToolId, STEER_TOOL, steerToolId,
   planListCall, planListKey, PLAN_TOOL, taskStatus, taskBookFrom, planShownIn,
   mediaFiles, mediaKind, isFileToolId, sendFileCall, SEND_FILE_MAX, SEND_FILE_TOOL,
@@ -1024,6 +1024,13 @@ export type AgentRequest = {
    * before the request (`default`, `acceptEdits`, …); absent when the mod said nothing.
    */
   permissionMode?: string;
+  /**
+   * The mod's report made just before this very request (for the session's current turn) said
+   * `bypassPermissions`. The only evidence that lets agy run without its terminal sandbox (`unsandboxed`):
+   * a `bypassPermissions` remembered from an earlier report (`permissionMode` without this) is taken as
+   * Claude Code's `auto`, agy's `auto` with its sandbox on (`ordinaryAgyMode`; security round 2026-12-16).
+   */
+  bypassReported?: true;
   /**
    * The Claude Code turn this request belongs to, as the ClaudeRipple mod reported it just before the
    * request (its `turnId`); absent when the mod said nothing (an older mod). A card notes it, so a Stop
@@ -2639,10 +2646,24 @@ export class AntigravityAgentAdapter {
     const asksPerson = (): boolean => !compaction && !work.who.agentId && !!askTool(json.tools);
     // A compaction runs in agy's default mode, where agy asks before edits and commands and is told
     // no; a plan-mode turn runs in agy's plan mode; anything else runs in auto unless the person's mode
-    // asks first. A plan the person approves on Claude Code's card leaves plan mode within the turn
-    // (`planCard`).
-    let mode: AgyMode = compaction ? "default" : plan ? "plan" : asksPerson() ? agyModeFor(work.who.permissionMode) : "auto";
-    // In `auto` mode everything is allowed. In `default` and `accept-edits` (the person's mode asks)
+    // asks first, or is `bypassPermissions` (a main session's own report): then `unsandboxed`, agy's
+    // terminal sandbox off (`ordinaryAgyMode`, owner 2026-12-16). A plan the person approves on Claude
+    // Code's card leaves plan mode within the turn (`planCard`).
+    // `unsandboxed` only on the mod's report made for this very request (`bypassReported`): never a
+    // remembered one (security round 2026-12-16).
+    const ordinaryMode = (who: AgentRequest): AgyMode => ordinaryAgyMode(who.permissionMode, asksPerson(), !!who.agentId, who.bypassReported === true);
+    let mode: AgyMode = compaction ? "default" : plan ? "plan" : ordinaryMode(work.who);
+    /**
+     * A mode asked of agy mid-turn whose switch has not returned yet (`configure` is async): until it has,
+     * each permission request goes by the stricter of it and `mode`, so leaving bypass holds from the moment
+     * it is known, not from when agy confirms it (security round 2026-12-16). Cleared once the switch
+     * succeeded (`mode` is then it) or a looser one failed; kept when a stricter one failed (agy's turn is
+     * cancelled then).
+     */
+    let switching: AgyMode | undefined;
+    const policyMode = (): AgyMode => switching !== undefined && MODE_STRICTNESS[switching] > MODE_STRICTNESS[mode] ? switching : mode;
+    // In `unsandboxed` and `auto` modes everything is allowed (an `auto` agy refused runs its `accept-edits`,
+    // allowed as before). In `default` and `accept-edits` (the person's mode asks)
     // agy's requests go to the person on Claude Code's card. In `plan` mode, ClaudeRipple's own worker
     // MCP tool is allowed because the spawned subagent runs inside Claude Code's session and inherits
     // its Plan mode permission rules; so is looking (read, search, fetch) and agy writing its own plan
@@ -2650,16 +2671,21 @@ export class AntigravityAgentAdapter {
     // round is often one, and denied it ends its plan turn with nothing, measured 2026-12-10); an edit
     // elsewhere or anything else is denied. `{ask}` names what happens where no card can ask.
     // Compactions attach no MCP and are denied everything.
-    const decidePermission = (request: RequestPermissionRequest, known: KnownCall): Decision => {
+    const decidePermission = (request: RequestPermissionRequest, known: KnownCall, _holder: AgySession): Decision => {
       if (compaction) return "deny";
-      if (mode === "auto") return "allow";
+      const policy = policyMode();
+      if (policy === "unsandboxed") return "allow";
+      // `auto` allows what agy asks, on a process that took `accept-edits` because agy refused `auto` too: a
+      // machine where agy cannot sandbox ran every `auto` turn that way before this change, so asking or
+      // denying there would only break those sessions and their workers (owner's ruling 2026-12-16).
+      if (policy === "auto") return "allow";
       // The app's own tools: Claude Code asks the person itself, with its own permission prompt.
       if (isWorkerMcpPermission(request) || isRelayMcpPermission(request, known)) return "allow";
       // `dontAsk`: what would ask the person is denied, as Claude Code denies it.
-      if ((mode === "default" || mode === "accept-edits") && deniesAsks(work.who.permissionMode)) return "deny";
+      if ((policy === "default" || policy === "accept-edits") && deniesAsks(work.who.permissionMode)) return "deny";
       // As before this change where no card can ask: the person's mode only asks where one can.
-      if (mode === "default" || mode === "accept-edits") return { ask: "allow" };
-      if (mode !== "plan") return "deny";
+      if (policy === "default" || policy === "accept-edits") return { ask: "allow" };
+      if (policy !== "plan") return "deny";
       // The request's own words and what agy's tool calls said of the same call, every file of both.
       const call = request.toolCall;
       const locations = [...(Array.isArray(call?.locations) ? call.locations : []), ...(Array.isArray(known.locations) ? known.locations : [])];
@@ -2866,8 +2892,13 @@ export class AntigravityAgentAdapter {
           // Out of plan mode as a turn outside it runs: the mode the person's Claude Code took on approval
           // (the approval's request reports it; ExitPlanMode's result text does not say); with no word,
           // the asking mode (`agyModeFor` fails closed).
-          mode = asksPerson() ? agyModeFor(work.who.permissionMode) : "auto";
-          await session!.configure(agyModel, effort, mode, signal);
+          // Permission requests meanwhile go by the stricter of plan and the new mode (`switching`); a
+          // switch that fails leaves the turn in plan mode's rules.
+          const next = ordinaryMode(work.who);
+          switching = next;
+          await session!.configure(agyModel, effort, next, signal);
+          mode = next;
+          switching = undefined;
         },
       };
     };
@@ -3250,13 +3281,29 @@ export class AntigravityAgentAdapter {
         // A process started without the folder because it could not be written (`startAgy`) is kept while
         // that is still so, and restarted with the mount once the folder can be written.
         const skillsAsWanted = !session || session.claudeSkills === skillsWanted || (skillsWanted && this.claudeSkillsFolder(cwd) === undefined);
-        if (session && session.sessionId === binding.agySessionId && session.cwd === cwd && session.nativeSubagents === (this.cfg.nativeSubagents === true) && skillsAsWanted) {
+        // A turn without agy's terminal sandbox (`unsandboxed`) never runs in a process that was once in
+        // agy's `auto`, which turned the sandbox on: whether leaving `auto` turns it off in the same process
+        // is not measured, so the process is restarted on the same agy session (2026-12-16). Except one that
+        // holds commands agy left running in the background (`backgroundUntil`: a dev server), which a restart
+        // would end: it switches mode in-process, its sandbox perhaps still on (the safe direction), and is
+        // restarted at a later bypass turn once it holds none.
+        const reusable = !!session && session.sessionId === binding.agySessionId && session.cwd === cwd && session.nativeSubagents === (this.cfg.nativeSubagents === true) && skillsAsWanted;
+        const sandboxedBefore = !!session && mode === "unsandboxed" && session.sandboxedOnce;
+        const keepsBackground = sandboxedBefore && session!.backgroundUntil > Date.now();
+        if (reusable && sandboxedBefore) {
+          this.log.info(keepsBackground
+            ? `agy ${this.name}: the person's permission mode is now bypassPermissions; agy's process ran in auto (terminal sandbox on) but holds commands running in the background, so it is kept and only its mode is switched (its sandbox may stay on until it is restarted at a later turn)`
+            : `agy ${this.name}: the person's permission mode is now bypassPermissions; agy's process ran in auto (terminal sandbox on) and is restarted without it on the same agy session`);
+        }
+        if (session && reusable && (!sandboxedBefore || keepsBackground)) {
           replay = false;
           label = "continuing warm session";
           // agy reads its skills folder again at each prompt: this turn sees the skills as they are now.
           if (session.claudeSkills) this.claudeSkillsFolder(cwd);
         } else {
           if (session) this.pool.kill(key, session);
+          // The conversation's previous process (killed here, or retired on a replaced agy) is gone first.
+          await this.pool.exited(key!);
           session = await this.startAgy(cli, cwd, env, signal, startOptions(asksMain));
           this.pool.adopt(key!, session);
           const mcpServers = await ensureMcp(session);
@@ -3306,6 +3353,26 @@ export class AntigravityAgentAdapter {
       if (!key) this.pool.hold(session);
       const configured = await session.configure(agyModel, effort, mode, signal);
       if (configured.modeFallback) this.log.warn(`agy ${this.name}: agy refused auto mode (${configured.modeFallback})`);
+      // agy replaced itself while this process was being set up (after `take` or the start read its
+      // binary): nothing is sent to it. The conversation's agy session is reopened once in a new process on
+      // the new binary (a session opened for this turn holds nothing yet: a new one is opened instead).
+      const outdatedNow = session.outdated();
+      if (outdatedNow) {
+        const old = session;
+        this.log.warn(`agy ${this.name}: agy was replaced while process ${old.child.pid ?? "?"} was being set up (${outdatedNow}); ${replay || !key ? "a new agy session is opened" : `agy session ${old.sessionId} is reopened`} in a new process before the prompt is sent`);
+        this.pool.kill(key, old);
+        if (key) await this.pool.exited(key);
+        session = await this.startAgy(cli, cwd, env, signal, key ? startOptions(asksMain) : startOptions());
+        if (key) this.pool.adopt(key, session);
+        else this.pool.hold(session);
+        const mcpServers = await ensureMcp(session);
+        if (replay || !key) await session.create(signal, mcpServers);
+        else await session.restore(old.sessionId!, signal, mcpServers);
+        turn.id = session.turnId;
+        const again = await session.configure(agyModel, effort, mode, signal);
+        if (again.modeFallback) this.log.warn(`agy ${this.name}: agy refused auto mode (${again.modeFallback})`);
+        label += "; reopened on the replaced agy binary";
+      }
       /** Usage of agy's own /compact whose summary could not be used: the throwaway that writes it adds to it. */
       let attempted: RequestUsage | undefined;
       /** The conversation's session after such a /compact: it still holds the conversation, so the throwaway's summary continues it. */
@@ -3954,19 +4021,28 @@ export class AntigravityAgentAdapter {
         // stricter mode (plan above all) that fails must not leave agy in the looser one, editing the
         // files the person just stopped it from touching: agy is not resumed, its turn is cancelled and
         // the response ends on a line saying so (red-team 2026-12-10).
+        // A turn without agy's terminal sandbox (`unsandboxed`) is decided again at every continuation, word
+        // from the mod or not: it goes on unsandboxed only on a bypass report made for this request
+        // (`bypassReported`); anything else puts it back in a sandboxed or asking mode first (security round
+        // 2026-12-16: a card's result with no report used to go on unsandboxed). While the switch runs, each
+        // permission request already goes by the stricter mode (`switching`).
         const personMode = work.who.permissionMode;
         const intoPlan = personMode === "plan" || planModeActive(json);
         let modeFailed: AgyMode | undefined;
-        if (!compaction && mode !== "plan" && !asked.plan && (personMode !== undefined || intoPlan)) {
-          const wanted: AgyMode = intoPlan ? "plan" : asksPerson() ? agyModeFor(personMode) : "auto";
+        if (!compaction && mode !== "plan" && !asked.plan && (personMode !== undefined || intoPlan || mode === "unsandboxed")) {
+          const wanted: AgyMode = intoPlan ? "plan" : ordinaryMode(work.who);
           if (wanted !== mode) {
+            const stricter = MODE_STRICTNESS[wanted] > MODE_STRICTNESS[mode];
+            switching = wanted;
             try {
               await current.configure(agyModel, effort, wanted, signal);
-              this.log.info(`agy ${this.name}: the person's permission mode is now ${personMode}; agy's mode ${mode} → ${wanted} for the rest of the turn`);
+              this.log.info(`agy ${this.name}: the person's permission mode is now ${personMode ?? "unreported"}${personMode === "bypassPermissions" && !work.who.bypassReported ? " (not reported for this request: taken as auto)" : ""}; agy's mode ${mode} → ${wanted} for the rest of the turn`);
               mode = wanted;
+              switching = undefined;
             } catch (error) {
-              const stricter = MODE_STRICTNESS[wanted] > MODE_STRICTNESS[mode];
               this.log.warn(`agy ${this.name}: agy's mode could not be set to ${wanted} mid-turn (${detailOf(error)}); ${stricter ? `it is stricter than ${mode}, so agy's turn is cancelled` : `it stays ${mode}`}`);
+              // A stricter mode that failed keeps holding the permission requests (`switching`) while the turn is cancelled.
+              if (!stricter) switching = undefined;
               // A client that left meanwhile is the cancelled turn's own end below, not this line's.
               if (stricter && !signal.aborted) modeFailed = wanted;
             }
@@ -4284,7 +4360,7 @@ export class AntigravityAgentAdapter {
    * told it was declined, so its turn goes on.
    */
   private async prompt(
-    session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall) => Decision,
+    session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall, holder: AgySession) => Decision,
     onAct: (changes: boolean) => void, onDelivered: () => void = () => {}, canAsk: () => { textQuestions: boolean; previews: boolean } | undefined = () => undefined,
     taskCard: () => TaskHost | undefined = () => undefined,
     planCard: () => PlanHost | undefined = () => undefined,
@@ -4391,7 +4467,8 @@ export class AntigravityAgentAdapter {
       },
       permission: (request) => {
         onDelivered();
-        const decision = decidePermission(request, known.get(request.toolCall?.toolCallId ?? "") ?? {});
+        // Decided by the mode agy's process has now (`holder`), at the moment the request comes.
+        const decision = decidePermission(request, known.get(request.toolCall?.toolCallId ?? "") ?? {}, session);
         if (typeof decision === "object") {
           // The person decides on Claude Code's card; agy waits for the choice. What it would do that is
           // too large to show them in full is denied: Allow must not authorize more than they saw.

@@ -322,7 +322,15 @@ async function plainAgent() {
   // The CLI's arguments. Started as `agy.exe` (a copy of node.exe preloading this file, fake-agy.ts),
   // node has resolved the first one ("acp") against the cwd into argv[1].
   const argv = process.env.RIPPLE_TEST_AGY_NODE_EXE ? [path.basename(process.argv[1] ?? ""), ...process.argv.slice(2)] : process.argv.slice(2);
-  log({ event: "start", argv, cwd: process.cwd() });
+  // "linger": a process slow to go (it ignores SIGTERM and outlives its input, until SIGKILL), and each start
+  // logs which earlier agy processes of this test still run (`othersAlive`).
+  if (fs.existsSync(path.join(state, "linger"))) {
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 60_000);
+    const earlier = fs.existsSync(path.join(state, "log.jsonl")) ? fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((e) => e.event === "start").map((e) => e.pid) : [];
+    const othersAlive = earlier.filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
+    log({ event: "start", argv, cwd: process.cwd(), othersAlive });
+  } else log({ event: "start", argv, cwd: process.cwd() });
   // `acp`, and only the router's own folders with `--add-dir`: its guard folder (guard.ts, `guard` for a
   // process with the worker tools, `guard-solo` for one without) holding its hook file, then the folder
   // of the person's Claude skills (skills.ts) holding `.agents/skills`.
@@ -443,6 +451,29 @@ async function plainAgent() {
         if (params.modeId === "plan" && fs.existsSync(path.join(state, "no-plan"))) {
           fail(id, { code: -32603, message: "Plan mode is not available right now" });
           break;
+        }
+        // agy asks before a command while a mode switch is still unanswered (once: the marker file goes): the
+        // router decides it by the mode it asked for, before agy confirms the switch.
+        if (fs.existsSync(path.join(state, "permission-on-set-mode"))) {
+          fs.rmSync(path.join(state, "permission-on-set-mode"));
+          const reqId = nextRequest++;
+          const modeId = params.modeId;
+          permissions.set(reqId, (res) => {
+            log({ midSwitchPermission: res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled" });
+            current.mode = modeId;
+            answer(id, {});
+            update({ sessionUpdate: "current_mode_update", currentModeId: current.mode });
+          });
+          send({ id: reqId, method: "session/request_permission", params: { sessionId: current.id, toolCall: { toolCallId: "mid1", title: "Run echo mid", kind: "execute", rawInput: { CommandLine: "echo mid" } },
+            options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
+          break;
+        }
+        // agy "updates itself" while the router sets its mode (once: the marker file names the binary to touch).
+        if (fs.existsSync(path.join(state, "replace-agy-on-set-mode"))) {
+          const binary = fs.readFileSync(path.join(state, "replace-agy-on-set-mode"), "utf8");
+          fs.rmSync(path.join(state, "replace-agy-on-set-mode"));
+          const later = new Date(fs.statSync(binary).mtimeMs + 3_600_000);
+          fs.utimesSync(binary, later, later);
         }
         current.mode = params.modeId;
         answer(id, {});
@@ -1708,4 +1739,6 @@ async function plainAgent() {
         if (id !== undefined) fail(id, { code: -32601, message: `Method not found: ${method}` });
     }
   }
+  // "linger": its input closed, the process stays until a SIGKILL.
+  if (fs.existsSync(path.join(state, "linger"))) await new Promise(() => {});
 }

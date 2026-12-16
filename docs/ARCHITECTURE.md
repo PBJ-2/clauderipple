@@ -3051,6 +3051,78 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   2026-12-09); the session then takes `accept-edits` instead (logged as a warning, not asked for `auto`
   again by that process) and the turn runs — the router still allows what agy asks, as in `auto`. A
   refusal that is a stall, or a client that left, still fails as any setup request does.
+- **Terminal sandbox follows the person's permission mode (2026-12-16, owner decision).** agy's `auto`
+  runs every command in its OS terminal sandbox, which refuses paths outside the workspace (`~/.config`,
+  `~/Library/Application Support`, `~/.docker`, `~/.kube`…; agy changelog), so requests
+  that work in a bypassed Claude Code session failed only on Gemini (seen 2026-12-16: `zsh: operation not
+  permitted: ps`, `open ~/.config/gh/config.yml: operation not permitted`, `~/Downloads`, `~/.claude`, the
+  Obsidian vault). *Sources:* Antigravity docs, "CLI commands" (antigravity.google/docs/cli/reference,
+  read 2026-12-16): `enableTerminalSandbox` defaults to `false`; `auto` *requires* the terminal sandbox and
+  turns it on; `--sandbox` turns it on for one session; and "Settings" (antigravity.google/docs/settings):
+  the sandbox cannot be off while in Auto mode. agy 1.5.32's changelog: ACP `auto` "runs commands in the
+  terminal sandbox"; `agy acp --help` offers `--sandbox` (on) and `--dangerously-skip-permissions`, no
+  flag or `--settings` to turn it off; the ACP session config offered model, thought_level and mode only
+  ("Native subagents", measured 2026-12-10; not re-measured on 1.5.32).
+  So the off switch is agy's own non-auto mode. The sandbox is off for a turn only when both hold (security
+  round 2026-12-16):
+  - the mod's **newest** permission-mode report says `bypassPermissions`, names a turn, and is under 6 min old
+    (`Proxy.bypassReported`, `MODE_REPORT_MS`, `POST /api/agy-permission-mode`). Every report replaces the
+    previous one, a report that could not read the mode included, so leaving bypass or a mode the mod cannot
+    read turns the sandbox back on from the next request. The mod reports before every request of an `agy-`
+    model, and for any other model (a Model Links route) once per mode and turn and again after 5 min
+    (`modeReportDue`, judge.ts), so the 6 min bound outlives every report it expects. A report is not used up
+    by a request: the first round of this rule (2026-12-16) took it once, which let a side request (token
+    count, title) or an unreported Model Links step turn the rest of a bypass turn sandboxed and restart agy
+    (review round 2; owner's ruling). A `bypassPermissions` remembered from a report without a turn
+    (`permissionModeOf`) never unsandboxes;
+  - the request is a main session's. A worker's turn carries no report and always runs `auto`; a compaction
+    runs `default`, where its requests are denied, as before.
+
+  The turn then runs in the router's `unsandboxed` mode: agy's `accept-edits` (`UNSANDBOXED_AGY_MODE`), every
+  permission request allowed at once with no card, as in `auto` (`ordinaryAgyMode`, `agyModeFor`, cards.ts;
+  `decidePermission`, index.ts). Everything else is as before: `auto` stays sandboxed, and a bypass the request's
+  report does not confirm is taken as `auto`. A card's continuation decides the mode again (`ordinaryMode`):
+  `unsandboxed` goes on only with a bypass report for that request, anything else is set back first. While a
+  switch is pending (`configure` is async), each permission request follows the stricter of the current and the
+  pending mode (`policyMode`), so leaving bypass holds from the moment it is known, not when agy confirms it.
+  Going back to sandboxed is always done in-process. On agy's refusal of `auto` (no OS sandbox on the machine),
+  the `accept-edits` fallback is allowed as in `auto` (owner's ruling 2026-12-16): the router's policy is still
+  `auto` (`decidePermission`).
+
+  **Auto to bypass.** A process once set to `auto` (`AgySession.sandboxedOnce`) is not given an `unsandboxed`
+  turn in place: whether leaving `auto` turns the sandbox off inside the same process is not measured. It is
+  restarted on the same agy session (`session/resume`, binding kept, logged "…restarted without it on the same
+  agy session"), and the router waits up to 5 s (`EXIT_WAIT_MS`) for the old process to exit first. A process
+  holding commands agy left running in the background (`backgroundUntil`, e.g. a dev server) is kept instead:
+  its mode is switched in-process, its sandbox may stay on, and a later bypass turn restarts it once it holds no
+  such commands (logged). A switch into bypass in the middle of a turn is in-process too, so that turn's commands
+  may still be sandboxed (not measured), and the restart comes at the next bypass turn.
+
+  *Not verified live* (no quota spent): that a command in ACP `accept-edits` runs outside the sandbox; it
+  holds only while the person's `~/.gemini/antigravity-cli/settings.json` leaves `enableTerminalSandbox`
+  unset or `false` (it was unset on 2026-12-16), since `agy acp` takes no per-session settings.
+- **agy updated under a running process (incident 2026-12-16).** The router spawns agy as its own child,
+  so macOS TCC judges agy's file access under the router's identity. agy replaced `~/.local/bin/agy`
+  (1.5.31 → 1.5.32) at 15:50 while a process started at 15:46 stayed in the pool for hours; when TCC's
+  cached verdict for the router expired (17:13, 18:34) the re-check ran against that process, tccd logged
+  `proc_pidpath_audittoken() failed … No such file or directory`, cached a DENY, and every agy under the
+  router then got "operation not permitted" on the session's own folder (`~/.gemini/antigravity-cli/log/
+  acp-server-*-<pid>.log`: no EPERM before 17:13, all after). Now each process records its executable at
+  spawn (`AgyBinary`: `realpath` of the `cli` path, device, inode, size, mtime; read just before the
+  spawn), and `AgySession.outdated()` compares it with the file now (a vanished file counts). The pool
+  checks every live process every 30 s (`BINARY_CHECK_MS`, `AgyPool.checkBinaries`) and before every turn
+  (`take`): an idle outdated process is closed at once, **background commands included** (`backgroundUntil`
+  is not honoured for it: the stale process is the hazard that cuts every agy session's file access, which
+  outweighs a dev server the next turn can start again; the log line says the commands ended); one serving
+  a turn finishes it and is closed in `done` instead of kept warm; `take` never hands a turn to one (it is
+  killed and the turn reopens the same agy session on the new binary); a fork's `rekey` does not hand one
+  over. The identity is rechecked once more right after setup, before the prompt is sent (`AgySession.outdated()`
+  in the adapter): a replaced process is then closed and the agy session reopened in a new one before anything
+  is sent. Every reopen (this one, or the auto→bypass restart above) waits up to 5 s (`EXIT_WAIT_MS`,
+  `AgyPool.exited`) for the retired process to exit, then goes on with a warning. One `warn` line per process: `closed agy process <pid> (session <id>) <while idle | as its turn
+  ended | before its next turn>: it runs an agy binary that is no longer installed — <reason>`.
+  `AGY_CLI_DISABLE_AUTO_UPDATE` appears in agy 1.5.32's binary strings, but neither the docs nor the
+  changelog describe it, so the router does not set it.
 - **Native subagents (2026-12-10, `guard.ts`; allowable per provider since 2026-12-11,
   `native-subagents.ts`).** Refused by default as below; the provider's `nativeSubagents: true`
   (dashboard: the Antigravity agent form's checkbox) allows them, further down. agy can start subagents of its own (`invoke_subagent`,
@@ -4393,15 +4465,16 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   same-origin, 1 KiB, session `[\w-]{1,100}`, mode one of Claude Code's six; 1 s timeout, a failure
   only logged) before `next(request)`; the proxy keeps it per session in memory (newest 500, valid
   10 min) and hands it to main, non-subagent agy turns. Where a card can ask (main session, the request
-  offers AskUserQuestion, not a compaction), `bypassPermissions` and `auto` run agy in `auto`,
+  offers AskUserQuestion, not a compaction), `bypassPermissions` runs agy without its terminal sandbox
+  (`unsandboxed`, only on the report this request takes, "Terminal sandbox" below; any main session, card or not), `auto` in `auto`,
   `acceptEdits` in `accept-edits`, and `default`, `dontAsk`, an unknown mode and **no report** (an older
   mod, the router restarted since) in `default` (`agyModeFor`, **fails closed**, audit 2026-12-11:
   no report and `dontAsk` used to run `auto`, approving everything). Under `dontAsk` what would ask is
-  denied with no card (`deniesAsks`), as Claude Code denies it. A worker or no AskUserQuestion runs
-  `auto` as before. A plan the person approves leaves plan mode for the same mapping. **A mode switched mid-turn** (Shift+Tab while
+  denied with no card (`deniesAsks`), as Claude Code denies it. A worker runs `auto` as before; a main session
+  without AskUserQuestion runs `auto` too, or `unsandboxed` on a bypass report for this request. A plan the person approves leaves plan mode for the same mapping. **A mode switched mid-turn** (Shift+Tab while
   any card is open) is agy's before its turn goes on: the request that brings the card's result reports
   the new mode, and agy's ACP mode is set to the same mapping (`default` ↔ `accept-edits`, `auto` once
-  the mode no longer asks) before the result is handed back. **A switch into plan mode** (the mod's
+  the mode no longer asks, `unsandboxed` only on a bypass report for this request) before the result is handed back. **A switch into plan mode** (the mod's
   report, or Claude Code's plan-mode reminder on the result's request) sets agy's `plan` mode, and the
   turn stays in it (red-team 2026-12-10, round 2: agy in `accept-edits` with a command card open, the
   person switched to plan mode and denied the command, and agy went on in `accept-edits`). The same
@@ -4410,7 +4483,7 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   red-team 2026-12-10, final round). No report or
   a plan-mode turn changes nothing, and agy refusing a switch to a looser (or equal) mode leaves its
   mode, logged (red-team 2026-12-10: the mode the running prompt was configured with held for the
-  whole turn). **A refused switch to a stricter mode** (`MODE_STRICTNESS`: `auto` < `accept-edits` <
+  whole turn). **A refused switch to a stricter mode** (`MODE_STRICTNESS`: `unsandboxed` < `auto` < `accept-edits` <
   `default` < `plan`; above all the switch into plan) does not leave agy in the looser one — it could
   edit the files the person just stopped it from touching: agy is not resumed, the open permission is
   answered as denied and its turn cancelled (`session/cancel`, settled as an abandoned card's turn is),
@@ -5420,6 +5493,8 @@ provider:
 | Red-team round 1 of the Claude skills and the Orchestrator change (2026-12-11): a skill whose entries are links into a private folder, or hold a `.env`/key/credential file at any depth, made those readable to agy through the router's skills folder; a saved ladder rung naming an Orchestrator's worker lost it (agent file removed, candidate gone), changing existing dispatch; a session started with no skills never saw one added later; `disable-model-invocation: true # comment` was read as not true, so a manual-only skill was offered | §4d-iii "Claude skills", *What is copied*: the skill folder's real path is the boundary, entries are checked with the deliverables' `secretPath`/`secretFile` (round 1 left a directory with any failing entry out whole; round 2 judges each file), a skill in a secret place or with a `SKILL.md` out of its folder is not offered; the (empty) folder is always passed, measured with real agy; frontmatter scalars are read as YAML. "Orchestrator models are not offered", *Kept for a saved ladder*: `savedWorkerAgents`, `keepAgents`, `agentModelIds`/`chatPickerModels` `keepModels`. |
 | A 147 s autocompaction outlasted the 120 s launch receipt deadline (2026-12-12). Both agents had started, but the turn was cancelled; two continuations ended silently. A previously accepted worker-model quote then fell out of the visible transcript. | §4d-iii: pause the same card's deadline while summarizing; resume once with retained receipts or unknown status, and keep the bounded human quote window across compaction. Regression: `antigravity-agent-launch.test.ts` (slow summary, failure, Stop), mod `register.test.tsx` (repeat, expiry, skipped summaries, session change and clear). |
 | Red-team round 2 of the Claude skills and the Orchestrator change (2026-12-11): the skills folder's links were live, so a `.env` or key added later under an approved `scripts/` was readable through the mount until the next sync (reproduced); the work of a sync was unbounded (a budget per directory, `readdirSync` before it) and ran in full each turn; a kept Orchestrator worker's model was dropped by bootstrap's dedupe against `cli.extraModels` (Claude Code then ran the worker on the parent session's model); a retained Orchestrator worker was offered for new rungs; a process started while the skills folder could not be written stayed marked as having skills and never got the mount; a quoted frontmatter key (`"disable-model-invocation": true`) was not read, so a manual-only skill was offered. Also the flaky test "a task card's result with a mid-turn message" (the fixture's task list ended after five 30 ms waits, racing the test's second request) | §4d-iii "Claude skills": copies instead of links, judged file by file at copy time, caps (2000 entries, 20 MB, checked while walking from an open handle; over a cap the skill is offered with `SKILL.md` alone), a fingerprint of the skill and of the copy in `sync.json` so an unchanged sync copies nothing (28 ms for 45 skills measured), staging in `.stage`; a process without the folder is marked without skills and restarted with it once it can be written; quoted keys. "Orchestrator models are not offered": `keepModels` from the agent files, `retired` in `/api/mod-options` and `modPickChoices`. The fixture's `task list then steer` waits for the steer, not a timer (fails 5/5 with a 220 ms delay injected before the fix, passes 5/5 after). |
+| agy auto-updated (1.5.31 → 1.5.32, 2026-12-16 15:50) under a pooled process started at 15:46; macOS TCC's re-check of the router's responsible process landed on it (`proc_pidpath_audittoken() failed`), cached a DENY, and every agy under the router lost access to its own session folder from 17:13 | §4d-iii "agy updated under a running process": `AgySession.outdated()` against the executable recorded at spawn; `AgyPool.checkBinaries` every 30 s closes idle ones at once (background commands too), `done` closes busy ones after their turn, `take` never hands one a turn, `rekey` never hands one to a fork; rechecked after setup, before the prompt; a reopen waits up to 5 s for the retired process to exit. |
+| A Gemini session in Claude Code's `bypassPermissions` could not run `ps` or read `~/.config/gh`, `~/Downloads`, `~/.claude` or the vault: agy's `auto` always runs commands in its terminal sandbox (2026-12-16) | §4d-iii "Terminal sandbox follows the person's permission mode": bypass runs agy's `accept-edits` with every request allowed only on the main session's report for this request (`bypassReported`; a remembered mode never unsandboxes, a worker or compaction never gets it); a process once in `auto` is restarted for it (or switched in-process while it holds background commands); a switch pending mid-turn is judged by the stricter mode; other modes unchanged. |
 
 ### Router-owned automatic updates (2026-10-21)
 

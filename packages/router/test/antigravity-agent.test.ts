@@ -6438,10 +6438,13 @@ const lsQuestion = (cwd: string) => `Allow Antigravity to run in ${cwd}: ls -la?
 /** The mode agy was in for each prompt. */
 const modesSet = () => agyLog().filter((e) => e.prompt !== undefined).map((e) => e.mode);
 const permissions = () => agyLog().filter((e) => e.permission !== undefined).map((e) => e.permission);
-const asPerson = (session: string, permissionMode?: string): AgentRequest => ({ session, ...(permissionMode ? { permissionMode } : {}) });
+/** A main session's request as the proxy hands it on: a bypass the mod reported for this very request (`bypassReported`). */
+const asPerson = (session: string, permissionMode?: string): AgentRequest => ({ session, ...(permissionMode ? { permissionMode } : {}), ...(permissionMode === "bypassPermissions" ? { bypassReported: true as const } : {}) });
+/** The same, its `bypassPermissions` remembered from an earlier report only (none made for this request). */
+const staleBypass = (session: string): AgentRequest => ({ session, permissionMode: "bypassPermissions" });
 
 test("permission card helpers: agy's mode for the person's, agy's request as one question, the person's choice back", () => {
-  assert.deepEqual(["default", "acceptEdits", "bypassPermissions", "auto", "dontAsk", "plan", "other", undefined].map(agyModeFor), ["default", "accept-edits", "auto", "auto", "default", "default", "default", "default"]);
+  assert.deepEqual(["default", "acceptEdits", "bypassPermissions", "auto", "dontAsk", "plan", "other", undefined].map(agyModeFor), ["default", "accept-edits", "unsandboxed", "auto", "default", "default", "default", "default"]);
   assert.deepEqual(["dontAsk", "default", undefined].map(deniesAsks), [true, false, false]);
   const card = permissionCard(LS_REQUEST) as Exclude<ReturnType<typeof permissionCard>, { tooLarge: true } | undefined>;
   assert.equal(card.deny, "deny");
@@ -6596,9 +6599,11 @@ test("a permission mode switched while a card is open is agy's before its turn g
     assert.deepEqual(modesAsked(), ["accept-edits"]);
     const [use2] = toolUses(card2.text);
     assert.equal(use2?.input.questions[0]?.question, second);
-    // Then to a mode that does not ask (bypass): agy runs on in auto.
+    // Then to a mode that does not ask (bypass): agy runs on without its terminal sandbox, its own
+    // accept-edits mode (already set), the router allowing what it asks.
     const done = await serve(adapter, asking(cwd, [...history, cardMessage(card2.text), answeredResult(use2!.id, [[second, "Allow once"]])]), { who: asPerson("s-1", "bypassPermissions") });
-    assert.deepEqual(modesAsked(), ["accept-edits", "auto"]);
+    assert.deepEqual(modesAsked(), ["accept-edits"]);
+    assert.deepEqual(toolUses(done.text), [], "no card once the mode no longer asks");
     assert.equal(stopReason(done.text), "end_turn");
     // A switch to a mode that no longer asks, at the first card: the next command is not carded.
     const card3 = await serve(adapter, asking(cwd, [user("run ls twice")]), { who: asPerson("s-2", "default") });
@@ -6649,7 +6654,7 @@ test("a fresh turn carrying the mod's plan report and no plan-mode reminder runs
     assert.equal(stopReason(asked.text), "tool_use", "plan mode's command asks the person");
     // Leaving plan mode (another report, no reminder) is the next turn's mode again.
     await serve(adapter, request(cwd, [user("hello"), assistant(answer(first.text)), user("again")]), { who: asPerson("s-1", "bypassPermissions") });
-    assert.equal(modesSet().at(-1), "auto");
+    assert.equal(modesSet().at(-1), "accept-edits", "bypass: agy's terminal sandbox off (its accept-edits, everything allowed)");
   } finally {
     await pool.close();
   }
@@ -6711,22 +6716,300 @@ test("a note in the card's Other box denies the command and reaches agy after it
   }
 });
 
-test("bypass or auto, a worker, or no AskUserQuestion runs agy in auto with everything allowed", async () => {
+test("bypass runs agy without its terminal sandbox; auto, a worker, or no AskUserQuestion run agy in auto; everything allowed", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
   try {
-    const cases: [AgentRequest, boolean][] = [
-      [asPerson("s-2", "bypassPermissions"), true], [asPerson("s-3", "auto"), true],
-      [{ session: "s-4", agentId: "a-1", permissionMode: "default" }, true], [asPerson("s-5", "default"), false],
+    // agy's `auto` turns its terminal sandbox on; `bypassPermissions` (a main session's own report) runs
+    // agy's accept-edits, whose sandbox follows `enableTerminalSandbox` (off by default), the router
+    // allowing every request with no card. A worker carries no mode of its own and stays in auto, even
+    // with a bypass word on it.
+    const cases: [AgentRequest, boolean, string][] = [
+      [asPerson("s-2", "bypassPermissions"), true, "accept-edits"], [asPerson("s-6", "bypassPermissions"), false, "accept-edits"],
+      [asPerson("s-3", "auto"), true, "auto"],
+      [{ session: "s-4", agentId: "a-1", permissionMode: "default" }, true, "auto"], [{ session: "s-7", agentId: "a-2", permissionMode: "bypassPermissions" }, true, "auto"],
+      [asPerson("s-5", "default"), false, "auto"],
     ];
-    for (const [who, offersAsk] of cases) {
+    for (const [who, offersAsk, agyMode] of cases) {
       const served = await serve(adapter, offersAsk ? asking(cwd, [user("run ls")]) : request(cwd, [user("run ls")], { stream: true }), { who });
       assert.equal(stopReason(served.text), "end_turn", JSON.stringify(who));
       assert.deepEqual(toolUses(served.text), []);
       assert.match(answer(served.text), /ran: allow$/);
+      assert.equal(modesSet().at(-1), agyMode, JSON.stringify(who));
     }
-    assert.deepEqual(new Set(modesSet()), new Set(["auto"]));
-    assert.deepEqual(permissions(), ["allow", "allow", "allow", "allow"]);
+    assert.deepEqual(permissions(), ["allow", "allow", "allow", "allow", "allow", "allow"]);
+  } finally {
+    await pool.close();
+  }
+});
+
+/** agy "updates itself": the scripted agy's file changes identity (its modification time; the router compares path, inode, size and time). */
+function replaceAgy(): void {
+  const later = new Date(fs.statSync(cli).mtimeMs + 60_000 + counter * 1000);
+  fs.utimesSync(cli, later, later);
+}
+const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const startPids = (): number[] => agyLog().filter((e) => e.event === "start").map((e) => e.pid);
+
+function binaryRig() {
+  const warnings: string[] = [];
+  const store = new BindingStore(bindingsFile(home));
+  // The periodic check is the test's to call (`checkBinaries`).
+  const pool = new AgyPool(store, { idleMs: FAST.idleMs!, maxIdle: FAST.maxIdle!, binaryCheckMs: 0 }, (message) => warnings.push(message));
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, conversations: conversationsDir });
+  return { adapter, pool, warnings };
+}
+
+test("agy replaced under an idle process (2026-12-16): the check closes it at once, logged, and the next turn reopens the same agy session on the new binary", async () => {
+  const { adapter, pool, warnings } = binaryRig();
+  const cwd = workdir();
+  try {
+    const first = [user("hello")];
+    const one = await serve(adapter, request(cwd, first), { who: asPerson("s-1") });
+    assert.equal(one.status, 200, one.text);
+    assert.equal(pool.idleCount(), 1);
+    assert.equal(pool.checkBinaries(), 0, "nothing replaced yet");
+    const [pid] = startPids();
+    replaceAgy();
+    assert.equal(pool.checkBinaries(), 1);
+    assert.equal(pool.idleCount(), 0);
+    assert.ok(await until(() => !alive(pid!), 5_000), "the outdated process exited");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, new RegExp(`closed agy process ${pid} .*while idle: it runs an agy binary that is no longer installed — .*was replaced.*keeps its binding`));
+    const two = await serve(adapter, request(cwd, [...first, assistant(answer(one.text)), user("again")]), { who: asPerson("s-1") });
+    assert.equal(two.status, 200, two.text);
+    assert.equal(startPids().length, 2, "a new process");
+    assert.equal(agyLog().filter((e) => e.method === "session/new").length, 1, "the same agy session");
+    assert.ok(agyLog().some((e) => e.method === "session/resume"));
+    assert.equal(pool.checkBinaries(), 0, "the new process runs the new binary");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("agy replaced under a process serving a turn: the turn finishes on it, and it is closed when the turn ends, not kept warm", async () => {
+  const { adapter, pool, warnings } = binaryRig();
+  const cwd = workdir();
+  try {
+    // A command card holds the turn (the process is busy).
+    const first = [user("run ls")];
+    const card = await serve(adapter, asking(cwd, first), { who: asPerson("s-1", "default") });
+    const [use] = toolUses(card.text);
+    assert.ok(use, card.text);
+    const [pid] = startPids();
+    replaceAgy();
+    assert.equal(pool.checkBinaries(), 0, "a busy process is not closed under its turn");
+    assert.ok(alive(pid!));
+    assert.match(warnings.join("\n"), /closed when its turn ends/);
+    const done = await serve(adapter, asking(cwd, [...first, cardMessage(card.text), answeredResult(use!.id, [[lsQuestion(cwd), "Allow once"]])]), { who: asPerson("s-1", "default") });
+    assert.equal(stopReason(done.text), "end_turn");
+    assert.match(answer(done.text), /ran: allow$/, "the turn finished on the old process");
+    assert.equal(startPids().length, 1);
+    assert.equal(pool.idleCount(), 0, "not kept warm");
+    assert.ok(await until(() => !alive(pid!), 5_000), "closed after its turn");
+    assert.match(warnings.at(-1)!, /closed agy process .* as its turn ended/);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("agy replaced before the periodic check ran: the next turn is never handed to the outdated process", async () => {
+  const { adapter, pool, warnings } = binaryRig();
+  const cwd = workdir();
+  try {
+    const first = [user("hello")];
+    const one = await serve(adapter, request(cwd, first), { who: asPerson("s-1") });
+    const [pid] = startPids();
+    replaceAgy();
+    const two = await serve(adapter, request(cwd, [...first, assistant(answer(one.text)), user("again")]), { who: asPerson("s-1") });
+    assert.equal(two.status, 200, two.text);
+    const pids = startPids();
+    assert.equal(pids.length, 2);
+    assert.ok(!agyLog().some((e) => e.prompt !== undefined && e.pid === pid && e.prompt.includes("again")), "the turn did not run on the outdated process");
+    assert.ok(await until(() => !alive(pid!), 5_000));
+    assert.match(warnings.join("\n"), /before its next turn/);
+    assert.equal(agyLog().filter((e) => e.method === "session/new").length, 1, "binding kept: the same agy session");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("the terminal sandbox follows the person's mode from turn to turn: out of bypass it is back on, and a process once in auto is restarted on the same agy session for bypass", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const setModes = () => agyLog().filter((e) => e.method === "session/set_mode").map((e) => e.modeId);
+  const starts = () => agyLog().filter((e) => e.event === "start").length;
+  try {
+    const first = [user("run ls")];
+    const one = await serve(adapter, asking(cwd, first), { who: asPerson("s-1", "bypassPermissions") });
+    assert.equal(modesSet().at(-1), "accept-edits");
+    // Out of bypass (Shift+Tab to auto): the next turn runs in agy's auto, the sandbox on, in the same process.
+    const h1 = [...first, assistant(answer(one.text)), user("run ls")];
+    const two = await serve(adapter, asking(cwd, h1), { who: asPerson("s-1", "auto") });
+    assert.equal(modesSet().at(-1), "auto");
+    assert.equal(starts(), 1, "auto needs no restart");
+    // Back into bypass: the process that was in auto is not trusted to drop the sandbox; a new one
+    // reopens the same agy session in accept-edits.
+    const h2 = [...h1, assistant(answer(two.text)), user("run ls")];
+    const three = await serve(adapter, asking(cwd, h2), { who: asPerson("s-1", "bypassPermissions") });
+    assert.equal(modesSet().at(-1), "accept-edits");
+    assert.equal(starts(), 2, "restarted once");
+    assert.equal(agyLog().filter((e) => e.method === "session/new").length, 1, "the same agy session");
+    assert.ok(agyLog().some((e) => e.method === "session/resume"), "reopened, not replayed");
+    // Bypass again: the new process never ran in auto, so it is kept warm.
+    const h3 = [...h2, assistant(answer(three.text)), user("run ls")];
+    const four = await serve(adapter, asking(cwd, h3), { who: asPerson("s-1", "bypassPermissions") });
+    assert.equal(starts(), 2);
+    // Out of bypass into a mode that asks: agy's default mode, and the card is back.
+    const card = await serve(adapter, asking(cwd, [...h3, assistant(answer(four.text)), user("run ls")]), { who: asPerson("s-1", "default") });
+    assert.equal(stopReason(card.text), "tool_use");
+    assert.equal(setModes().at(-1), "default");
+    assert.deepEqual(setModes(), ["accept-edits", "auto", "accept-edits", "default"]);
+    assert.deepEqual(permissions().slice(0, 4), ["allow", "allow", "allow", "allow"]);
+  } finally {
+    await pool.close();
+  }
+});
+
+const setModes = () => agyLog().filter((e) => e.method === "session/set_mode").map((e) => e.modeId);
+const starts = () => agyLog().filter((e) => e.event === "start").length;
+
+test("bypass remembered but not reported for this request, or not reported at all, keeps agy's terminal sandbox on (security round 2026-12-16)", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    // A stale bypass is taken as auto: sandboxed, allowed as bypass was before 2026-12-16.
+    const stale = await serve(adapter, asking(cwd, [user("run ls")]), { who: staleBypass("s-1") });
+    assert.equal(modesSet().at(-1), "auto");
+    assert.deepEqual(toolUses(stale.text), []);
+    // No report at all: the asking mode, the card (as in HEAD).
+    const none = await serve(adapter, asking(cwd, [user("run ls")]), { who: { session: "s-2" } });
+    assert.equal(modesSet().at(-1), "default");
+    assert.equal(stopReason(none.text), "tool_use");
+    // No card can ask: still sandboxed.
+    await serve(adapter, request(cwd, [user("run ls")], { stream: true }), { who: staleBypass("s-3") });
+    assert.equal(modesSet().at(-1), "auto");
+    assert.ok(!setModes().includes("accept-edits"), "never unsandboxed");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a bypass turn over several requests (task cards and their results, a question and its answer) stays unsandboxed in one process", async () => {
+  const { adapter, pool } = rig({ taskCardGapMs: 0 });
+  const cwd = workdir();
+  try {
+    const who = asPerson("s-1", "bypassPermissions");
+    const { served } = await followCards(adapter, cwd, [user("task list")], tasking, (uses) => resultsFor(uses), who);
+    assert.ok(served.length >= 3, "several requests");
+    assert.equal(stopReason(served.at(-1)!.text), "end_turn");
+    const first = [user("ask")];
+    const card = await serve(adapter, asking(cwd, first), { who: asPerson("s-2", "bypassPermissions") });
+    const [use] = toolUses(card.text);
+    assert.ok(use);
+    const done = await serve(adapter, asking(cwd, [...first, cardMessage(card.text), answeredResult(use!.id, [[COLOR, "red"]])]), { who: asPerson("s-2", "bypassPermissions") });
+    assert.equal(stopReason(done.text), "end_turn");
+    assert.deepEqual(setModes(), ["accept-edits", "accept-edits"], "one switch per process, none mid-turn");
+    assert.equal(starts(), 2, "one process per conversation, never restarted");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a card's result after leaving bypass, or with no fresh bypass report, puts agy back in a sandboxed or asking mode before it goes on", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    for (const [session, after, wanted] of [["s-1", { session: "s-1" }, "default"],["s-2", staleBypass("s-2"), "auto"], ["s-3", asPerson("s-3", "default"), "default"]] as [string, AgentRequest, string][]) {
+      const first = [user("ask")];
+      const card = await serve(adapter, asking(cwd, first), { who: asPerson(session, "bypassPermissions") });
+      const [use] = toolUses(card.text);
+      assert.ok(use, card.text);
+      assert.equal(setModes().at(-1), "accept-edits");
+      const done = await serve(adapter, asking(cwd, [...first, cardMessage(card.text), answeredResult(use!.id, [[COLOR, "red"]])]), { who: after });
+      assert.equal(stopReason(done.text), "end_turn", done.text);
+      assert.equal(setModes().at(-1), wanted, JSON.stringify(after));
+    }
+  } finally {
+    await pool.close();
+  }
+});
+
+test("leaving bypass mid-turn holds for agy's permission requests while the mode switch is still unanswered", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = [user("ask")];
+    const card = await serve(adapter, asking(cwd, first), { who: asPerson("s-1", "bypassPermissions") });
+    const [use] = toolUses(card.text);
+    assert.ok(use);
+    // agy asks before a command while the switch to the person's dontAsk mode is unanswered: denied, not
+    // allowed as the bypass turn would.
+    fs.writeFileSync(path.join(state, "permission-on-set-mode"), "");
+    const done = await serve(adapter, asking(cwd, [...first, cardMessage(card.text), answeredResult(use!.id, [[COLOR, "red"]])]), { who: asPerson("s-1", "dontAsk") });
+    assert.equal(stopReason(done.text), "end_turn", done.text);
+    assert.deepEqual((agyLog() as (LogEntry & { midSwitchPermission?: string })[]).filter((e) => e.midSwitchPermission).map((e) => e.midSwitchPermission), ["deny"]);
+    assert.equal(setModes().at(-1), "default");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a bypass turn for a process once in auto that holds background commands switches its mode in place instead of restarting it", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = [user("dev server")];
+    const one = await serve(adapter, request(cwd, first), { who: asPerson("s-1", "auto") });
+    assert.equal(one.status, 200, one.text);
+    assert.equal(modesSet().at(-1), "auto");
+    const two = await serve(adapter, asking(cwd, [...first, assistant(answer(one.text)), user("run ls")]), { who: asPerson("s-1", "bypassPermissions") });
+    assert.equal(stopReason(two.text), "end_turn");
+    assert.equal(starts(), 1, "kept: a restart would end the dev server");
+    assert.equal(modesSet().at(-1), "accept-edits");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("agy replaced while its process is set up: the prompt goes to a new process on the new binary", async () => {
+  const { adapter, pool, warnings } = binaryRig();
+  const cwd = workdir();
+  try {
+    const first = [user("hello")];
+    const one = await serve(adapter, request(cwd, first), { who: asPerson("s-1") });
+    assert.equal(one.status, 200, one.text);
+    // The next turn's warm process is set to another mode; agy replaces itself as it does.
+    fs.writeFileSync(path.join(state, "replace-agy-on-set-mode"), cli);
+    const two = await serve(adapter, asking(cwd, [...first, assistant(answer(one.text)), user("again")]), { who: asPerson("s-1", "default") });
+    assert.equal(two.status, 200, two.text);
+    const pids = startPids();
+    assert.equal(pids.length, 2, "reopened");
+    const sent = agyLog().filter((e) => e.prompt !== undefined && e.prompt.includes("again"));
+    assert.deepEqual(sent.map((e) => e.pid), [pids[1]], "the prompt went to the new process only");
+    assert.equal(agyLog().filter((e) => e.method === "session/new").length, 1, "the same agy session");
+    assert.ok(await until(() => !alive(pids[0]!), 5_000));
+    assert.equal(warnings.length, 0, "the adapter's own line, not the pool's");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a conversation's retired process has exited before its agy session is reopened", async () => {
+  const { adapter, pool } = binaryRig();
+  const cwd = workdir();
+  fs.writeFileSync(path.join(state, "linger"), "");
+  try {
+    const first = [user("hello")];
+    const one = await serve(adapter, request(cwd, first), { who: asPerson("s-1") });
+    assert.equal(one.status, 200, one.text);
+    replaceAgy();
+    assert.equal(pool.checkBinaries(), 1, "closed: it ignores SIGTERM and goes only at the SIGKILL that follows");
+    const two = await serve(adapter, request(cwd, [...first, assistant(answer(one.text)), user("again")]), { who: asPerson("s-1") });
+    assert.equal(two.status, 200, two.text);
+    const started = (agyLog() as (LogEntry & { othersAlive?: number[] })[]).filter((e) => e.event === "start");
+    assert.equal(started.length, 2);
+    assert.deepEqual(started[1]!.othersAlive, [], "the old process was gone when the new one started");
   } finally {
     await pool.close();
   }
