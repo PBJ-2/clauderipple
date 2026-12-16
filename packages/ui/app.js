@@ -2027,6 +2027,21 @@ function classifierFollowsTo(config) {
   return provider && provider.type !== "anthropic" ? found : null;
 }
 
+// The router's own Auto mode review (autoModeSafeguards) can only ask a provider that speaks Messages:
+// Claude itself or an Anthropic-compatible one. A check aimed at any other kind, directly or through
+// where Sonnet 5 is routed, ends as "unavailable" and the action is asked about as before, which is
+// safe but looks like the switch does nothing. These are the providers the review cannot use.
+const SAFEGUARD_TARGET_TYPES = new Set(["anthropic", "anthropic-compatible"]);
+function safeguardsUnsupported(config) {
+  if (!config || config.autoModeSafeguards !== true) return [];
+  const providers = config.providers || {};
+  const rows = classifierRowsOf(config.autoModeClassifier);
+  const names = [rows.first, rows.rest, classifierFollowsTo(config)]
+    .filter((target) => target && providers[target.provider] && !SAFEGUARD_TARGET_TYPES.has(providers[target.provider].type))
+    .map((target) => target.provider);
+  return [...new Set(names)];
+}
+
 // A Claude account-pool provider answers with whatever the signed-in account can use, so one without
 // a model list is offered with the Claude catalogue. A list would make it the routing owner of those
 // ids for every request, not just this one, which is why a classifier's own provider has none.
@@ -2085,10 +2100,55 @@ function renderAutoClassifier() {
   if (!box || !currentConfig) return;
   const rows = classifierRowsShown();
   const groups = classifierGroups(currentConfig);
-  box.replaceChildren(classifierRow("first", rows.first, groups), classifierRow("rest", rows.rest, groups));
+  const safeguards = modSwitch("auto-safeguards", safeguardsShown(), t("classifier.safeguards"), toggleSafeguards);
+  box.replaceChildren(classifierRow("first", rows.first, groups), classifierRow("rest", rows.rest, groups), cell(t("classifier.safeguards"), safeguards, t("classifier.safeguardsHelp"), "switch-top"));
+  const unsupported = safeguardsUnsupported(currentConfig);
+  const safeguardsNote = $("#client-auto-safeguards-note");
+  if (safeguardsNote) {
+    safeguardsNote.hidden = unsupported.length === 0;
+    safeguardsNote.textContent = unsupported.length ? t("classifier.safeguardsUnsupported", { names: unsupported.join(", ") }) : "";
+  }
   const note = $("#client-auto-classifier-note");
   const pool = Object.values(currentConfig.providers || {}).some((provider) => provider.type === "anthropic" && isTargetProvider(provider));
   if (note) note.hidden = pool;
+}
+
+// Whether the router answers Claude Code's server-side Auto mode review for a routed model itself
+// (config autoModeSafeguards). It reuses the two checks above, so nothing else is chosen here.
+// The switch is a safety setting, so its saves follow the classifier rows' rules: one at a time on the
+// same queue, and a click that a newer click has overtaken is dropped, so the last click is what is
+// stored (a 409 replay of an older "on" could otherwise land after a newer "off" and leave it on).
+// Until it is stored the switch is drawn from the click, as the status refresh redraws it too.
+let safeguardsPending = null;
+let safeguardsGeneration = 0;
+function safeguardsShown() {
+  return safeguardsPending !== null ? safeguardsPending : currentConfig.autoModeSafeguards === true;
+}
+function toggleSafeguards(enabled) {
+  safeguardsPending = enabled;
+  const generation = ++safeguardsGeneration;
+  classifierSaving = classifierSaving.then(async () => {
+    if (generation !== safeguardsGeneration) return;
+    try {
+      const next = clone(await latestConfig());
+      if (generation !== safeguardsGeneration) return;
+      if (enabled) next.autoModeSafeguards = true;
+      else delete next.autoModeSafeguards;
+      const out = await configRequest(next);
+      currentConfig = next;
+      if (generation !== safeguardsGeneration) return;
+      safeguardsPending = null;
+      renderAutoClassifier();
+      configSaved(out, t("classifier.safeguardsSaved"));
+    } catch (error) {
+      if (generation === safeguardsGeneration) {
+        safeguardsPending = null;
+        renderAutoClassifier();
+      }
+      toast(t("common.saveFailed"), true, error.message);
+    }
+  });
+  return classifierSaving;
 }
 
 function classifierRowValue(stage) {

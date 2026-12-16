@@ -566,6 +566,13 @@ export type Config = {
    * may be "native": a request neither claims goes through ordinary routing, as without the setting.
    */
   autoModeClassifier?: Partial<ClassifierTarget> & { stage1?: ClassifierTarget | "native" };
+  /**
+   * Opt-in: answer Claude Code's server-side Auto mode review (`safeguards` on the request) for a
+   * routed model, with the router's own two-stage review through the targets above (ARCHITECTURE §2,
+   * "Auto mode review for routed models"). Off by default; a side left on "Claude Code default" uses
+   * Sonnet 5 through ordinary routing, as the CLI's own classifier requests do.
+   */
+  autoModeSafeguards?: boolean;
   direct: DirectRule[];
   /** Short names usable in "[[ripple: sol@xhigh]]" markers and "@effort" suffixes. */
   aliases: Record<string, string>;
@@ -922,6 +929,7 @@ export function validate(c: Config): string[] {
   if (c.processPriority !== undefined && !PROCESS_PRIORITIES.includes(c.processPriority as ProcessPriority)) {
     errors.push('processPriority must be "below-normal", "normal", "above-normal" or "high"');
   }
+  if (c.autoModeSafeguards !== undefined && typeof c.autoModeSafeguards !== "boolean") errors.push("autoModeSafeguards must be true or false");
   if (c.autoModeClassifier !== undefined) {
     const settings = c.autoModeClassifier;
     if (!settings || typeof settings !== "object") errors.push("autoModeClassifier must be an object");

@@ -105,10 +105,12 @@ function loadSave(stored: Record<string, unknown> = { providers }) {
     gets: [] as (() => void)[],
     puts: [] as (() => void)[],
     writes: [] as Record<string, unknown>[],
+    /** What the review switch was last drawn as. */
+    shown: undefined as boolean | undefined,
   };
   const save = new Function("h", `
     let currentConfig = JSON.parse(JSON.stringify(h.stored));
-    const clone = (value) => JSON.parse(JSON.stringify(value)), t = (key) => key, toast = () => {};
+    const clone = (value) => JSON.parse(JSON.stringify(value)), t = (key) => key, toast = () => {}, configSaved = () => {};
     const routeFromTarget = (value) => { if (!value) return null; const [provider, model] = JSON.parse(value); return { provider, model }; };
     const $ = (selector) => {
       if (selector === "#client-auto-classifier") return { replaceChildren: () => {} };
@@ -118,16 +120,67 @@ function loadSave(stored: Record<string, unknown> = { providers }) {
     };
     // The page's own renderAutoClassifier runs below; drawing a row records what it would select.
     const classifierGroups = () => [];
+    // The review switch row is drawn beside the two rows; the test only reads what the switch shows.
+    const modSwitch = (key, checked) => { h.shown = checked; return null; }, cell = () => null, safeguardsUnsupported = () => [];
     const classifierRow = (stage, saved) => { h.rows[stage] = saved ? JSON.stringify([saved.provider, saved.model]) : ""; return null; };
     const latestConfig = () => new Promise((resolve) => h.gets.push(() => resolve(currentConfig = clone(h.stored))));
     const configRequest = (next) => new Promise((resolve) => h.puts.push(() => { h.stored = clone(next); h.writes.push(clone(next)); resolve({}); }));
     ${block("function isTargetProvider(", "function groupedModels(")}
     ${block("/** The two rows a setting shows", "// Claude Code refuses these")}
     ${block("function renderAutoClassifier(", "function clientPickerSelections(")}
-    return { save: saveAutoClassifier, redraw: renderAutoClassifier };
-  `)(h) as { save: () => Promise<void>; redraw: () => void };
+    return { save: saveAutoClassifier, redraw: renderAutoClassifier, toggle: toggleSafeguards };
+  `)(h) as { save: () => Promise<void>; redraw: () => void; toggle: (enabled: boolean) => Promise<void> };
   return { h, ...save };
 }
+
+test("overlapping review switch clicks store the last one, and the switch shows it meanwhile", async () => {
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const stored = (h: { stored: Record<string, unknown> }) => h.stored.autoModeSafeguards;
+
+  // Off is clicked while the write of "on" is on its way: "on" lands, then "off" is the final word.
+  {
+    const { h, toggle, redraw } = loadSave();
+    void toggle(true);
+    await flush(); h.gets.shift()!(); await flush();
+    assert.equal(h.puts.length, 1, "the first click is being written");
+    redraw();
+    assert.equal(h.shown, true, "a status redraw shows the click, not the stored setting");
+    const second = toggle(false);
+    h.puts.shift()!(); await flush();
+    h.gets.shift()!(); await flush(); h.puts.shift()!();
+    await second;
+    assert.deepEqual(h.writes.map((write) => write.autoModeSafeguards), [true, undefined]);
+    assert.equal(stored(h), undefined, "the switch ends off, as the last click said");
+    redraw();
+    assert.equal(h.shown, false);
+  }
+
+  // Off is clicked while "on" is still reading the config: "on" never writes.
+  {
+    const { h, toggle } = loadSave();
+    void toggle(true);
+    await flush();
+    const second = toggle(false);
+    h.gets.shift()!(); await flush();
+    h.gets.shift()!(); await flush(); h.puts.shift()!();
+    await second;
+    assert.deepEqual(h.writes.map((write) => write.autoModeSafeguards), [undefined], "an overtaken click is dropped");
+  }
+
+  // A review click and a classifier row save share one queue and each keeps the other's field.
+  {
+    const { h, toggle, save } = loadSave();
+    void toggle(true);
+    await flush(); h.gets.shift()!(); await flush(); h.puts.shift()!(); await flush();
+    // The landed save redrew the rows from what it stored; the row is chosen after that.
+    h.rows.first = JSON.stringify([sonnet.provider, sonnet.model]);
+    const rows = save();
+    await flush(); h.gets.shift()!(); await flush(); h.puts.shift()!();
+    await rows;
+    assert.equal(stored(h), true, "the row save started from the router's config, which already had the switch on");
+    assert.ok(h.stored.autoModeClassifier, "and wrote its own rows");
+  }
+});
 
 test("overlapping classifier saves store the last choice", async () => {
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -412,6 +465,7 @@ function loadStoredWarnings(extra: { stored: Record<string, unknown>; server?: R
     };
     const $all = () => h.slotRows.map((row) => ({ _get: () => row }));
     const classifierGroups = () => [];
+    const modSwitch = () => null, cell = () => null;
     const classifierRow = (stage, saved) => { h.rows[stage] = saved ? JSON.stringify([saved.provider, saved.model]) : ""; return null; };
     const latestConfig = async () => clone(h.server);
     const api = async () => clone(h.server);
@@ -474,4 +528,21 @@ test("saving a mapping redraws an open Models tab from the stored config", async
   await saveSlots();
   assert.equal(h.warn.hidden, false);
   assert.equal(h.detailDrawn, 1, "the Models tab is drawn again after the mapping save");
+});
+
+test("the review hint names a check target that cannot do the review", () => {
+  const source = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
+  const from = source.indexOf("const SAFEGUARD_TARGET_TYPES");
+  const to = source.indexOf("\n}\n", source.indexOf("function safeguardsUnsupported(")) + 3;
+  assert.ok(from > 0 && to > from, "app.js no longer holds safeguardsUnsupported where this test reads it");
+  const { classifierRowsOf, classifierFollowsTo } = loadTranslation() as unknown as Record<string, unknown>;
+  const unsupported = new Function("classifierRowsOf", "classifierFollowsTo", `${source.slice(from, to)}\nreturn safeguardsUnsupported;`)(
+    classifierRowsOf,
+    classifierFollowsTo ?? (() => null),
+  ) as (config: unknown) => string[];
+  const base = { providers: { ...providers, compat: { type: "anthropic-compatible" } } };
+  assert.deepEqual(unsupported({ ...base, autoModeSafeguards: true, autoModeClassifier: luna }), ["chatgpt"]);
+  assert.deepEqual(unsupported({ ...base, autoModeSafeguards: true, autoModeClassifier: haiku }), []);
+  assert.deepEqual(unsupported({ ...base, autoModeSafeguards: true, autoModeClassifier: { provider: "compat", model: "m" } }), []);
+  assert.deepEqual(unsupported({ ...base, autoModeClassifier: luna }), [], "off means no hint");
 });

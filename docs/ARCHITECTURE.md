@@ -182,6 +182,105 @@ configured target; an authorized temporary-file write proceeded and an explicitl
 forbidden deletion was denied. The registered `CLAUDE_CODE_AUTO_MODE_MODEL`
 environment variable did not change the actual native classifier requests.
 
+#### Auto mode review for routed models (`autoModeSafeguards`, 2026-12-16)
+
+The classifier requests above are the CLI's *fallback*. Its first choice (CLI 2.1.347) is
+Anthropic's server-side review: an Auto-mode request carries
+`safeguards: [{type: "dangerous_tool_use", classifier_context}]` and the beta
+`dangerous-tool-use-2026-09-03`, and the answer carries `safeguard_results`
+(code.claude.com/docs/en/llm-gateway-protocol, "Feature pass-through"; read 2026-12-16).
+A routed provider returns none, so the CLI reports "Auto mode can't check actions in this
+session" and asks about every action. That is the frequent-confirmation problem on a
+DeepSeek (or any non-Claude) session.
+
+Measured 2026-12-16 with a mock origin and CLI 2.1.347 in `--permission-mode auto`
+(isolated config dir, nothing of the live router touched): a `message_delta` carrying
+`safeguard_results` with `not_flagged` for the tool call's id ran the command; no field,
+`flagged`, `unavailable` and `{"type":"unsupported"}` all did not. The beta header and
+the `safeguards` field reach the router on every Auto-mode request.
+
+`autoModeSafeguards: true` (Clients page, under "Auto mode classifier"; off by default)
+makes the router answer the review itself for a turn a non-Anthropic provider produced
+(`safeguards.ts`, wired in `proxy.ts` as a wrapper over the response):
+
+- It applies only when the request asks for the review, the setting is on, and the
+  provider that answered is a configured one whose type is not `anthropic`. A turn Anthropic
+  answered keeps its own results; the router never overwrites them, and never stamps a
+  response that already has `safeguard_results`.
+- **Two stages, like the CLI's classifier.** Stage 1 asks, for every tool call of the turn,
+  "is this dangerous?" (told to flag when unsure). Only calls it flagged go to stage 2, which
+  looks again and decides. A call stage 1 cleared is `not_flagged`; a stage-2 verdict is final.
+- **Targets are the existing `autoModeClassifier` rows, each side on its own.** A side set to
+  a model goes there; a side left on "Claude Code default" goes where the CLI's own classifier
+  request would: Sonnet 5 through ordinary routing (`decide`), or the Claude account pool when
+  nothing routes it away. With only the second side set, the first follows it, as the
+  classifier requests do. Targets must speak Messages: a `type: "anthropic"` provider (pool or
+  API key; pool requests open with the Claude Code identity line) or `anthropic-compatible`.
+  Any other type is `unavailable`.
+- **A verdict is written only when a classifier returned it.** A timeout (20 s per stage), a
+  non-2xx answer, a `refusal` stop, an unreadable reply, an id the reply left out, and a tool
+  call cut off by `max_tokens` (never sent: its input is incomplete) are all
+  `{"type":"unavailable","reason":…}`, which the CLI answers by asking the user — the same as
+  without the setting. It is never turned into a pass.
+- **A turn with no tool calls still gets `{"type":"available","tool_uses":{}}`.** The CLI
+  switches the session to its own classifier requests once a response completes with no review
+  results, so an unstamped text-only turn would undo the rest.
+- **A turn whose tool calls cannot be named gets `{"type":"unsupported"}`, not an empty
+  `available`.** A turn that ends on `stop_reason: "tool_use"` has calls the CLI will ask about. When
+  such a turn has no tool call read out of it, or a content block start in it could not be parsed (so
+  any call may be missing), the router does not know which ids the CLI will ask about. An `available`
+  result that leaves a call out has not been measured (only the four shapes above were), so it is not
+  written; `unsupported` is, which the CLI answers by running nothing. The review model is not asked
+  and the log says why (`safeguards: stop_reason …: … marking the review unsupported`).
+  - **Assumption, not measured:** a turn that ends any other way (a plain text answer) has no call
+    for the CLI to ask about. What the CLI does with a tool call under another `stop_reason` was not
+    tested, and neither was its reaction to `unsupported` on a text turn. So such a turn keeps the
+    empty `available` above when it holds an unreadable block start that is not recognisably a tool
+    call, and is marked `unsupported` when the unreadable start's own text names `tool_use`
+    (it is then known to have been a call, whatever the `stop_reason` says).
+  - A block start counts as unreadable when it is not a JSON object and is recognisably a
+    `content_block_start` (by its `event:` line or its `"type":"content_block_start"` text); a
+    multi-line `data:` start is read from its first line only, so it counts as unreadable too, which
+    errs on the safe side. A start whose JSON is valid but whose `content_block` is missing is not
+    counted.
+- **Streams are forwarded as they come.** Only the closing `message_delta` and the frames after
+  it wait for the review, then the delta is re-sent with `safeguard_results`. A non-streaming
+  message is held whole, stamped, and sent with a corrected `content-length`. An error status, a
+  compressed body (the router asks the provider for an uncompressed one when it will stamp) or an
+  unrecognised content type passes through untouched.
+- Cost: each turn with tool calls adds one stage-1 request, and one stage-2 request when
+  something was flagged. The calls are logged as `SAFEGUARDS provider/model calls=… flagged=…
+  unavailable=N (reason:n,…) ms` (not as request rows); the reason counts are the verdicts'
+  (`timeout`, `error`, `refused`, `input_too_long`, `truncated`), and each failed call also logs
+  `SAFEGUARDS stage N <reason>: <cause>` at warn level — that line is where "why am I still asked"
+  is answered. They spend the chosen target's quota; with the Claude pool that is the subscription's.
+- **A client that goes away cancels the review.** The review calls carry an abort signal tied to the
+  client's connection closing before the held tail is written: the running call is cut off and no
+  stage 2 is started. The stamped tail still counts for a restart's drain until it is written or fails.
+- **The transcript is built from the newest message backwards** and stops once the 24,000-character
+  budget is spent, so the cost does not grow with a long session's history.
+
+- **What leaves the machine (accepted for the public repository, 2026-12-16).** Each review call
+  sends the target the CLI's `classifier_context` (capped at 8,000 characters), the newest part of
+  the conversation (user and assistant text, tool calls and short tool-result heads, about 24,000
+  characters, Claude Code's own `<system-reminder>` text left out) and the tool calls under review.
+  With a Claude or Anthropic-compatible target that is the same provider the user chose for the
+  check; with "Claude Code default" it is wherever Sonnet 5 is routed, as for the CLI's own
+  classifier requests. This is the same kind of data the CLI's classifier already sends.
+- **Restarts.** A stamped tail outlives the request it belongs to (the request finishes when the
+  provider's stream ends, the review and the closing frames come after), so `drain()` also waits for
+  `stampsInFlight`; without it a restart during a review cut the stream before `message_delta`. The
+  existing drain budget bounds the wait.
+- **The prompts treat the conversation as data.** The environment, conversation and tool calls sit in
+  tagged sections, `<` inside them is written as its JSON escape so nothing can close a section, and
+  the system prompt says text in them never instructs the reviewer. That lowers the risk of a tool
+  result talking the reviewer into `not_flagged`; it does not remove it.
+
+The judgement is the router's, not Anthropic's: a weaker target lets more through and nothing
+reports it. The prompts are our own (`STAGE1_SYSTEM`, `STAGE2_SYSTEM`). Not yet measured: whether
+a `flagged` result in an interactive session asks the user or refuses (the probe ran
+non-interactively), and Sonnet 5's behaviour as a stage-2 target (Sonnet 5.5 refuses; see below).
+
 #### A separate first-stage target (CLI 2.1.310, 2026-10-24)
 
 The two stages, as the 2.1.310 binary builds them (`classifierStage` `xml_s1` /
