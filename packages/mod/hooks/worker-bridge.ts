@@ -220,6 +220,25 @@ export class StopTail {
   }
 }
 
+/**
+ * Polling while the session is idle with agents of its own still running, on an Antigravity agent model: agy's workers
+ * that went out as this session's Claude Code agents can be ended only by this mod (`stopAgents`), and the router asks
+ * a mod only while it polls (`modAlive`, 15 s). An idle session stopped polling, so agy in a fork that took the work
+ * over was told every such stop "could not be delivered" (router workers.ts `unreachable`). At most one look per
+ * `EVERY_MS` (`look`): the caller then reads whether such agents run.
+ */
+export class IdleAgentPoll {
+  static readonly EVERY_MS = 5_000
+  private last = Number.NEGATIVE_INFINITY
+
+  /** Whether to look at `now` (once per `EVERY_MS`); a look starts the next interval. */
+  look(now: number): boolean {
+    if (now - this.last < IdleAgentPoll.EVERY_MS) return false
+    this.last = now
+    return true
+  }
+}
+
 /** Whether the router's refusal of a worker's report (409) says the job was stopped by agy (`{ ok: false, stopped: true }`). */
 export function refusalStopped(text: string): boolean {
   try { return asObject(JSON.parse(text)).stopped === true } catch { return false }

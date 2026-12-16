@@ -9,7 +9,7 @@ import { debugText, langFrom, langFromEnv, t } from './i18n'
 import type { Lang } from './i18n'
 import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, modeReportDue, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge, type ModeReport } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
-import { BRIDGE_CAPS, DeliveryLedger, StopLedger, StopTail, bridgeSpawnModelArg, buildBridgePrompt, finishedBridgeOf, isNativeAgent, isWorkerNotice, markFinishedStopped, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, refusalStopped, rememberFinishedBridge, resolveBridgeSubagentType, taskStopEnded, withNativeAgents, type BridgeJobOffer, type FinishedBridge } from './worker-bridge'
+import { BRIDGE_CAPS, DeliveryLedger, IdleAgentPoll, StopLedger, StopTail, bridgeSpawnModelArg, buildBridgePrompt, finishedBridgeOf, isNativeAgent, isWorkerNotice, markFinishedStopped, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, refusalStopped, rememberFinishedBridge, resolveBridgeSubagentType, taskStopEnded, withNativeAgents, type BridgeJobOffer, type FinishedBridge } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
 import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom, modeKey, modeOver, quotaWindows, resetProvider, routingSettings } from './modes'
 import type { QuotaWindow } from './modes'
@@ -2771,6 +2771,8 @@ const finishedBridges = new Map<string, FinishedBridge>()
 const stopLedger = new StopLedger()
 /** Polling after a main turn ends, so a stop agy asked for at its end still reaches the mod, even through a router restart. */
 const stopTail = new StopTail()
+/** Polling while idle with this session's agents still running on an Antigravity agent model, so agy's stops reach them. */
+const idleAgentPoll = new IdleAgentPoll()
 /** How long a bridged worker's wait on background work of its own counts as progress, in one-minute ticks (2 hours). */
 const WAIT_TICKS_MAX = 120
 const pendingBridges: PendingBridgeRoute[] = []
@@ -3095,9 +3097,13 @@ async function runBridgedWorkerJob($: EngineInterface, admin: string, session: s
 
 async function pollWorkerJobs($: EngineInterface): Promise<void> {
   if (workerJobsPolling) return
-  if (currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && unsentDeliveryAcks.size === 0 && !nativeLive && workerDeliveryUntil === 0 && !deliveries.holding() && !stopTail.running() && !stopLedger.pending()) return
+  const quiet = currentTurn === null && bridgedByJob.size === 0 && unsentWorkerResults.size === 0 && unsentDeliveryAcks.size === 0 && !nativeLive && workerDeliveryUntil === 0 && !deliveries.holding() && !stopTail.running() && !stopLedger.pending()
+  // Idle with nothing of the bridge's own: polled only while agents of this session run on an Antigravity agent model
+  // (`IdleAgentPoll`), so a stop agy asks for one of them (from a fork that took the work over) reaches this mod.
+  if (quiet && !idleAgentPoll.look(await $.clock.now())) return
   workerJobsPolling = true
   try {
+    if (quiet && !((await read($, agents)).some(a => a.state === 'running') && await onAgyModel($))) return
     const now = await $.clock.now()
     if (workerDeliveryUntil && now > workerDeliveryUntil) workerDeliveryUntil = 0
     stopTail.open(now)

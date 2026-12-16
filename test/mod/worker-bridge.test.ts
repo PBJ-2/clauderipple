@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BRIDGE_CAPS, DELIVERY_IDLE_GRACE_MS, DeliveryLedger, FINISHED_BRIDGES_MAX, FINISHED_BRIDGES_MS, StopLedger, StopTail, deliveryBackoffMs, finishedBridgeOf, markFinishedStopped, refusalStopped, rememberFinishedBridge, taskStopEnded, type FinishedBridge, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
+import { BRIDGE_CAPS, DELIVERY_IDLE_GRACE_MS, DeliveryLedger, FINISHED_BRIDGES_MAX, FINISHED_BRIDGES_MS, IdleAgentPoll, StopLedger, StopTail, deliveryBackoffMs, finishedBridgeOf, markFinishedStopped, refusalStopped, rememberFinishedBridge, taskStopEnded, type FinishedBridge, bridgeSpawnModelArg, buildBridgePrompt, isNativeAgent, NATIVE_PREFIX, nativeAgentRec, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, resolveBridgeSubagentType, withNativeAgents } from "../../packages/mod/hooks/worker-bridge.ts";
 import { MOD_CAP_STOP_AGENTS, WorkerBridge } from "../../packages/router/src/providers/antigravity-cli/workers.ts";
 
 test("parseBridgeDelivery takes the router's own worker notification and nothing else", () => {
@@ -450,6 +450,30 @@ test("the poll goes on after a main turn ends for 5 s, and past that while no po
   turn.end();
   assert.equal(turn.running(), false);
   assert.equal(turn.open(500_001), false);
+});
+
+test("an idle session whose agents still run looks every 5 s, often enough that the router counts its mod alive and a fork's stop of an inherited agent reaches it (2026-12-16, `unreachable`)", () => {
+  const looks = new IdleAgentPoll();
+  assert.equal(looks.look(1_000), true, "the first idle tick looks");
+  assert.equal(looks.look(2_000), false);
+  assert.equal(looks.look(1_000 + IdleAgentPoll.EVERY_MS - 1), false);
+  assert.equal(looks.look(1_000 + IdleAgentPoll.EVERY_MS), true);
+  // The router's window for a live mod (15 s) holds two such polls: the launching session counts as polling.
+  const bridge = new WorkerBridge();
+  const poll = (session: string) => bridge.poll(session, [], new Map(), new Map(), undefined, [MOD_CAP_STOP_AGENTS]);
+  try {
+    bridge.noteLaunch("s-parent", "toolu_agyw_cccc", "wk_cccccccccccccccc", "Inherited");
+    bridge.noteLaunchAgent("toolu_agyw_cccc", "aInherit0000002");
+    poll("s-parent");
+    bridge.follow("s-parent", "s-fork");
+    poll("s-fork");
+    assert.ok(IdleAgentPoll.EVERY_MS * 2 < 15_000);
+    assert.equal(bridge.modAlive("s-parent", Date.now() + IdleAgentPoll.EVERY_MS), true);
+    assert.deepEqual(bridge.stop("s-fork", "wk_cccccccccccccccc"), { kind: "requested", named: true });
+    assert.deepEqual(poll("s-parent").stopAgents, ["aInherit0000002"], "the parent's next idle poll is told to end its agent");
+  } finally {
+    bridge.close();
+  }
 });
 
 test("a stopped bridged worker's report that beat the mod's poll: the router's 409 says `stopped`, and the mod marks its finished bridge stopped, so the later reports are swallowed (2026-12-14, round 2)", () => {
