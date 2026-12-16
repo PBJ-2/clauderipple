@@ -868,9 +868,12 @@ test("agy stops a worker it started as a Claude Code agent: the mod is told its 
     assert.match(quiet.outcome.note ?? "", /agy not run/);
     assert.equal(prompts().length, count);
     assert.ok(lines.some((line) => /1 notification of workers agy stopped; not told to agy/.test(line)), `logged: ${lines.join(" | ")}`);
+    // Its response says so in a line, as Claude answers a stopped agent's notification: an empty one made Claude Code
+    // ask again for "visible output" (2026-12-16 18:16:59, cdede7db).
+    assert.equal(answer(quiet.text), "✓ Stopped: UI check");
 
     // Beside another worker's report only that one is told, and a stopped agent's later report (it woke again) likewise.
-    const more = [...afterRestart, assistant(answer(toldBefore.text)), woke(gone, notification({ taskId: "aAPI000000000002", toolUseId: uses[1]!.id, summary: "Agent \"API check\" finished", result: "API fine" }), notification({ taskId: "aUI0000000000001", status: "completed", summary: "Agent \"UI check\" finished", result: "UI LATE REPORT" }))];
+    const more = [...afterRestart, assistant(answer(toldBefore.text)), woke(gone), assistant(answer(quiet.text)), woke(notification({ taskId: "aAPI000000000002", toolUseId: uses[1]!.id, summary: "Agent \"API check\" finished", result: "API fine" }), notification({ taskId: "aUI0000000000001", status: "completed", summary: "Agent \"UI check\" finished", result: "UI LATE REPORT" }))];
     const told = await serve(r.adapter, request(cwd, more));
     assert.equal(told.status, 200, told.text);
     assert.equal(prompts().at(-1), `Worker 'API check' (job ${apiJob}) finished (completed): API fine`);

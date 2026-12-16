@@ -561,6 +561,15 @@ async function plainAgent() {
             }, wait);
             break;
           }
+          // "reject-steer-once" (once): agy refuses the steer while its running prompt has an answer it has not read
+          // yet, in the words agy used on 2026-12-15 13:40:31, then speaks (it read the answer) and takes the next.
+          if (fs.existsSync(path.join(state, "reject-steer-once"))) {
+            fs.rmSync(path.join(state, "reject-steer-once"));
+            log({ steerRejected: text });
+            fail(id, { code: -32603, message: `Can't add this prompt to session ${current.id}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again` });
+            setTimeout(() => { if (running === first) chunk(" (answer read)"); }, 100);
+            break;
+          }
           // "reject-steer-late" (once): the running prompt ends first, then agy refuses the steer as busy
           // all the same (it had not let go of the first yet).
           if (fs.existsSync(path.join(state, "reject-steer-late"))) {
@@ -785,7 +794,13 @@ async function plainAgent() {
             const ask = (toolCallId, command) => new Promise((resolve) => {
               update({ sessionUpdate: "tool_call", toolCallId, title: `Run ${command}`, name: "run_command", kind: "execute", status: "pending", rawInput: { CommandLine: command, Cwd: current.cwd } });
               const reqId = nextRequest++;
-              permissions.set(reqId, (res) => resolve(res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"));
+              // "answer-unread" (a marker file): agy takes a moment to read the answer it was written, as on 2026-12-15
+              // 13:40:31, so a steer sent right after it is refused while the prompt still waits.
+              permissions.set(reqId, (res) => {
+                const chosen = res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled";
+                if (fs.existsSync(path.join(state, "answer-unread"))) setTimeout(() => resolve(chosen), 400);
+                else resolve(chosen);
+              });
               send({ id: reqId, method: "session/request_permission", params: { sessionId: current.id, toolCall: { toolCallId, title: `Run ${command}`, kind: "execute", rawInput: { CommandLine: command } },
                 options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
             });

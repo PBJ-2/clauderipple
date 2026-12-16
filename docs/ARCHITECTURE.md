@@ -3431,7 +3431,18 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     answer per session (`modCaps`). For a launched worker of a session whose mod has not announced it (an
     older mod, or none has polled since a router restart), `stop` changes nothing and `stop_workers` says
     "not stopped. This Claude session's ClaudeRipple mod cannot stop it until the Claude session is restarted.
-    The worker keeps running and its report will still come to you." *Request.* From a mod that can, `stop`
+    The worker keeps running and its report will still come to you." That is what a session opened before
+    the capability (an already-open session on an older mod) gets, and only its restart (which loads the
+    current mod) changes it: 8bbdd46b's agy said so after "allowed MCP Tool stop_workers" at 12-15 11:06:46
+    and 13:33:17, with no "ended the agent" after either. An inherited agent whose launching session's mod
+    has not polled for `modAliveMs` (15 s) is answered `unreachable` ("the stop could not be delivered").
+    **The launching session keeps polling while its agents run (2026-12-16):** an idle session's mod used
+    to stop polling once it had no turn and no bridged job, so a fork's stop of an agent the parent
+    launched was never deliverable. On an Antigravity agent model, an idle mod with an agent of its own
+    still `running` now polls at most every 5 s (`IdleAgentPoll`, register.tsx `pollWorkerJobs`), inside
+    the router's 15 s window. Not observed in the logs (`stop_workers` results are not logged); test:
+    test/mod/worker-bridge.test.ts "an idle session whose agents still run looks every 5 s …".
+    *Request.* From a mod that can, `stop`
     sets `Launched.asked` and answers a *request*, never "stopped": "stop requested; the app is ending this
     worker. Once it has, its report will not come. If the worker had already finished, its report still comes."
     (the agent id not yet known: "stop requested; the app has not yet said which agent runs this worker, so it is
@@ -3837,7 +3848,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   below), preceded by `Summarise the conversation only up to and including your reply / my message
   that begins "…" (the one right after my message / your reply that begins "…" and followed by N more
   messages before this request)` (`inSessionCompactionPrompt`; N from the record's chain, the message
-  before from the summarised part; an opening alone, such as "Continue", could name several messages),
+  before from the summarised part; an opening alone, such as "Continue", could name several messages).
+  **The router's own closing lines are never the cut** (`compactionCut`, 2026-12-16): a summarised part that
+  ends on one (`routerClosingTurn`: "✓ Done.", "✓ Sent: …", "✗ Not shown: …", "✗ Not run: …", the
+  notification lines), which agy never wrote or received, names agy's last real reply before it instead
+  (else the last turn that is not the router's), and N counts only what agy holds after that; the digest
+  and chain still hold the line, as Claude Code sends it back. Test: antigravity-agent.test.ts "a router
+  closing line is never the boundary of a partial compaction …",
   and writes the summary from its own memory; `/compact` would summarise the kept messages too and drop
   them from agy's own context. **A session that began with a replay** (a conversation switched to
   agy with history) got that history and the turn's message as ONE prompt, so a cut inside it, or right
@@ -4159,6 +4176,28 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   empty text block, which Anthropic refuses once the conversation goes to a Claude model (2026-12-11; a
   session's transcript that day held `content:[{type:"text",text:""}]` after the images card, and Claude
   Code then asked again with "[Your previous response had no visible output…]").
+  **No content is not enough (2026-12-16):** Claude Code asks again whenever a turn's last response has
+  no text, whatever its blocks (transcripts 8e6afa58 12-12T23:32:08 and b1dfdd2b 12-11T02:00:07/02:08:08,
+  after the images card's result; cdede7db 12-16T09:16:59 after a notification-only turn agy was not run
+  for, router.log 18:16:59 "1 notification of workers agy stopped; not told to agy" with a 593-byte empty
+  response, twice). Claude ends such a turn with a sentence, so the router does: a turn whose last
+  response would show nothing though agy acted, or that follows a card whose result continued the turn,
+  ends on a closing line (`closingLine`: "✓ Sent: <file names>" after an images card that ended the
+  answer and that the app showed, else "✓ Done."), and a notification turn agy is not run for answers in a line
+  (`notesLine`: "✓ Stopped: <label>", "✓ Already reported: <label>", "✓ Passed to the session that took
+  this work over: <label>"). The line is part of the reply, so it is in `historyDigest` and the next
+  turn continues warm; a notification turn's line is written, with the digest, only when the request's
+  history matches the record and no turn holds the key (else the response stays empty as before, never a
+  mismatch), and Claude Code's resend of that turn gets the same line. A plan refused with nothing to
+  say stays empty (`closing` ""), as Claude's turn stops there. **Nothing is claimed that did not happen
+  (2026-12-16):** an images card whose result was an error (or never came) ends on "✗ Not shown: <file
+  names>" (`notSentLine`), never "Sent"; a turn with no text whose only action was a command the person
+  (or the mode) denied, with no tool run and no other card, ends on "✗ Not run: <command title>"
+  (`notRunLine`, up to three, one line each), never "Done". Tests: "images the app did not show are not
+  'Sent' …", "a turn whose only command the person denied …". Lines are English, as Claude Code's own
+  notes. Not addressed: an empty response after a compaction summary (c787073e, 23f5de54, 12-11/12).
+  Tests: antigravity-agent.test.ts (images ending the answer, the task list after the answer, notification
+  turns told before), antigravity-agent-launch.test.ts (a stopped worker's notification).
   Not verified: whether the phone host accepts the current
   scratchpad layout (`<tmp>/claude-<uid>/s/<12 digits>/scratchpad`); it serves only cwd, added folders
   and `<tmp>/claude-<uid>/<slug>/<session id>`, so a scratchpad copy may show there as a refused file
@@ -4814,7 +4853,26 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     once, so it had not taken this one), or agy's busy answer (`busyRefusal`: "already running / in
     progress / active", "busy"; the fixture's is `-32603 "Internal error: a prompt is already running"`).
     agy 1.5.28 was measured taking every second prompt, and no busy wording for an ACP prompt was found
-    in its binary (2026-12-10), so the wording is a guess. Any other failure once the prompt before it
+    in its binary (2026-12-10), so the wording is a guess. **Measured wording (2026-12-15):** a steer sent
+    right after the person's answer to a card is written can reach agy before agy has read that answer;
+    agy refuses it "Can't add this prompt to session …: the running prompt is waiting for a permission or
+    question answer; answer it or send session/cancel, then send this prompt again" (router.log 13:40:31,
+    right after "the person answered agy's question (accept)" and "1 background-work notification(s)
+    beside the card's result go to agy's running prompt"). `busyRefusal` did not know it, and the held
+    notification waited for the prompt's end; that prompt was then cut by the watchdog (13:52:52 "agy
+    silent 600s") and Claude Code's resend got 409, so the Sol agent's report (tabripple 8bbdd46b) never
+    reached agy. Now it is a refusal (`busyRefusal` matches "can't add this prompt" and "waiting for a
+    permission or question answer"), and **held words are sent to the running prompt again as soon as agy
+    next speaks** (`retryHeld`: its next protocol message shows it read the answer), at most
+    `HELD_RETRY_MAX` (5) times a turn, else as before with the next steer or at the prompt's end. **A note
+    the person wrote on a permission card ("Other") goes before any held words** (2026-12-16): at the
+    prompt's end the note and the held words were one follow-up prompt, note first, but the retry sent the
+    words alone and the note waited for the prompt's end, so agy read the notification before the person's
+    "use the staging logs instead". `steer` now prepends the pending note to held words it sends (held
+    again, note first, should agy refuse again). Test: antigravity-agent.test.ts "a held steer never
+    overtakes the person's note on a permission card …" (fixture `answer-unread`). Test:
+    antigravity-steer.test.ts "agy refusing the steer while an answer waits unread …" (fixture
+    `reject-steer-once`: the words reach agy once, refused once, the answer carries them). Any other failure once the prompt before it
     is over came after agy may have taken and run the steer: it is never sent again (an earlier prompt's
     failure is not the turn's; the newest's fails the turn). Red-team round 3 (2026-12-10): an internal
     error after agy ran a steer was read as a refusal and the steer ran twice. Prompt numbers are never
@@ -4973,7 +5031,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   turn: Claude Code is running the tool and agy's turn goes on after it (red-team 2026-12-10). An
   unanswered `update_plan` card counts as active while agy still works, and as waiting only once agy can
   go no further without its result ("Task list"; red-team round 2, 2026-12-10). The drain's
-  log phrase names such a turn "(waiting for the person's answer)". Updates do not wait: the installer's restart (`install`, which
+  log phrase names such a turn "(waiting for the person's answer)". Checked 2026-12-15 (router.log
+  SIGTERM drains at 14:27:45, 14:32:25, 23:36:24, each naming a waiting turn): no parked turn was lost.
+  625ea602's question had been deleted with its session by the person (05:08Z, `.desktop-released.json`
+  "delete"); 5d3a029b's permission card (for `restart --force` itself) was answered after the restart and
+  reached agy ("command did not run"). The pool's close logged its withdrawal as "the person denied …"
+  (14:28:52, 14:32:57), which nobody did; it now logs "<title> denied: the permission card was withdrawn
+  without the person's answer". Test: antigravity-agent.test.ts "a permission answered after a router
+  restart cut its turn …". Updates do not wait: the installer's restart (`install`, which
   `update` and the router's auto-update run) never did, and the menu-bar app runs `restart --force`
   for its update, its failure recovery and its "Restart router" item, because it shows the CLI's
   answer only when the CLI ends — a 30-minute wait there would be a click with no reaction. A restart
@@ -5552,6 +5617,10 @@ provider:
 | A Gemini session in Claude Code's `bypassPermissions` could not run `ps` or read `~/.config/gh`, `~/Downloads`, `~/.claude` or the vault: agy's `auto` always runs commands in its terminal sandbox (2026-12-16) | §4d-iii "Terminal sandbox follows the person's permission mode": bypass runs agy's `accept-edits` with every request allowed only on the main session's report for this request (`bypassReported`; a remembered mode never unsandboxes, a worker or compaction never gets it); a process once in `auto` is restarted for it (or switched in-process while it holds background commands); a switch pending mid-turn is judged by the stricter mode; other modes unchanged. |
 | Claude Code autocompacted while agy's task card was out; the throwaway summary session started on the work (read_file, update_steps, a refused `git status`) and wrote no `<summary>` block, Claude Code refused it and sent the same compaction again, which failed too; the router still counted each as given, owed agy's `/compact` (run at the turn's end for a compaction Claude Code never made) and told the request's estimate as the context (TabRipple 8bbdd46b, router.log 2026-12-15 10:54:46/10:54:57 KST, agy sessions 4a6b0a08/6f7153b9; again 2026-12-16 00:54:52/00:55:05) | §4d-iii "Compaction", *A summary is one Claude Code adopts*: no block → asked once more for the note alone; counted and owed only with a block; the same compaction again while the same card is out gets the summary already given, agy not run. |
 | A benchmark agy sent to the background with a notification timeout kept agy's prompt open and silent; the 600 s watchdog cancelled the turn (killing the benchmark) with 529, and Claude Code's automatic retry got 409 "already handed to agy" (TabRipple 8bbdd46b, router.log 2026-12-15 13:42:36 → 13:52:52 KST; agy brain 547851ae steps 956–960) | "Claude parity", *A command agy waits on is no silence* and *Retries* ("A cut on the router's side continues"): a live waited-on command keeps the turn with a heartbeat line, bounded by its notification timeout; a router-side cut after agy acted leaves the request resumable, and the resend continues the session told what already ran. |
+| A worker's notification steered to agy right after the person answered agy's card was refused "Can't add this prompt … the running prompt is waiting for a permission or question answer"; the router did not read that as busy, held it to the prompt's end, the prompt was cut, and the Sol agent's report never reached agy (router.log 2026-12-15 13:40:31; TabRipple 8bbdd46b) | §4d-iii *Steering* ("Measured wording"): that wording is a refusal, and held words go to the running prompt again as soon as agy next speaks (`retryHeld`, at most 5 a turn). |
+| A turn whose last response had no text made Claude Code ask "[Your previous response had no visible output…]": after an images card ended agy's answer (8e6afa58 2026-12-12, b1dfdd2b 2026-12-11) and on a stopped worker's notification agy was not run for (cdede7db, router.log 2026-12-16 18:16:59) | §4d-iii images ("No content is not enough"): a closing line (`closingLine`, `notesLine`) that is part of the reply and of `historyDigest`. |
+| A router restart's close logged a withdrawn permission card as "the person denied …" though nobody answered (router.log 2026-12-15 14:28:52, 14:32:57) | "Restarts": the log says the card was withdrawn without the person's answer; parked turns are cut by design and resume on the answer. |
+| An agy fork's stop of an agent its parent session launched could not be delivered once the parent went idle: an idle mod stopped polling (`unreachable`, 2026-12-16 audit) | §4d-iii `stop_workers`: an idle mod on an agy model with agents of its own running polls every 5 s (`IdleAgentPoll`). |
 
 ### Router-owned automatic updates (2026-10-21)
 

@@ -425,13 +425,15 @@ function itemsOf(bodies: readonly string[], position: number, worker?: NotifiedW
         : waiting
           ? `A background agent${named} paused while background work of its own is still running; it did not end and may report again.${result ? ` Its result so far: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`
           : `A background agent${named} ended${status ? `: ${status}` : ""}.${result ? ` Its report: ${bounded(result, AGENT_REPORT_MAX)}` : ""}`;
-    items.push({ id, text, ...(unsaid ? { dropped: true as const } : {}), ...(mine?.elsewhere ? { elsewhere: true as const } : {}) });
+    // What the notification is about, for the person: agy's worker by its description, else Claude Code's summary.
+    const about = mine ? mine.description : label;
+    items.push({ id, text, ...(about ? { label: bounded(about, TOOL_INPUT_MAX) } : {}), ...(unsaid ? { dropped: true as const } : {}), ...(mine?.elsewhere ? { elsewhere: true as const } : {}) });
   }
   return items;
 }
 
 /** A notification as it is told: its key, its words, and `dropped` when it is not told at all (a stopped worker's). */
-export type NoteItem = { id: string; text: string; dropped?: true; /** Dropped because the worker's agy is another session's (a fork took it over): its report is kept for that agy. */ elsewhere?: true };
+export type NoteItem = { id: string; text: string; /** What it is about, for the person (a worker's description, Claude Code's summary). */ label?: string; dropped?: true; /** Dropped because the worker's agy is another session's (a fork took it over): its report is kept for that agy. */ elsewhere?: true };
 
 /** What agy is told of `items`: the words of those not dropped. */
 export function noteText(items: readonly NoteItem[]): string {
@@ -775,6 +777,40 @@ export function compactionParts(messages: unknown, shown = false, worker?: Notif
  * (`after`).
  */
 export type CompactionCut = { last: Turn; before?: Turn | undefined; after: number };
+
+/**
+ * The lines the router itself ends a response on that would otherwise show nothing (`closingLine`, `notSentLine`,
+ * `notRunLine`, `notesLine` in index.ts): Claude Code holds them as the assistant's reply and sends them back, so they
+ * are in the history digest, but agy never wrote or received them.
+ */
+const ROUTER_CLOSING = /^(?:✓ (?:Done\.|Sent: .+|Already reported(?:: .+)?|Stopped(?:: .+)?|Passed to the session that took this work over(?:: .+)?|\d+ background notifications? already reported\.)|✗ (?:Not shown|Not run): .+)$/;
+
+/** Whether an assistant turn is only a line the router wrote (`ROUTER_CLOSING`), every line of it. */
+export function routerClosingTurn(turn: Turn): boolean {
+  return turn.role === "assistant" && turn.text.trim().split("\n").every((line) => ROUTER_CLOSING.test(line.trim()));
+}
+
+/**
+ * Where an older part of the conversation ends, for what agy is told (`inSessionCompactionPrompt`): `prefix`'s last
+ * turn, but never a line the router wrote (`routerClosingTurn`: agy never received it, so "your reply" naming it
+ * would point at nothing in agy's session). When the prefix ends on one, the cut falls back to agy's last real reply
+ * before it, else the last turn that is not the router's; the turns after the cut that agy does hold count in `after`,
+ * the router's lines do not. `before` is never a router line either. `after`: how many of the session's messages
+ * follow `prefix`.
+ */
+export function compactionCut(prefix: readonly Turn[], after: number): CompactionCut {
+  const real = (turn: Turn): boolean => !routerClosingTurn(turn);
+  let at = prefix.length - 1;
+  if (at >= 0 && !real(prefix[at]!)) {
+    let reply = -1;
+    for (let i = at - 1; i >= 0; i--) if (prefix[i]!.role === "assistant" && real(prefix[i]!)) { reply = i; break; }
+    if (reply < 0) for (let i = at - 1; i >= 0; i--) if (real(prefix[i]!)) { reply = i; break; }
+    if (reply >= 0) at = reply;
+  }
+  let before: Turn | undefined;
+  for (let i = at - 1; i >= 0; i--) if (real(prefix[i]!)) { before = prefix[i]; break; }
+  return { last: prefix[at]!, ...(before ? { before } : {}), after: after + prefix.slice(at + 1).filter(real).length };
+}
 
 // ---- What agy is asked for a summary (2026-12-10) -----------------------------------------------
 //

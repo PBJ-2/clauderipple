@@ -558,6 +558,27 @@ test("agy refusing the steer while its prompt runs: the words go to agy once tha
   }
 });
 
+test("agy refusing the steer while an answer waits unread: the words reach the running prompt once agy next speaks, once", async () => {
+  // 2026-12-15 13:40:31: a notification steered the moment the person's answer was written was refused ("the running
+  // prompt is waiting for a permission or question answer") and held for the prompt's end, which a watchdog cut first.
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  fs.writeFileSync(path.join(state, "reject-steer-once"), "");
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    const rest = await serve(adapter, request(cwd, [...messages, steerResult(id, "also check b")]));
+    assert.equal(stopReason(rest.text), "end_turn", rest.text);
+    assert.deepEqual(agyLog().filter((e) => e.steerRejected !== undefined).map((e) => e.steerRejected), ["also check b"]);
+    // Taken mid-prompt (a steer of the running prompt), not prompted after its end.
+    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => e.steered), ["also check b"]);
+    assert.deepEqual(prompts().map((e) => e.prompt), ["slow", "also check b", "also check b"], "refused once, then taken once");
+    assert.match(answer(rest.text), /\(answer read\)heard: also check b/);
+    assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a task card's result with a mid-turn message: the card's result is booked and the words steer agy", async () => {
   const { adapter, pool } = rig({ taskCardGapMs: 0 });
   const cwd = workdir();

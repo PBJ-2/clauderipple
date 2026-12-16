@@ -44,7 +44,7 @@ import {
 import { changesThings, editDetail, forkParent, leavesBackground, notificationsBeside, sessionPlatform, finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
-import { agySummary, summaryHead, chainTail, sessionDelta, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
+import { agySummary, compactionCut, summaryHead, chainTail, sessionDelta, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
 import { agentProbeTiming } from "../src/providers/antigravity-cli/probe.ts";
 import { shownPlan, TaskPlan } from "../../remote/src/task-plan.ts";
 import { AGY_TURN_ENV, restartReport } from "../src/restart-wait.ts";
@@ -3036,7 +3036,7 @@ test("a large local video and its comparison sheet share the app's render card, 
   }
 });
 
-test("images agy linked inside running text keep their links, and their card goes out where the paragraph ends (2026-12-11); the response after a card that ends the answer has no content block", async () => {
+test("images agy linked inside running text keep their links, and their card goes out where the paragraph ends (2026-12-11); the response after a card that ends the answer names its images", async () => {
   const { adapter, pool } = planRig();
   const cwd = workdir();
   fs.writeFileSync(path.join(cwd, "in.png"), "PNG-IN");
@@ -3059,9 +3059,10 @@ test("images agy linked inside running text keep their links, and their card goe
     const last = await serve(adapter, make([user("two images"), cardMessage(first.text), fileResult(uses[0]!)]));
     assert.equal(last.status, 200, last.text);
     assert.equal(stopReason(last.text), "end_turn");
-    // Nothing of agy's is left to say: no content block at all, never an empty text block (Anthropic refuses one).
-    assert.deepEqual(assertBlocksWellFormed(last.text), []);
-    assert.doesNotMatch(last.text, /"content_block_start"/);
+    // Nothing of agy's is left to say: the router's closing line names the images shown, never an empty text block
+    // (Anthropic refuses one) nor an empty response (Claude Code asks again for "visible output").
+    assert.deepEqual(assertBlocksWellFormed(last.text), ["text"]);
+    assert.equal(answer(last.text), "✓ Sent: shot_a.png, shot_b.jpg, in.png");
     // A link that opens its line, words after it in a later chunk: running text after all, its link kept,
     // its card at the blank line; the rest after the result.
     const fixFirst = await serve(adapter, make([user("an image then words")]), { who: { session: "s-fix" } });
@@ -3115,12 +3116,14 @@ test("each image agy linked alone on its line is a SendUserFile where it linked 
     assert.equal(texts[1], "- ");
     assert.match(texts[2]!, /^See \[the third\]\([^ )]*agy-deliverables\/shot_c\.png "[^"]*shot_c\.png"\) for details,\nand more on it\.\n$/);
     assert.equal(texts[3], "Last:\n\n");
-    assert.equal(texts[4], "", "the answer ended on its image");
-    assert.deepEqual(assertBlocksWellFormed(responses[4]!.text), [], "no empty text block after the last card");
+    // The answer ended on its image: the last response names it, as Claude ends with a sentence; an empty one made
+    // Claude Code ask again ("[Your previous response had no visible output…]", 2026-12-12 8e6afa58).
+    assert.equal(texts[4], "✓ Sent: shot_d.png", "the answer ended on its image");
+    assert.deepEqual(assertBlocksWellFormed(responses[4]!.text), ["text"], "one text block after the last card");
     assert.equal(prompts().length, prompted, "agy not prompted for the results");
     assert.ok(!JSON.stringify(agyLog()).includes("Files sent to the user"));
-    // The next message runs as usual: no "history changed" replay for the cards and their results.
-    messages = [...messages, user("thanks")];
+    // The next message runs as usual: no "history changed" replay for the cards, their results and the closing line.
+    messages = [...messages, assistant(texts[4]!), user("thanks")];
     const third = await serve(adapter, make(messages));
     assert.equal(third.status, 200, third.text);
     assert.match(third.outcome.note!, /continuing warm session/, third.outcome.note);
@@ -3157,8 +3160,9 @@ test("a bare file:// image ending the answer, still held by the link rewriter at
     let messages: unknown[] = [user("an image ends the answer"), cardMessage(first.text), fileResult(use!)];
     const last = await serve(adapter, make(messages));
     assert.equal(stopReason(last.text), "end_turn");
-    assert.deepEqual(assertBlocksWellFormed(last.text), []);
-    messages = [...messages, user("thanks")];
+    assert.deepEqual(assertBlocksWellFormed(last.text), ["text"]);
+    assert.equal(answer(last.text), "✓ Sent: end.png");
+    messages = [...messages, assistant(answer(last.text)), user("thanks")];
     const next = await serve(adapter, make(messages));
     assert.match(next.outcome.note!, /continuing warm session/, next.outcome.note);
     assert.equal(prompts().at(-1)!.prompt, "thanks");
@@ -5571,7 +5575,9 @@ test("task cards are coalesced: a list that changes again within the gap waits, 
     assert.deepEqual(todoStatuses(taskUses(served[0]!.text)[0]), ["Create a.txt:in_progress", "Create b.txt:pending", "Show both:pending"]);
     assert.deepEqual(todoStatuses(taskUses(served[1]!.text)[0]), ["Create a.txt:completed", "Create b.txt:completed", "Show both:completed"]);
     assert.equal(answer(served[1]!.text), "Creating a.txt. Now b.txt. All done.");
-    assert.equal(answer(served[2]!.text), "");
+    // The answer was over before the last list went out: the turn's last response closes it in a line, never empty
+    // (Claude Code asks again for "visible output" after an empty one).
+    assert.equal(answer(served[2]!.text), "✓ Done.");
     assert.equal(prompts().length, 1);
   } finally {
     await pool.close();
@@ -6918,6 +6924,134 @@ test("a note in the card's Other box denies the command and reaches agy after it
   }
 });
 
+test("a held steer never overtakes the person's note on a permission card: the note goes first, in the same prompt as the words agy refused (2026-12-16)", async () => {
+  const bridge = new WorkerBridge({ noModGraceMs: 2_000, claimTimeoutMs: 2_000 });
+  const { adapter, pool } = rig({}, undefined, { workers: bridge });
+  const cwd = workdir();
+  // agy reads the answer it was written late: the steer sent right after it is refused, then taken once agy speaks.
+  fs.writeFileSync(path.join(state, "answer-unread"), "");
+  fs.writeFileSync(path.join(state, "reject-steer-once"), "");
+  const who = asPerson("s-1", "default");
+  try {
+    const first = [user("run ls")];
+    const card = await serve(adapter, asking(cwd, first), { who });
+    const [use] = toolUses(card.text);
+    // A worker ends while the card waits: its report is steered the moment the person's answer is written.
+    bridge.poll("s-1");
+    const job = bridge.start("s-1", { description: "Logs", task: "l" }, bridge.sessionSignal("s-1"));
+    assert.equal(bridge.claim(job.jobId, "s-1", { agentId: "ag-l" }), "claimed");
+    bridge.complete(job.jobId, "s-1", done("WORKER_REPORT", "ag-l"));
+    const note = "Use the staging logs instead";
+    const finished = await serve(adapter, asking(cwd, [...first, cardMessage(card.text), answeredResult(use!.id, [[lsQuestion(cwd), note]])]), { who });
+    assert.equal(finished.status, 200, finished.text);
+    assert.equal(agyLog().filter((e) => (e as { steerRejected?: string }).steerRejected !== undefined).length, 1, "agy refused the steer once");
+    // What agy took (the refused one is logged too, as it arrived): the note first, in the one prompt that carries the
+    // report, never the report alone ahead of it; and the note went once.
+    const taken = agyLog().map((e) => (e as { steered?: string }).steered).filter((one): one is string => one !== undefined);
+    assert.equal(taken.length, 1, taken.join(" | "));
+    assert.match(taken[0]!, new RegExp(`^About ls -la \\(I denied it\\): ${note}\\n[\\s\\S]*WORKER_REPORT`));
+    assert.equal(prompts().filter((one) => one.prompt!.includes(note)).length, 1, "the note went once");
+  } finally {
+    await pool.close();
+    bridge.close();
+  }
+});
+
+test("images the app did not show are not 'Sent': an error result ends the turn on a line that says so; shown, the line names them as sent (2026-12-16)", async () => {
+  const { adapter, pool } = planRig({ watchdogMs: 400, settleMs: 200 });
+  const tools = [SEND_FILE_DEF];
+  try {
+    for (const [session, failed] of [["s-fail", true], ["s-shown", false]] as const) {
+      const cwd = workdir();
+      fs.writeFileSync(path.join(cwd, "in.png"), "PNG-IN");
+      const ask = [user("finished silently with a late image")];
+      const first = await serve(adapter, request(cwd, ask, { stream: true, tools }), { who: { session } });
+      assert.equal(stopReason(first.text), "tool_use");
+      const [use] = toolUses(first.text) as unknown as FileUse[];
+      const result = failed
+        ? { role: "user", content: [{ type: "tool_result", tool_use_id: use!.id, is_error: true, content: "<tool_use_error>Error: SendUserFile is not available here</tool_use_error>" }] }
+        : fileResult(use!);
+      const last = await serve(adapter, request(cwd, [...ask, cardMessage(first.text), result], { stream: true, tools }), { who: { session } });
+      assert.equal(stopReason(last.text), "end_turn", last.text);
+      assert.deepEqual(assertBlocksWellFormed(last.text), ["text"]);
+      assert.equal(answer(last.text), failed ? "✗ Not shown: in.png" : "✓ Sent: in.png");
+    }
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("a router closing line is never the boundary of a partial compaction: agy is told its last real reply, and the history digest still holds the line (2026-12-16)", async () => {
+  // Units: the router's lines are skipped; the messages agy holds after the cut count, the router's lines do not.
+  const hello = { role: "user" as const, text: "hello" };
+  const reply = { role: "assistant" as const, text: "the real reply" };
+  const again = { role: "user" as const, text: "again" };
+  const line = { role: "assistant" as const, text: "✓ Done." };
+  assert.deepEqual(compactionCut([hello, reply, again, line], 2), { last: reply, before: hello, after: 3 });
+  assert.deepEqual(compactionCut([hello, reply, { role: "assistant", text: "✓ Sent: a.png, b.jpg" }], 1), { last: reply, before: hello, after: 1 });
+  assert.deepEqual(compactionCut([hello, { role: "assistant", text: "✗ Not run: Run ls -la" }], 2), { last: hello, after: 2 }, "no reply of agy's: the last turn that is not the router's");
+  assert.deepEqual(compactionCut([hello, reply], 4), { last: reply, before: hello, after: 4 }, "an ordinary cut as before");
+  assert.deepEqual(compactionCut([hello, { role: "assistant", text: "✓ Done." }, again, { role: "assistant", text: "A reply that happens to say ✓ Done. in prose" }], 0).last.text, "A reply that happens to say ✓ Done. in prose");
+
+  // Through the adapter: an image ends the answer (the turn's last response is the router's "✓ Sent: end.png"),
+  // a later turn, then Claude Code summarises up to that line and keeps what followed.
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(root, "scratch-")));
+  const make = (messages: unknown[]) => {
+    const json = request(cwd, messages, { stream: true, tools: [SEND_FILE_DEF] });
+    (json.system as unknown[]).push({ type: "text", text: ` - Scratchpad directory: ${scratch}` });
+    return json;
+  };
+  try {
+    const opening = user("an image ends the answer");
+    const first = await serve(adapter, make([opening]));
+    const [use] = toolUses(first.text) as unknown as FileUse[];
+    const held = [opening, cardMessage(first.text), fileResult(use!)];
+    const last = await serve(adapter, make(held));
+    assert.equal(answer(last.text), "✓ Sent: end.png");
+    // The history Claude Code sends back holds the line as it was written: the next turn continues warm.
+    const closed = [...held, assistant(answer(last.text))];
+    const next = await serve(adapter, make([...closed, user("thanks")]));
+    assert.match(next.outcome.note!, /continuing warm session/, next.outcome.note);
+    const compact = await serve(adapter, make([...closed, user(COMPACT_INSTRUCTION)]), { who: { session: "s-1", compaction: true } });
+    assert.equal(compact.status, 200, compact.text);
+    const asked = prompts().at(-2)!.prompt!;
+    assert.match(asked, /^Summarise the conversation only up to and including your reply that begins "Done:" \(the one right after my message that begins "an image ends the answer" and followed by 2 more messages before this request\)\./, asked);
+    assert.ok(!asked.includes("✓ Sent"), "agy never received the line: it is not named as its reply");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
+test("a turn whose only command the person denied ends on a line that says it was not run, never as done (2026-12-16)", async () => {
+  const { adapter, pool } = planRig();
+  const cwd = workdir();
+  const file = path.join(root, "plans", `p-${++counter}.md`);
+  try {
+    // In plan mode agy, denied its first command, ends its turn with nothing to say.
+    const opening = [planModeTurn("plan after ls", file)];
+    const card = await serve(adapter, planning(cwd, opening));
+    const [use] = toolUses(card.text);
+    assert.equal(use?.input.questions[0]?.question, lsQuestion(cwd));
+    const denied = await serve(adapter, planning(cwd, [...opening, cardMessage(card.text), answeredResult(use!.id, [[lsQuestion(cwd), "Deny"]])]));
+    assert.equal(stopReason(denied.text), "end_turn", denied.text);
+    assert.deepEqual(permissions(), ["deny"]);
+    assert.equal(assertBlocksWellFormed(denied.text).at(-1), "text");
+    assert.equal(answer(denied.text), "✗ Not run: Run ls -la");
+    assert.doesNotMatch(answer(denied.text), /✓|Done/);
+    // Claude Code sends the line back as the reply: the next message continues the same session warm.
+    const next = await serve(adapter, planning(cwd, [...opening, cardMessage(card.text), answeredResult(use!.id, [[lsQuestion(cwd), "Deny"]]), assistant(answer(denied.text)), user("thanks")]));
+    assert.match(next.outcome.note!, /continuing warm session/, next.outcome.note);
+    assert.equal(prompts().at(-1)!.prompt, "thanks");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_BRAIN;
+    await pool.close();
+  }
+});
+
 test("bypass runs agy without its terminal sandbox; auto, a worker, or no AskUserQuestion run agy in auto; everything allowed", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();
@@ -7290,7 +7424,19 @@ test("a permission answered after a router restart cut its turn tells agy, in ou
   const cwd = workdir();
   const first = rig();
   const card = await serve(first.adapter, asking(cwd, [user("run ls")]), { who: asPerson("s-1", "default") });
-  await first.pool.close();
+  // A turn parked on the person's card is not waited for by a restart (restart-wait.ts `waiting`): the pool's close
+  // withdraws the card, which nobody answered (2026-12-15 14:28:52 and 14:32:57 logged it as "the person denied").
+  const lines: string[] = [];
+  const info = log.info.bind(log);
+  log.info = (msg: string): void => { lines.push(msg); info(msg); };
+  try {
+    await first.pool.close();
+    await new Promise((r) => setTimeout(r, 50));
+  } finally {
+    log.info = info;
+  }
+  assert.ok(!lines.some((line) => /the person (?:denied|allowed)/.test(line)), lines.join(" | "));
+  assert.ok(lines.some((line) => /denied: the permission card was withdrawn without the person's answer/.test(line)), lines.join(" | "));
   const second = rig({}, new BindingStore(bindingsFile(home)));
   try {
     const [use] = toolUses(card.text);
@@ -7417,9 +7563,11 @@ test("a turn of trailing notification system messages runs agy with them in the 
     assert.equal(again.status, 200);
     assert.match(again.outcome.note!, /background-work notifications already given to agy; agy not run/);
     assert.equal(prompts().length, before);
-    // The person's next message: the history Claude Code holds (the notification as its `system` message)
-    // matches what the session was told, so only the message goes.
-    const third = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), notified, assistant(reply2), user("next")]));
+    // Its response says so in a line (an empty one made Claude Code ask again for "visible output", 2026-12-16).
+    assert.equal(answer(again.text), "✓ Already reported: Agent \"Build APK\" finished");
+    // The person's next message: the history Claude Code holds (the notification as its `system` message, the
+    // router's line after the second) matches what the session was told, so only the message goes.
+    const third = await serve(adapter, request(cwd, [user("hello"), assistant(reply1), notified, assistant(reply2), notified, assistant(answer(again.text)), user("next")]));
     const three = info(third.text);
     assert.deepEqual([three.sessionId, three.turns, three.replay], [one.sessionId, 3, false]);
     assert.equal(prompts().at(-1)!.prompt, "next");
