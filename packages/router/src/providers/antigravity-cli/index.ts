@@ -42,7 +42,7 @@ import {
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
 import {
-  answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, notificationTurn, notificationsBeside, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
+  answersToolCalls, cardReplies, cardReplyAnywhere, newestCardsShown, notificationTurn, notificationsBeside, personText, questionReplies, shownHistory, type QuestionReply, chainOf, chainTail, continuationPrompt, historyImagesFrom, sessionDelta, shownFrom, compactedOpening, compactionContinuation, agySummary, compactionParts, compactionPrompt, continuesCompaction, digestTurns, inSessionCompactionPrompt, personCompactInstructions, summaryHead, hasSummaryBlock, summaryAgain, eagerDelegation, eagerDelegationPrompt, extractTask, failedLine, failureText, historyDigestUnder, historyOf,
   agyBrainDir, agySteps, attachedNote, attachments, earlierDocuments, changesThings, commandDetail, documentExtension, editDetail, finishedAnswer, transcriptMark, unstreamed, leavesBackground, stepsChecklist, newestUserIndex, normaliseMessage, NORMALISER_VERSION, planLines, planModeActive, planModeAllows, replayPrompt, userFacingPlanFile, type KnownCall, resumeNote, resumeTask, sessionFolder, sessionPlatform, stepInfo, stepToolLine, taskImages, toolLine, workerNoticeOf,
   toolSummary, withoutTrailingReplies, withoutStoppedReply, systemTexts, type Turn, type NotifiedWorker, type NoteItem, noteText, type SessionDelta, instructionFiles, instructionsPrompt, instructionsToSend, withQueuedNotes, queuedWords, carriesQueued, historyImages, imageKey, imagesByKey, cutOf, addedAfter, interruptNoted, forkParent, forkHistory,
 } from "./transcript.ts";
@@ -269,6 +269,8 @@ function heldText(piece: Held): string {
 class Reply {
   /** The text streamed so far (rewritten links included), without the tail a possible link still holds back. */
   private streamed = "";
+  /** The answer's text kept back instead of streamed (`withhold`); undefined when it streams. */
+  private withheld: string | undefined;
   /** Everything pushed, as it came (links not rewritten). */
   private raw = "";
   /**
@@ -402,7 +404,33 @@ class Reply {
    * raw tail a possible link still holds back (`flush` settles it).
    */
   get text(): string {
+    if (this.withheld !== undefined) return this.withheld;
     return this.streamed + (this.handedOver ? "" : this.links?.pending ?? "");
+  }
+
+  /**
+   * The answer's text is kept back, not streamed, until `release` (a compaction's summary): Claude Code must
+   * receive one well-formed `<summary>` block, which is known only once agy's answer, and a second attempt
+   * at it, are over (`hasSummaryBlock`). `text` is what is kept; thinking lines stream as usual.
+   */
+  withhold(): void {
+    if (this.withheld === undefined && !this.streamed && !this.raw) this.withheld = "";
+  }
+
+  /** Whether the text is being kept back (`withhold`). */
+  get withholding(): boolean {
+    return this.withheld !== undefined;
+  }
+
+  /** Send the text kept back, or `text` in its place (one of agy's attempts alone); the text streams from here on. */
+  release(text?: string): void {
+    const held = this.withheld;
+    if (held === undefined) return;
+    this.withheld = undefined;
+    const out = text ?? held;
+    if (!out) return;
+    this.onStep?.(null);
+    this.say(this.links ? this.links.feedPieces(out) : [out]);
   }
 
   /**
@@ -419,6 +447,10 @@ class Reply {
     this.raw += piece;
     // The answer's text took the step away.
     this.onStep?.(null);
+    if (this.withheld !== undefined) {
+      this.withheld += piece;
+      return;
+    }
     this.say(this.links ? this.links.feedPieces(piece) : [piece]);
   }
 
@@ -842,6 +874,8 @@ class Reply {
    * `stopReason` is `tool_use` when the reply ends on the router's question card.
    */
   done(usage: { input: number; output: number; cached?: number }, stopReason: "end_turn" | "tool_use" = "end_turn"): void {
+    // Text still kept back goes out with the end (a summary nothing checked: `release` sends what was kept).
+    this.release();
     this.flush();
     // An image run still open at the response's end (the turn shows a run before it ends, so only on a
     // path that does not) keeps its links as text rather than losing them.
@@ -878,6 +912,8 @@ class Reply {
 
   /** A failure written to the client: an SSE error once the stream is open, else an HTTP error. */
   fail(status: number, type: string, message: string, headers: Record<string, string>): void {
+    // A summary kept back is not sent with a failure (Claude Code gets the error alone).
+    this.withheld = undefined;
     this.stop();
     const body = errorBody(type, message);
     if (this.open) {
@@ -1509,6 +1545,30 @@ export function afterStopTask(words: string): string {
   return own ? `${note}\n\n${own}` : note;
 }
 
+/**
+ * What agy is told when Claude Code resends a request whose turn failed on the router's side after agy took
+ * it in (`Binding.resend`): the session already holds the request and everything agy did on it, so it is
+ * told only that the turn was cut, why, and which tools it had started — those ran, and are not run again.
+ */
+export function resendTask(resend: { why: string; started: readonly string[] }): string {
+  const started = resend.started.length
+    ? `What you had started then already ran (or may still be running), so do not run any of it again; check its results or state first:\n${resend.started.map((title) => `- ${title}`).join("\n")}`
+    : "Check what already ran before repeating any step: nothing of it is to run twice.";
+  return `(Your previous turn on this same request was cut on the router's side before it finished: ${resend.why}. The request came again, with nothing new in it.)\n\n${started}\n\nThen go on with the task from where you were and finish your answer.`;
+}
+
+/**
+ * What a fresh agy session is told for a resend (`resendTask`) whose cut session agy could not reopen: it
+ * never saw the request, so it gets the task itself, and that an earlier session already worked on it and may
+ * have run tools, which are not to be run twice.
+ */
+export function resendFreshTask(task: string, resend: { why: string; started: readonly string[] }): string {
+  const started = resend.started.length
+    ? `Tools it had started then may already have run (or may still be running), so check the files and the state they changed before repeating any of them:\n${resend.started.map((title) => `- ${title}`).join("\n")}`
+    : "Check what already ran before repeating any step: nothing of it is to run twice.";
+  return `${task}\n\n(Another session of yours already worked on this request but cannot be reopened; its turn was cut on the router's side: ${resend.why}. You are starting the request again here.)\n\n${started}`;
+}
+
 export function sendNowTask(words: string): string {
   const note = "(I sent this while you were working, which interrupted your previous turn before it finished. Check what already ran before repeating any step.)";
   return words ? `${words}\n\n${note}` : note;
@@ -1544,7 +1604,7 @@ function messagesHash(messages: unknown): string {
  */
 type TurnWork =
   | { compaction: string; who: AgentRequest; parts?: { prefix: Turn[]; instruction: string }; personal?: string }
-  | { task: string; /** The router's line naming the message's attached files (`attachedNote`), told after the task. */ attached?: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true; /** The router's question cards this request answers. */ cards?: string[]; /** Cards among them whose queued message the task already carries (`Binding.steerPending`'s `cards`). */ steerTold?: string[]; /** The workers whose reports the task tells (a notification turn): delivered once agy took it in. */ notified?: string[]; /** Claude Code's compaction summary the notification came joined to: a replay tells it before the reports. */ noticeSummary?: string; /** The task ids of Claude Code's notifications the task tells (`notificationTurn`): kept on the record once agy took it in. */ notes?: string[]; /** Claude Code's notifications beside the request's other content (`notificationsBeside`), told after the task (its last part): kept on the record (`notes`) once agy took it in. */ beside?: { text: string; ids: string[] } };
+  | { task: string; /** The router's line naming the message's attached files (`attachedNote`), told after the task. */ attached?: string; images: ContentBlock[]; history: Turn[]; /** The history as a replay tells it (`shownHistory`). */ shown?: Turn[]; who: AgentRequest; resume?: true; /** Claude Code's resend of a request whose turn the router cut after agy started work (`Binding.resend`): `task` is the request's own task, for a fresh session that never saw it (`resendFreshTask`). */ resent?: { task: string; why: string; started: string[] }; /** The router's question cards this request answers. */ cards?: string[]; /** Cards among them whose queued message the task already carries (`Binding.steerPending`'s `cards`). */ steerTold?: string[]; /** The workers whose reports the task tells (a notification turn): delivered once agy took it in. */ notified?: string[]; /** Claude Code's compaction summary the notification came joined to: a replay tells it before the reports. */ noticeSummary?: string; /** The task ids of Claude Code's notifications the task tells (`notificationTurn`): kept on the record once agy took it in. */ notes?: string[]; /** Claude Code's notifications beside the request's other content (`notificationsBeside`), told after the task (its last part): kept on the record (`notes`) once agy took it in. */ beside?: { text: string; ids: string[] } };
 
 /**
  * What agy is told when the person's answer to its question arrives after the question's turn is
@@ -1824,6 +1884,16 @@ export class AntigravityAgentAdapter {
   }
 
   /**
+   * The mark of a turn the router cut after agy started work (`Binding.resend`) when `hash` is that request
+   * sent again within `retryWindowMs` of the cut, the same window as the duplicate check (`sentBefore`): later
+   * it is the person's own rerun after a rewind, a new turn that gets its task. Undefined for any other.
+   */
+  private resendOf(record: Binding | undefined, hash: string): NonNullable<Binding["resend"]> | undefined {
+    const mark = record?.resend;
+    return mark && record.historyDigest === null && mark.hash === hash && Date.now() - mark.at <= this.timings.retryWindowMs ? mark : undefined;
+  }
+
+  /**
    * A request that was answered before and is sent again (Claude Code retries a request whose response
    * it lost): the request a card went out on, or one carrying the answer to a card agy already took.
    * It gets what the first one got — the card again, the turn's recorded reply — or, where that cannot
@@ -1853,8 +1923,12 @@ export class AntigravityAgentAdapter {
       const byHash = this.pool.answered.get(key)?.get(requestKey(hash));
       const taken = (byHash && (byHash.kind === "running" || recent(byHash.at)) ? byHash : undefined)
         ?? (fresh ? undefined : replies.map((reply) => this.pool.answered.get(key)?.get(reply.toolUseId)).find(Boolean));
+      // A request whose turn failed on the router's side after agy started work: its resend continues that
+      // agy session, told what already ran (`run`, `Binding.resend`), never a 409.
+      if (taken?.kind === "resumable") return undefined;
       if (!taken) {
         const record = this.pool.store.get(key);
+        if (this.resendOf(record, hash)) return undefined;
         if ((record?.answeredBy?.includes(hash) && !byHash && recent(record.answeredAt?.[hash])) || (!fresh && replies.some((reply) => record?.answered?.includes(reply.toolUseId)))) {
           return this.answeredBefore(res, "the router restarted since, so the reply it got cannot be sent again");
         }
@@ -2131,16 +2205,21 @@ export class AntigravityAgentAdapter {
     if (answersToolCalls(json.messages)) {
       return this.decline(400, "invalid_request_error", "Antigravity agent: this turn returns tool results to a model's tool calls, which the Antigravity agent cannot continue; nothing was run.", "tool results, not a task");
     }
+    const key = conversation ? this.keyOf(conversation) : undefined;
+    const record = key ? this.pool.store.get(key) : undefined;
+    // Claude Code's resend of a request whose turn failed on the router's side after agy started work
+    // (`Binding.resend`, let through by `sentBefore`): it carries nothing new, so it is a resume of the
+    // cut session, told in the router's words what already ran (`resendTask`), as a resume note is.
+    // Only within the retry window, as the duplicate check (`resendOf`): the same request later is a new turn.
+    const resend = !who.compaction ? this.resendOf(record, messagesHash(json.messages)) : undefined;
     // Claude Code's note after a cut reply has no text of its own once its reminder is removed: it is
     // a request to carry on, which agy is told in Claude Code's own words.
-    const resume = who.compaction ? undefined : resumeNote(json.messages);
+    const resume = who.compaction ? undefined : resend ? resendTask(resend) : resumeNote(json.messages);
     // The person's answer to a question of agy's whose turn is gone (the router restarted, the question
     // was withdrawn) reaches agy as text, with anything they wrote beside it. A turn a restart cut left
     // its record marked interrupted, so the same agy session is resumed for it (`resume`).
     // An answer agy already took that rides beside the person's new message (`sentBefore`'s `fresh`) is
     // history: agy is not told it again, and a replay tells it as the transcript tells any card.
-    const key = conversation ? this.keyOf(conversation) : undefined;
-    const record = key ? this.pool.store.get(key) : undefined;
     const consumed = (id: string): boolean => !!key && (!!this.pool.answered.get(key)?.has(id) || !!record?.answered?.includes(id));
     const all = who.compaction ? [] : questionReplies(json.messages);
     const replies = all.filter((reply) => !consumed(reply.toolUseId));
@@ -2245,7 +2324,9 @@ export class AntigravityAgentAdapter {
     }
     // A new message of the person's: its `@` files and documents go to agy as paths on this host, in the
     // router's words; one agy cannot take is refused, by name, before anything runs.
-    const fresh = !resume && !who.compaction && !planTask && !answered && !relayed && !taskResults.length && !noticed && !notesTurn;
+    // A resend of a cut turn (`resend`) is told what ran, not its message, but a session that cannot be
+    // reopened gets the message again (`TurnWork.resent`), its files too.
+    const fresh = (!resume || !!resend) && !who.compaction && !planTask && !answered && !relayed && !taskResults.length && !noticed && !notesTurn;
     const attached = fresh ? attachments(json.messages) : undefined;
     if (attached?.unsupported.length) {
       return this.refuse(res, 400, "invalid_request_error",
@@ -2253,7 +2334,12 @@ export class AntigravityAgentAdapter {
         "unsupported attachment");
     }
     // Notifications that came beside it go after the task, in the router's words (`besideNew`).
-    const task = [resume ? resumeTask(resume) : planTask ?? own ?? carryOn, besideText].filter(Boolean).join("\n\n") || undefined;
+    const task = [resend ? resume : resume ? resumeTask(resume) : planTask ?? own ?? carryOn, besideText].filter(Boolean).join("\n\n") || undefined;
+    // What the request itself asks, for a resend whose session cannot be reopened: a fresh session never saw it.
+    const resentTask = resend ? (() => {
+      const note = resumeNote(json.messages);
+      return [note ? resumeTask(note) : extractTask(json.messages) || CARRY_ON, besideText].filter(Boolean).join("\n\n");
+    })() : undefined;
     const attaches = !!attached?.files.length || !!attached?.documents.length;
     if (!task && !attaches && !images.length && !relayFound.length) return this.decline(400, "invalid_request_error", "Antigravity agent: the newest user turn has no text to hand to Antigravity; nothing was run.", "no task text");
     // The request's own word first: the environment block (a worktree-isolated worker is told its
@@ -2343,7 +2429,7 @@ export class AntigravityAgentAdapter {
     const steeredIds = [...cardIds, ...launchResults.map((reply) => reply.toolUseId)];
     const steerTold = !resume && (typed || images.length) && steeredIds.length ? steeredIds : undefined;
     // The relayed results are not among `cards`: `run` reads them under the lock (`relayDue`).
-    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", ...(attachedLine ? { attached: attachedLine } : {}), images, history, shown: told, who, ...(resume || answered || relayFound.length || carryOn || planTask ? { resume: true } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set(cardIds.concat(planResult ? [planResult.exitId] : []))] } : {}), ...(steerTold ? { steerTold } : {}), ...(noticed ? { notified: noticed.jobs, ...(notice?.summary ? { noticeSummary: notice.summary.text } : {}) } : {}), ...(notesTurn && !planTask ? { notes: notesTurn.ids } : {}), ...(besideText ? { beside: { text: besideText, ids: beside!.ids } } : {}) }, who.onCall);
+    return this.turnOf(res, json, model, effort, cwd, cli, { task: task ?? "", ...(attachedLine ? { attached: attachedLine } : {}), images, history, shown: told, who, ...(resume || answered || relayFound.length || carryOn || planTask ? { resume: true } : {}), ...(resend && resentTask ? { resent: { task: resentTask, why: resend.why, started: resend.started } } : {}), ...(replies.length || taskResults.length || planResult ? { cards: [...new Set(cardIds.concat(planResult ? [planResult.exitId] : []))] } : {}), ...(steerTold ? { steerTold } : {}), ...(noticed ? { notified: noticed.jobs, ...(notice?.summary ? { noticeSummary: notice.summary.text } : {}) } : {}), ...(notesTurn && !planTask ? { notes: notesTurn.ids } : {}), ...(besideText ? { beside: { text: besideText, ids: beside!.ids } } : {}) }, who.onCall);
   }
 
   /**
@@ -2789,6 +2875,8 @@ export class AntigravityAgentAdapter {
     // never told to agy).
     const deliverables = linkRoot ? deliverablesFor(systemTexts(json.system, json.messages), linkRoot) : undefined;
     let reply = new Reply(res, json.stream === true, model, this.timings, opened, linkRoot, deliverables, (file) => placeImage(file));
+    // A compaction's summary is sent whole, once it is known to be one Claude Code adopts (`release` below).
+    if (compaction) reply.withhold();
     // The main session's turn tells the session's band what it is doing now; a worker's and a
     // compaction's do not (the band is the main chat's, and its workers have cards of their own).
     const live = !compaction && !work.who.agentId && work.who.session && this.progress ? { session: work.who.session, progress: this.progress } : undefined;
@@ -3029,6 +3117,12 @@ export class AntigravityAgentAdapter {
      * means it only looked). Audit 2026-12-11: a failure after reads alone said files may have changed.
      */
     let mayHaveChanged = false;
+    /** The tools agy started this turn that may change things, by agy's title: a resend's note names them (`resendTask`). */
+    const started: string[] = [];
+    /** The turn failed on the router's side after agy started work: its resend continues the session (`Binding.resend`). */
+    let resendable: string | undefined;
+    /** The mark this turn continues (Claude Code's resend of a cut turn): kept on the record until the continuation ends well, or fails again. */
+    let resentFrom: NonNullable<Binding["resend"]> | undefined;
     /** The turn failed with nothing changed and the response says so: its request is not kept as taken (`settleTaken`). */
     let released = false;
     /** The prompt went out; before that, every request was a bounded setup request (`AgySetupStalled`). */
@@ -3116,6 +3210,9 @@ export class AntigravityAgentAdapter {
     let summaryOut = false;
     /** The conversation whose agy `/compact` this compaction leaves owed once its summary is out (`compactOwed`). */
     let owedFor: string | undefined;
+    /** The card out while this compaction runs beside the waiting turn, and what the compaction summarises: the summary given is kept on it (`QuestionWait.summary`). */
+    let cardOpen: QuestionWait | undefined;
+    let summaryKey: string | undefined;
     let resumeCard: (() => void) | undefined;
     const forgetCompaction = (): void => {
       if (!inSession || !prompting || summaryOut || !key || !session?.sessionId) return;
@@ -3135,6 +3232,21 @@ export class AntigravityAgentAdapter {
         // card out during an autocompact told the next response agy's whole context, and Claude Code
         // compacted again at once).
         const open = this.pool.questions.get(lockKey);
+        // The same compaction again while the same card is out (Claude Code's retry, a second autocompact
+        // before the card's result) gets the summary already given, agy not run: one card-held period makes
+        // one summary and leaves one owed `/compact` (2026-12-15/16, TabRipple). Keyed by the exact summary prompt
+        // agy would be given (the rendered transcript, the person's instructions, the instruction files): a
+        // compaction that differs in anything it tells (a worker's report that came meanwhile) is another one.
+        summaryKey = crypto.createHash("sha256").update(work.compaction).digest("hex");
+        if (open?.summary && summaryKey && open.summary.key === summaryKey) {
+          const text = open.summary.text;
+          reply.push(text);
+          const shown = contextUsage(undefined, text, estimateTokens(json as unknown as AnthropicRequest), 0);
+          reply.done(shown);
+          this.log.info(`agy ${this.name}: the same compaction again while the conversation's card is out; the summary already written for it is sent again, agy not run`);
+          return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, context: shown.ctx, note: "compaction again while the card is out: the summary already given sent again; agy not run" };
+        }
+        cardOpen = open;
         resumeCard = open?.pauseForSummary?.();
         label = open?.launch ? "compaction; the conversation's agy turn waits for worker launch results" : open?.task ? "compaction; the conversation's agy turn works on past its task list card" : open?.images ? "compaction; the conversation's agy turn waits for its images card's result" : "compaction; the conversation's agy turn waits for the person's answer";
         // Owed only once the summary has reached Claude Code (`owedFor`, at the reply's end): a summary that
@@ -3180,6 +3292,8 @@ export class AntigravityAgentAdapter {
       let binding: Binding | undefined;
       let continuing = false;
       let resuming = false;
+      /** Claude Code's resend of a request whose turn failed on the router's side: it resumes that cut session. */
+      let resent = false;
       /** " after agy's compaction": the compacted conversation continues the session agy compacted. */
       let afterCompaction = "";
       /** The person's message without the summary it arrived joined with, for agy's compacted session. */
@@ -3198,6 +3312,15 @@ export class AntigravityAgentAdapter {
         // the cut message, the partial reply aside). Anything else after a cut still replays.
         resuming = !!binding && !!work.resume && binding.historyDigest === null && binding.cwd === cwd &&
           !!binding.interrupted && binding.interrupted === digestTurns(withoutTrailingReplies(work.history));
+        // Claude Code's resend of the very request whose turn failed on the router's side (`Binding.resend`):
+        // the cut session holds that request and the work agy did on it, so it continues, told what ran.
+        // Decided in `handle` (within the retry window, `resendOf`); here the record must still be that cut turn's.
+        // Its mark stays on the record through the continuation's claim until the continuation ends well (`resentFrom`).
+        if (binding && !resuming && !!work.resent && binding.historyDigest === null && binding.cwd === cwd && binding.resend?.hash === messagesHash(json.messages)) {
+          resuming = true;
+          resent = true;
+          resentFrom = binding.resend;
+        }
         // The answer to the card this session left open continues it whatever the history now says:
         // Claude Code may have compacted it while the card waited, and the router restarted since.
         // So does a relayed result agy never received, told now (`relayNow`).
@@ -3344,6 +3467,7 @@ export class AntigravityAgentAdapter {
       }
       if (sendNow && !replay) label = `"send now" resend of the interrupted turn (${label})`;
       if (afterStop && !replay) label = `new message after the person stopped the turn (${label})`;
+      else if (resent && !replay) label = `resent after the router cut the turn; told what already ran (${label})`;
       else if (resuming && !replay) label = `resuming the interrupted turn (${label})`;
       if (!replay) label += switched + afterCompaction;
       if (!replay && changed) label += `; ${changed.why}${changed.told ? "; told what changed" : "; continuing"}`;
@@ -3479,14 +3603,14 @@ export class AntigravityAgentAdapter {
       // A fork's stopped-turn warning (`Binding.cutBefore`) is told in this prompt; it stays on the claimed record until agy took
       // the prompt in (`onDelivered`), so a retry after a cut before that is told it again. A replay tells no warning.
       const cutBefore = replay ? undefined : binding?.cutBefore;
-      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(heardBefore ? { instructions: heardBefore } : {}), ...(priorChain ? { chain: priorChain } : {}), ...(cutBefore ? { cutBefore } : {}), lastUsed: Date.now() }) && !replay) {
+      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(heardBefore ? { instructions: heardBefore } : {}), ...(priorChain ? { chain: priorChain } : {}), ...(cutBefore ? { cutBefore } : {}), ...(resentFrom ? { resend: resentFrom } : {}), lastUsed: Date.now() }) && !replay) {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
       // A replay (the session was lost) hears the summary with the message, as it came. A worker notification's
       // task is the router's words for its reports alone, so the summary it came joined to goes first (red-team
       // round 3, 2026-12-11: a replay told the reports and lost the summary).
       const noticeSummary = "noticeSummary" in work ? work.noticeSummary : undefined;
-      const taskOf = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task === extractTask(json.messages) ? personText(json.messages) : work.task) : replay && noticeSummary ? `${noticeSummary}\n\n${work.task}` : work.task;
+      const taskOf = compaction ? "" : !replay && sendNow ? sendNowTask(sendNow.text) : !replay && openingTask ? openingTask : !replay && afterStop ? afterStopTask(work.task === extractTask(json.messages) ? personText(json.messages) : work.task) : replay && resent && work.resent ? resendFreshTask(work.resent.task, work.resent) : replay && noticeSummary ? `${noticeSummary}\n\n${work.task}` : work.task;
       // Claude Code's notifications beside the message (`beside`) are told whichever form the task takes: a
       // form that is not the task itself (the person's words split from a summary, a "send now") left them out.
       const besideOwn = !compaction && "beside" in work ? work.beside : undefined;
@@ -3494,7 +3618,8 @@ export class AntigravityAgentAdapter {
       // The message's `@` files and documents, in the router's words, whichever form its text takes: the
       // person's message split from a compaction's summary lost them (red-team 2026-12-11). Not for a
       // "send now" resend, whose message the cut turn already handed over.
-      const attachedLine = compaction || (!replay && sendNow) ? undefined : work.attached;
+      // (Nor for a resend its session continues: it holds them. A fresh session gets them with the task.)
+      const attachedLine = compaction || (!replay && (sendNow || resent)) ? undefined : work.attached;
       const plainTask = attachedLine ? [ownTask, attachedLine].filter(Boolean).join("\n\n") : ownTask;
       // A continued session whose conversation changed is told what changed first, in the router's words.
       const continued = !compaction && !replay ? changed : undefined;
@@ -3674,7 +3799,11 @@ export class AntigravityAgentAdapter {
         delivered = true;
         recordTaken();
       };
-      const onAct = (changes: boolean): void => { acted = true; if (changes) mayHaveChanged = true; };
+      const onAct = (changes: boolean, title?: string): void => {
+        acted = true;
+        if (changes) mayHaveChanged = true;
+        if (changes && title) started.push(title.replace(/\s+/g, " ").slice(0, 200));
+      };
       let end = await this.prompt(session, blocks, reply, signal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
       // An answer (or a question) is agy's even when it reported nothing of the prompt first.
       if (end.kind === "done" || end.kind === "question") recordTaken();
@@ -4166,6 +4295,30 @@ export class AntigravityAgentAdapter {
         // A plan Write that failed ends the turn with the plan as text: its result is taken with that reply.
         if (asked.saving && end.kind === "done") recordTaken();
       }
+      // A summary request agy answered without a `<summary>` block (it started on the work instead, or wrote
+      // something else) is one Claude Code refuses, and refused it compacts again with the same transcript
+      // (2026-12-15 10:54:46/10:54:57 and 12-16 00:54:52/00:55:05, TabRipple: two throwaway summaries in which
+      // agy read files and ran `git status` while the task card was out, both refused). agy is asked once
+      // more, in the same session, for the note alone. The text of both is kept back (`Reply.withhold`), and
+      // what Claude Code gets is the second answer alone: the first, which may hold an opened `<summary>`
+      // that never closed, would otherwise join the second's block into one malformed one.
+      let second: string | undefined;
+      if (compaction && end.kind === "done" && !signal.aborted && session.alive && !hasSummaryBlock(reply.text)) {
+        this.log.warn(`agy ${this.name}: agy's answer to the summary request has no <summary> block${acted ? " (it tried tools instead)" : ""}; asked once more for the note alone`);
+        const firstLength = reply.text.length;
+        const again: ContentBlock[] = [{ type: "text", text: summaryAgain("compaction" in work ? work.personal : undefined) }];
+        handedAll += handedTokens(again);
+        const first = end.answer;
+        const after = await this.prompt(session, again, reply, signal, decidePermission, onAct);
+        // No card can go out for a summary (no question, task or plan host): an `Asked` cannot come back.
+        end = after.kind === "done" ? { kind: "done", answer: addAnswers(first, after.answer) } : after.kind === "question" ? { kind: "failed", error: new Error("agy asked a question while writing a summary") } : after;
+        second = reply.text.slice(firstLength).trim();
+        // agy's give-up notice (quota) as the second answer is the failure it is: the first answer's text in
+        // `reply.text` keeps `prompt` from seeing it as one (review round 2, 2026-12-16).
+        if (end.kind === "done" && !hasSummaryBlock(second) && AGY_NOTICE.test(second)) end = { kind: "failed", error: new AgyGaveUp(second) };
+      }
+      // The summary goes out whole: the one answer, or the second's own text. Nothing of it was streamed before.
+      if (compaction && end.kind === "done") reply.release(second);
       // The text's last link, if it was cut by the end, is settled before the digest below reads it; so is
       // an image run left open, whose links `done` would otherwise write after the digest was saved.
       reply.flush();
@@ -4201,16 +4354,24 @@ export class AntigravityAgentAdapter {
         const pendingNow = store.get(key)?.steerPending ?? [];
         if (!cutShort) recordNoteIds(session.sessionId!, pendingNow.filter((one) => !owedLeft.has(one.id)).flatMap((one) => one.notes ?? []));
         const pendingLeft = pendingNow.filter((one) => owedLeft.has(one.id));
-        store.update(key, session.sessionId!, { historyDigest: digestTurns(after), normaliser: NORMALISER_VERSION, chain: chainTail(after), compacted: undefined, ...(session.used !== undefined ? { used: session.used } : {}), ...(cutShort ? {} : { steerPending: pendingLeft.length ? pendingLeft : undefined }) });
+        store.update(key, session.sessionId!, { historyDigest: digestTurns(after), normaliser: NORMALISER_VERSION, chain: chainTail(after), compacted: undefined, ...(session.used !== undefined ? { used: session.used } : {}), ...(cutShort ? {} : { steerPending: pendingLeft.length ? pendingLeft : undefined, ...(resentFrom ? { resend: undefined } : {}) }) });
       }
       // The client is told the conversation's size; the proxy's stats and the log keep agy's real totals.
       const shown = shownUsage(session.used, reply.text, before + handedAll, handedSince);
-      // A client that left as agy finished never gets the summary: not compacted, as if cut.
-      if (signal.aborted) forgetCompaction();
+      // A client that left as agy finished never gets the summary: not compacted, as if cut. Nor does a
+      // summary without a `<summary>` block count as given: Claude Code refuses it and keeps the whole
+      // conversation, so nothing is owed for it and agy's session is not compacted for it (2026-12-15/16).
+      const adopted = !compaction || hasSummaryBlock(reply.text);
+      if (compaction && !adopted && !signal.aborted) this.log.warn(`agy ${this.name}: the summary still has no <summary> block; Claude Code will not adopt it, so nothing is compacted or owed for it`);
+      if (signal.aborted || !adopted) forgetCompaction();
       else summaryOut = true;
       reply.done(shown);
-      // Claude Code now holds the summary written beside the waiting turn: agy's own /compact is owed from here.
-      if (owedFor && summaryOut) this.pool.compactOwed.add(owedFor);
+      // Claude Code now holds the summary written beside the waiting turn: agy's own /compact is owed from here,
+      // once however many times the same compaction comes while the card is out (`QuestionWait.summary`).
+      if (owedFor && summaryOut) {
+        this.pool.compactOwed.add(owedFor);
+        if (cardOpen && summaryKey && this.pool.questions.get(owedFor) === cardOpen) cardOpen.summary = { key: summaryKey, text: reply.text };
+      }
       if (markAfter && summaryOut) {
         // The conversation's session, whose own /compact gave no summary, still holds the conversation:
         // the next turn, whose history is this summary, continues it.
@@ -4295,6 +4456,28 @@ export class AntigravityAgentAdapter {
       this.log.warn(`agy ${this.name}: ${failure.note}${acted ? " after agy acted" : ""}: ${failure.message}`);
       // agy changed nothing: the same request may run again (Claude Code's retry, the person's resend).
       released = !mayHaveChanged;
+      // agy took the turn in and started work, and the turn failed on the router's side (silent past the
+      // watchdog, agy's process or connection lost), not by an upstream refusal (quota, rate, a broken model
+      // stream: those keep the 409, as a resend would meet them again): the cut session holds the request
+      // and that work (`markInterrupted`), so Claude Code's resend of this very request continues it, told
+      // what already ran, instead of a 409 that leaves the person to write again (2026-12-15, TabRipple: 529
+      // after 600 s, the automatic retry refused 409). On the record, so it holds across a restart too. Not
+      // for a request whose content agy never took in (`taking.record`: a late answer, which its resend
+      // hands agy as before).
+      const routerSide = error instanceof AgyStalled || (!!session && !session.alive && !failure.final && failure.status >= 500);
+      // The continuation of such a resend (`resentFrom`) that fails itself, whatever way, keeps the mark: what the
+      // first turn started is still not to be run again, and the next resend must not be handed the task as new.
+      // It is stamped again, so its window runs from this failure, and what this attempt started is added.
+      const cutAgain = routerSide && mayHaveChanged && interruptedMarked && delivered;
+      // (`taking.record`, a prompt agy never took in, does not matter to a continuation: agy took the request in with the first turn.)
+      if ((cutAgain || resentFrom) && !compaction && key && (!!resentFrom || !taking?.record)) {
+        const sessionId = session?.sessionId ?? (resentFrom ? store.get(key)?.agySessionId : undefined);
+        const hash = resentFrom?.hash ?? taking?.hash ?? messagesHash(json.messages);
+        const silence = this.timings.watchdogMs >= 60_000 ? `${Math.round(this.timings.watchdogMs / 60_000)} minutes` : `${Math.round(this.timings.watchdogMs / 1000)} seconds`;
+        const why = !cutAgain && resentFrom ? resentFrom.why : error instanceof AgyStalled ? `you reported nothing for ${silence}, so the router stopped the turn` : `the turn failed (${failure.note})`;
+        const ran = [...(resentFrom?.started ?? []), ...started].slice(-20);
+        if (sessionId && store.update(key, sessionId, { resend: { hash, at: Date.now(), why, started: ran } })) resendable = why;
+      }
       const scope = {
         ...(failure.exhaustion ? { exhaustion: failure.exhaustion } : {}),
         ...(failure.modelUnavailable ? { modelUnavailable: failure.modelUnavailable } : {}),
@@ -4303,28 +4486,32 @@ export class AntigravityAgentAdapter {
       const rest = failure.exhaustion ?? (failure.modelUnavailable?.reason === "quota_exhausted" ? failure.modelUnavailable : undefined);
       const headers: Record<string, string> = {
         // A turn in which agy only looked may be sent again: nothing it did needs undoing first.
-        ...(failure.final || mayHaveChanged ? { "x-should-retry": "false" } : {}),
+        // A resend of a turn that may have changed things continues its session (`resendable`): retry is safe.
+        ...(failure.final || (mayHaveChanged && !resendable) ? { "x-should-retry": "false" } : {}),
         ...(rest ? { "retry-after": String(Math.max(1, Math.ceil((rest.until - Date.now()) / 1000))) } : failure.retryAfterMs ? { "retry-after": String(Math.ceil(failure.retryAfterMs / 1000)) } : {}),
       };
       // Once agy has started a tool it may have changed files or run commands, so the same turn must
       // not run again — not by Claude Code's retry, not on the next rung. Before that, a refusal
       // (sign-in, quota, agy's give-up notice, agy missing) is still the ladder's to take.
-      if (!acted && failure.unavailable && !reply.committed) {
+      // A resend's continuation never goes down the ladder: the turn it continues already acted (review round 2).
+      if (!acted && !resentFrom && failure.unavailable && !reply.committed) {
         reply.stop();
         const body = errorBody(failure.type, failure.message);
         const outcome: AgyOutcome = { status: failure.status, bytes: 0, note: failure.note, ...scope, ...spent, unwritten: { status: failure.status, body, headers: { "content-type": "application/json", ...headers } } };
         return failure.status === 400 ? { ...outcome, declined: true } : outcome;
       }
-      const message = mayHaveChanged
+      const message = resendable
+        ? `${failure.message} Antigravity had already started working on this turn in ${cwd}. Sending this request again continues the same Antigravity session, which is told what already ran; nothing it started is run twice.`
+        : mayHaveChanged
         ? `${failure.message} Antigravity had already started working on this turn, so it may have partly run and changed files in ${cwd}. It is not retried and not handed to another model: check the working directory before asking again.`
         : acted
           ? `${failure.message} Antigravity had only read and searched before this, so nothing was changed. Send your message again to retry.`
           : failure.message;
       reply.fail(failure.status, mayHaveChanged ? "api_error" : failure.type, message, headers);
-      return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${mayHaveChanged ? "; agy had acted, not retried" : acted ? "; agy had only read" : ""}`, ...scope, ...spent };
+      return { status: failure.status, bytes: reply.bytes, note: `${failure.note}${resendable ? "; agy had acted, a resend continues its session" : mayHaveChanged ? "; agy had acted, not retried" : acted ? "; agy had only read" : ""}`, ...scope, ...spent };
     } finally {
       resumeCard?.();
-      settleTaken({ kind: "cut", reason: taking && !taking.ids.length ? "agy's turn on it stopped before it finished; check what it already did" : "the turn it continued did not finish" }, released);
+      settleTaken(resendable ? { kind: "resumable", reason: resendable } : { kind: "cut", reason: taking && !taking.ids.length ? "agy's turn on it stopped before it finished; check what it already did" : "the turn it continued did not finish" }, released);
       this.pool.turns.delete(turn);
       watch?.stop();
       signal.removeEventListener("abort", onTurnDisconnect);
@@ -4361,7 +4548,7 @@ export class AntigravityAgentAdapter {
    */
   private async prompt(
     session: AgySession, blocks: ContentBlock[], reply: Reply, signal: AbortSignal, decidePermission: (request: RequestPermissionRequest, known: KnownCall, holder: AgySession) => Decision,
-    onAct: (changes: boolean) => void, onDelivered: () => void = () => {}, canAsk: () => { textQuestions: boolean; previews: boolean } | undefined = () => undefined,
+    onAct: (changes: boolean, title?: string) => void, onDelivered: () => void = () => {}, canAsk: () => { textQuestions: boolean; previews: boolean } | undefined = () => undefined,
     taskCard: () => TaskHost | undefined = () => undefined,
     planCard: () => PlanHost | undefined = () => undefined,
     /** Whether a call of agy's to the app's tools can go out as Claude Code's tool call (a main session's turn). */
@@ -4430,16 +4617,52 @@ export class AntigravityAgentAdapter {
     /** A command was left running in the background; commands that may go async and have not settled. */
     let background = false;
     const pendingAsync = new Set<string>();
+    /**
+     * agy's commands of this prompt that agy is still waiting on, by call id: one not yet completed that runs in
+     * the foreground (no `WaitMsBeforeAsync`) or whose report agy asked for (`NotificationTimeoutSeconds`: agy's
+     * prompt stays open until the command reports; measured in brain 547851ae step 956, 2026-12-15), or one
+     * completed as gone to the background with such a timeout. `until`: how long it may keep the turn open (its
+     * notification timeout, `backgroundMs` at most). While one is
+     * live and agy's process runs, the silence watchdog does not stop the turn: a long build or benchmark is
+     * agy working, as a running Bash is Claude working (2026-12-15, TabRipple: a benchmark that waited up to
+     * 30 min for the screen lock was stopped at 600 s, cancelling the benchmark and failing the turn 529).
+     * A daemon (`IsDaemon`, a dev server) never counts: agy does not wait on it.
+     */
+    const liveRuns = new Map<string, { title: string; since: number; until: number }>();
+    const noteRun = (id: string, input: Record<string, unknown> | undefined, update: { status?: string | null; rawOutput?: unknown; content?: unknown }): void => {
+      const daemon = input?.IsDaemon === true;
+      const notify = typeof input?.NotificationTimeoutSeconds === "number" && input.NotificationTimeoutSeconds > 0 ? input.NotificationTimeoutSeconds * 1000 : undefined;
+      const done = update.status === "completed" || update.status === "failed";
+      const waited = done && update.status === "completed" && !daemon && notify !== undefined && leavesBackground(input, update);
+      // agy waits on a command it runs in the foreground (no `WaitMsBeforeAsync`) or one whose report it asked
+      // for (`NotificationTimeoutSeconds`); one it let go to the background otherwise holds nothing up.
+      const waitedOn = notify !== undefined || typeof input?.WaitMsBeforeAsync !== "number";
+      if (daemon || !waitedOn || (done && !waited)) {
+        liveRuns.delete(id);
+        return;
+      }
+      const since = liveRuns.get(id)?.since ?? Date.now();
+      liveRuns.set(id, { title: seen.get(id) ?? "command", since, until: since + Math.min(this.timings.backgroundMs, notify ?? this.timings.backgroundMs) });
+    };
+    /** A command agy still waits on that may keep the turn open now (`liveRuns`), its process alive; the longest-running first. */
+    const liveRun = (): { title: string; since: number } | undefined => {
+      if (!session.alive) return undefined;
+      const now = Date.now();
+      return [...liveRuns.values()].filter((run) => run.until > now).sort((a, b) => a.since - b.since)[0];
+    };
     // agy's give-up notice (AGY_NOTICE), held while it may be the turn's last words: as its whole
     // output (nothing ran, so the ladder may take the turn), or after agy acted (the turn is a final
     // failure: agy may have changed files and then given up). It may come in more than one chunk, so
     // text that could still become one is held too; anything after it shows it was not the end.
     let notice: string | undefined;
     let acted = false;
-    /** agy started a tool (or was allowed one): `kind` is its ACP kind, read-only kinds change nothing (`changesThings`). */
-    const act = (kind?: unknown): void => {
+    /**
+     * agy started a tool (or was allowed one): `kind` is its ACP kind, read-only kinds change nothing
+     * (`changesThings`); `title`, agy's title of a tool it started, for a resend's note (`Binding.resend`).
+     */
+    const act = (kind?: unknown, title?: string): void => {
       acted = true;
-      onAct(changesThings(kind));
+      onAct(changesThings(kind), title);
     };
     const flush = (): void => {
       if (notice === undefined) return;
@@ -4651,7 +4874,7 @@ export class AntigravityAgentAdapter {
         return;
       }
       seen.set(id, typeof title === "string" && title ? title : "tool");
-      act(kind);
+      act(kind, seen.get(id));
       flush();
       texting = false;
       // The thought before this tool stays the fallback once it settles, until agy's next thought.
@@ -4989,6 +5212,17 @@ export class AntigravityAgentAdapter {
         // waiting on its MCP response; keep waiting instead of tripping the silence watchdog. A worker
         // running on in the background holds nothing open (2026-12-11).
         if (event === "timeout" && session.workerMcp?.hasInflight()) continue;
+        // Nor while a command agy waits on still runs (`liveRuns`): agy is working, not silent. Claude Code's
+        // connection is kept (the stream's pings), and each watchdog window says so in the thinking block, as a
+        // running Bash shows Claude working; the live step stays the command. Bounded (`backgroundMs`).
+        if (event === "timeout") {
+          const run = liveRun();
+          if (run) {
+            const minutes = Math.max(1, Math.round((Date.now() - run.since) / 60_000));
+            reply.detail([`⏳ still running (${minutes} min): ${String(run.title).replace(/\s+/g, " ").slice(0, 200)}`]);
+            continue;
+          }
+        }
         // The client left while the person had a message queued: it may be Claude Code's "send now",
         // which resends this request with the message joined on. agy works on meanwhile, briefly; the
         // person's Stop (the mod's word) or the wait's end cancels it as before.
@@ -5048,7 +5282,7 @@ export class AntigravityAgentAdapter {
                 if (next.update.kind !== undefined && next.update.kind !== null) kinds.set(id, next.update.kind);
                 if (!seen.has(id)) {
                   seen.set(id, typeof next.update.title === "string" && next.update.title ? next.update.title : "tool");
-                  act(kinds.get(id));
+                  act(kinds.get(id), seen.get(id));
                 }
               }
             }
@@ -5443,6 +5677,7 @@ export class AntigravityAgentAdapter {
               if (leavesBackground(input, update)) background = true;
               if (update.status === "completed" || update.status === "failed") pendingAsync.delete(update.toolCallId);
               else if (typeof input?.WaitMsBeforeAsync === "number") pendingAsync.add(update.toolCallId);
+              noteRun(update.toolCallId, input as Record<string, unknown> | undefined, update);
             }
             // A command that finished: its exit code and last output lines go into the thinking block
             // (never the live step), once.

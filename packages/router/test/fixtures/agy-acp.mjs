@@ -891,6 +891,48 @@ async function plainAgent() {
           case "edit on cancel":
           case "steps on cancel":
             break;
+          case "long command": {
+            // As agy did on 2026-12-15 (TabRipple, brain 547851ae step 956/957): a command that goes to the
+            // background with a notification timeout, agy's answer saying it waits, then nothing over ACP for
+            // longer than the watchdog until the command reports ($RIPPLE_TEST_AGY_LONG_MS, default 1500 ms).
+            const input = { CommandLine: "python3 bench.py --wait-lock-seconds 1800", WaitMsBeforeAsync: 1500, NotificationTimeoutSeconds: 3600 };
+            update({ sessionUpdate: "tool_call", toolCallId: "lc1", title: "Run python3 bench.py", kind: "execute", status: "in_progress", rawInput: input });
+            fs.appendFileSync(path.join(state, "long-command-runs"), "run\n");
+            chunk("The benchmark waits for the screen lock; I will report when it finishes.");
+            setTimeout(() => {
+              if (running?.id !== id) return;
+              update({ sessionUpdate: "tool_call_update", toolCallId: "lc1", kind: "execute", status: "completed", rawOutput: { output: "benchmark done", exitCode: 0 } });
+              chunk("\n\nBenchmark finished.");
+              done();
+            }, Number(process.env.RIPPLE_TEST_AGY_LONG_MS ?? 1500));
+            break;
+          }
+          case "tool then silent":
+            // A command that changes things runs to completion, then agy says nothing until the watchdog.
+            update({ sessionUpdate: "tool_call", toolCallId: "ts1", title: "Run npm run build", kind: "execute", status: "in_progress" });
+            fs.appendFileSync(path.join(state, "tool-then-silent-runs"), "run\n");
+            update({ sessionUpdate: "tool_call_update", toolCallId: "ts1", kind: "execute", status: "completed" });
+            // "tool-then-silent-ok": agy then goes on and answers (a rerun the person made on purpose).
+            if (fs.existsSync(path.join(state, "tool-then-silent-ok"))) {
+              chunk(info());
+              done({ inputTokens: 12, outputTokens: 2 });
+            }
+            break;
+          case "Then go on with the task from where you were and finish your answer.":
+            // The router's note for a resend after it cut a turn (`resendTask`): agy goes on and answers, or, while
+            // "recovery-silent" exists, says nothing again (the continuation is cut on the router's side too).
+            if (fs.existsSync(path.join(state, "recovery-silent"))) break;
+            chunk(info());
+            done({ inputTokens: 12, outputTokens: 2 });
+            break;
+          case "long command with a report": {
+            // A command that finished with an exit code, whose output mentions "still running" (a log it printed),
+            // then agy says nothing for longer than the watchdog (a hang that is not the command).
+            const input = { CommandLine: "grep running service.log", WaitMsBeforeAsync: 1500, NotificationTimeoutSeconds: 3600 };
+            update({ sessionUpdate: "tool_call", toolCallId: "lr1", title: "Run grep running service.log", kind: "execute", status: "in_progress", rawInput: input });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "lr1", kind: "execute", status: "completed", rawOutput: { output: "the build is still running\n", exitCode: 0 } });
+            break;
+          }
           case "crash":
             chunk("partial");
             process.stdout.write("", () => process.exit(1));
@@ -1729,9 +1771,32 @@ async function plainAgent() {
             })();
             break;
           }
-          default:
-            chunk(info());
+          default: {
+            const asksSummary = text.includes("Write a handover note for this conversation.") || text.startsWith("That was not the handover note.");
+            // As agy did on 2026-12-15/16 (TabRipple): told the transcript and the summary request, it starts on
+            // the work instead (reads a file) and writes no summary. "summary-works-first": the first such
+            // prompt only; "summary-works": every one.
+            const worksFirst = asksSummary && fs.existsSync(path.join(state, "summary-works-first"));
+            if (worksFirst || (asksSummary && fs.existsSync(path.join(state, "summary-works")))) {
+              if (worksFirst) fs.rmSync(path.join(state, "summary-works-first"));
+              update({ sessionUpdate: "tool_call", toolCallId: `sw${current.prompts.length}`, title: "Read export-public.py", kind: "read", status: "in_progress" });
+              update({ sessionUpdate: "tool_call_update", toolCallId: `sw${current.prompts.length}`, kind: "read", status: "completed" });
+              chunk("Let me check the exported files first.");
+              done({ inputTokens: 12, outputTokens: 2 });
+              break;
+            }
+            // "summary-unclosed-first": the first such prompt only is answered with a `<summary>` that is opened and never closed.
+            if (text.includes("Write a handover note for this conversation.") && fs.existsSync(path.join(state, "summary-unclosed-first"))) {
+              fs.rmSync(path.join(state, "summary-unclosed-first"));
+              chunk("Starting the note.\n<summary>\nHalf a note that never closes");
+              done({ inputTokens: 12, outputTokens: 2 });
+              break;
+            }
+            // The router's summary request (a throwaway compaction, or one in the conversation's session) is
+            // answered as agy answers it: one `<summary>` block, the session's `info` line after it.
+            chunk(asksSummary ? `<summary>\nThe handover note.\n</summary>\n${info()}` : info());
             done({ inputTokens: 12, outputTokens: 2 });
+          }
         }
         break;
       }

@@ -3301,6 +3301,38 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     (`answeredAt` on the record, `at` in `pool.answered`): requests.jsonl 2026-12-08..12-11 shows Claude
     Code's retries 0–1 s after a 529/502/drop and 9–17 s after a 429 (n=15, none later). The same
     request later is the person's rerun after a rewind, and runs.
+    **A cut on the router's side continues (2026-12-16).** When the turn failed on the router's side
+    after agy took it in and started work (the watchdog stopped it, or agy's process or connection was
+    lost; not quota, rate or a broken model stream, which a resend would meet again), the record keeps
+    `resend` (the request's hash, why, the titles of the tools agy started) and the request's state is
+    `resumable`, not `cut`. Claude Code's retry is no longer refused: it continues the same agy session
+    (`resuming`, label `resent after the router cut the turn`), and agy is told only `resendTask`: the turn
+    was cut, the request carries nothing new, what it had started already ran and is not to be run again,
+    then finish. The task is not handed again. On the record, so it holds across a router restart. The
+    mark is honoured only within `retryWindowMs` of the cut (`resendOf`, the duplicate check's window,
+    for the prompt and the session choice alike): the same request later is the person's rerun after a
+    rewind and runs as a new turn with its task. The continuation's claim carries the mark over and only
+    a continuation that ends normally drops it; one that fails itself (also with nothing started, also
+    before agy took its note in) keeps it, adds what it started and stamps it anew, so the next resend
+    is again no new task and the commands of the first turn are never run twice. If agy cannot reopen
+    the cut session (the fallback to a fresh one), that session is given the request's own task and a
+    note that an earlier session was cut and its tools may already have run (`resendFreshTask`), never
+    the continuation note alone. The failure's message tells the person a resend continues the session. Evidence:
+    TabRipple session 8bbdd46b, router.log 2026-12-15 13:52:52 KST: "agy silent 600s; stopped after agy
+    acted", 529, then "a resent request was refused" 409 0.0 s.
+  - *A command agy waits on is no silence (2026-12-16).* agy's prompt stays open, silent, while a command
+    it waits on runs: one in the foreground, or one sent to the background with `NotificationTimeoutSeconds`
+    (agy's answer may already be out). At the watchdog such a call (`liveRuns`, agy's process alive) keeps
+    the turn: a thinking line `⏳ still running (N min): <title>` goes out each watchdog window, the reply's
+    pings keep the connection, and nothing is cancelled. The bound is the call's notification timeout,
+    `backgroundMs` at most; past it, and for a daemon or a background command agy did not ask to hear
+    from, the watchdog stops the turn as before. A result that carries an exit code is a command that
+    ended (`leavesBackground`), whatever its output says: a `grep` that printed "still running" holds
+    nothing up. Evidence: agy brain 547851ae step 956 (2026-12-15
+    13:42:36 KST): `run_command` with `WaitMsBeforeAsync: 1500, NotificationTimeoutSeconds: 3600` (a
+    benchmark waiting up to 30 min for the screen lock), step 957 agy's answer, then nothing over ACP; the
+    watchdog cancelled at 13:52:52 and step 960 records the task cancelled. Test: `antigravity-agent.test.ts`
+    ("a command agy waits on that runs past the watchdog is no silence …").
   - *Stop.* `steerStop` withdraws whatever card agy's turn waits behind (task list, `update_plan`,
     question, plan, permission, relayed call, steer point), as at its deadline: agy is told the card was
     cancelled, its prompt cancelled, its workers stopped, and the conversation as Claude Code holds it
@@ -3946,6 +3978,29 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   session warm. A turn that opens a session of its own drops what was owed; an in-session compaction
   does too. A router restart forgets it: the next turn then tells agy's real size, and a compaction it
   sets off runs in the session (agy's own `/compact`).
+  **A summary is one Claude Code adopts (2026-12-16).** Claude Code keeps a compaction only when the
+  answer holds a closed `<summary>` block (`hasSummaryBlock`); otherwise it fails it ("no <summary>
+  block"), sends the same compaction again, and then keeps the whole conversation. Told the transcript
+  (which opens with the instruction files and ends mid-task), agy in the throwaway session sometimes
+  starts on the work instead (reads files, `update_steps`, `git status`, refused) and writes no
+  summary. Such an answer is followed, in the same session, by one more prompt for the note alone
+  (`summaryAgain`). A compaction's text is not streamed (`Reply.withhold`): it is sent whole once the
+  attempts are over (`Reply.release`), the answer when it holds the block, else the second attempt's own
+  text alone, so Claude Code receives exactly one well-formed summary and never the first attempt's
+  (possibly an opened `<summary>` that never closed) joined to the second's. A compaction is counted
+  (`summaryOut`, `pool.compactOwed`, the told size) only when the reply holds the block; one that still
+  has none owes nothing and leaves agy's context alone.
+  The summary given while a card is out is kept on that card's wait (`QuestionWait.summary`, keyed by
+  the hash of the exact summary prompt, `work.compaction`: transcript, the person's instructions, the
+  instruction files; a compaction that differs in anything it tells gets its own): the same compaction again while the
+  same card is out gets that summary at once, agy not run, so one card-held period writes one summary
+  and owes one `/compact`. Evidence: TabRipple session 8bbdd46b, router.log 2026-12-15 10:54:46 and
+  10:54:57 KST (two throwaway compactions, agy sessions 4a6b0a08 and 6f7153b9, in=67959/67961, each ending
+  on a refused `git status`; their agy transcripts hold read_file/update_steps and no summary), then
+  10:55:13 the owed `/compact` ran; the transcript has no `compact_boundary` for either; the same again
+  2026-12-16 00:54:52/00:55:05, `/compact` at 00:55:17. Test: `antigravity-compaction-card.test.ts`
+  ("agy starts on the work instead of the summary …", "a summary that never holds a <summary> block owes
+  nothing …").
   **The request after it is no new message.** A compaction that kept the card and its result (the
   incident's first) brings that result as usual. One that kept nothing sends Claude Code's summary
   alone — its result was taken just before and is inside the summary (2.1.341: `update_plan`'s result
@@ -5495,6 +5550,8 @@ provider:
 | Red-team round 2 of the Claude skills and the Orchestrator change (2026-12-11): the skills folder's links were live, so a `.env` or key added later under an approved `scripts/` was readable through the mount until the next sync (reproduced); the work of a sync was unbounded (a budget per directory, `readdirSync` before it) and ran in full each turn; a kept Orchestrator worker's model was dropped by bootstrap's dedupe against `cli.extraModels` (Claude Code then ran the worker on the parent session's model); a retained Orchestrator worker was offered for new rungs; a process started while the skills folder could not be written stayed marked as having skills and never got the mount; a quoted frontmatter key (`"disable-model-invocation": true`) was not read, so a manual-only skill was offered. Also the flaky test "a task card's result with a mid-turn message" (the fixture's task list ended after five 30 ms waits, racing the test's second request) | §4d-iii "Claude skills": copies instead of links, judged file by file at copy time, caps (2000 entries, 20 MB, checked while walking from an open handle; over a cap the skill is offered with `SKILL.md` alone), a fingerprint of the skill and of the copy in `sync.json` so an unchanged sync copies nothing (28 ms for 45 skills measured), staging in `.stage`; a process without the folder is marked without skills and restarted with it once it can be written; quoted keys. "Orchestrator models are not offered": `keepModels` from the agent files, `retired` in `/api/mod-options` and `modPickChoices`. The fixture's `task list then steer` waits for the steer, not a timer (fails 5/5 with a 220 ms delay injected before the fix, passes 5/5 after). |
 | agy auto-updated (1.5.31 → 1.5.32, 2026-12-16 15:50) under a pooled process started at 15:46; macOS TCC's re-check of the router's responsible process landed on it (`proc_pidpath_audittoken() failed`), cached a DENY, and every agy under the router lost access to its own session folder from 17:13 | §4d-iii "agy updated under a running process": `AgySession.outdated()` against the executable recorded at spawn; `AgyPool.checkBinaries` every 30 s closes idle ones at once (background commands too), `done` closes busy ones after their turn, `take` never hands one a turn, `rekey` never hands one to a fork; rechecked after setup, before the prompt; a reopen waits up to 5 s for the retired process to exit. |
 | A Gemini session in Claude Code's `bypassPermissions` could not run `ps` or read `~/.config/gh`, `~/Downloads`, `~/.claude` or the vault: agy's `auto` always runs commands in its terminal sandbox (2026-12-16) | §4d-iii "Terminal sandbox follows the person's permission mode": bypass runs agy's `accept-edits` with every request allowed only on the main session's report for this request (`bypassReported`; a remembered mode never unsandboxes, a worker or compaction never gets it); a process once in `auto` is restarted for it (or switched in-process while it holds background commands); a switch pending mid-turn is judged by the stricter mode; other modes unchanged. |
+| Claude Code autocompacted while agy's task card was out; the throwaway summary session started on the work (read_file, update_steps, a refused `git status`) and wrote no `<summary>` block, Claude Code refused it and sent the same compaction again, which failed too; the router still counted each as given, owed agy's `/compact` (run at the turn's end for a compaction Claude Code never made) and told the request's estimate as the context (TabRipple 8bbdd46b, router.log 2026-12-15 10:54:46/10:54:57 KST, agy sessions 4a6b0a08/6f7153b9; again 2026-12-16 00:54:52/00:55:05) | §4d-iii "Compaction", *A summary is one Claude Code adopts*: no block → asked once more for the note alone; counted and owed only with a block; the same compaction again while the same card is out gets the summary already given, agy not run. |
+| A benchmark agy sent to the background with a notification timeout kept agy's prompt open and silent; the 600 s watchdog cancelled the turn (killing the benchmark) with 529, and Claude Code's automatic retry got 409 "already handed to agy" (TabRipple 8bbdd46b, router.log 2026-12-15 13:42:36 → 13:52:52 KST; agy brain 547851ae steps 956–960) | "Claude parity", *A command agy waits on is no silence* and *Retries* ("A cut on the router's side continues"): a live waited-on command keeps the turn with a heartbeat line, bounded by its notification timeout; a router-side cut after agy acted leaves the request resumable, and the resend continues the session told what already ran. |
 
 ### Router-owned automatic updates (2026-10-21)
 

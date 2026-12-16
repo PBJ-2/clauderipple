@@ -55,6 +55,12 @@ export type QuestionWait = {
   readonly launch?: true;
   /** Pause this automatic card's wait while Claude Code summarizes instead of sending its result. */
   pauseForSummary?(): () => void;
+  /**
+   * The summary Claude Code was given while this card was out (written in a throwaway session), by what it
+   * summarised (`key`, a hash of the exact summary prompt): the same compaction again during the same card gets it again, agy not run, so one
+   * card-held period makes one summary and leaves agy one owed `/compact` (2026-12-15/16, TabRipple).
+   */
+  summary?: { key: string; text: string };
   /** The mod's id of the Claude Code turn the card went out in, when the mod reported one (`AgentRequest.turnId`). */
   readonly turnId?: string;
   abandon(reason: string, acknowledge: boolean): Promise<void>;
@@ -86,6 +92,12 @@ export type AnsweredCard = (
   | { kind: "asked"; next: string }
   | { kind: "done"; text: string; usage: { input: number; output: number; cached: number } }
   | { kind: "cut"; reason: string }
+  /**
+   * The turn failed on the router's side (agy silent past the watchdog, agy's process lost) after agy took
+   * it in and started work: Claude Code's resend of the same request continues the same agy session, told
+   * what already ran (`Binding.resend`), instead of a 409 (2026-12-15, TabRipple: the owner had to write again).
+   */
+  | { kind: "resumable"; reason: string }
 ) & {
   /** When agy took it in, or (settled) when its turn ended: a request resent long after is no retry (`retryWindowMs`). */
   at?: number;

@@ -41,7 +41,7 @@ import {
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
   planListCall, planListKey, PLAN_TOOL, planShownIn, taskBookFrom,
 } from "../src/providers/antigravity-cli/cards.ts";
-import { changesThings, editDetail, forkParent, notificationsBeside, sessionPlatform, finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
+import { changesThings, editDetail, forkParent, leavesBackground, notificationsBeside, sessionPlatform, finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
 import type { TaskBook } from "../src/providers/antigravity-cli/pool.ts";
 import { BindingStore, bindingsFile, conversationKey, legacyBindingKey, type Binding } from "../src/providers/antigravity-cli/bindings.ts";
 import { agySummary, summaryHead, chainTail, sessionDelta, digestTurns, historyDigestUnder, historyOf, inSessionCompactionPrompt, personCompactInstructions, summaryRequest, NORMALISERS, normaliseMessage, planModeActive, planModeAllows, resumeNote, replayPrompt, toolLine, failedLine, shortTitle, stepInfo, stepToolLine, toolSummary, transcript } from "../src/providers/antigravity-cli/transcript.ts";
@@ -2707,15 +2707,217 @@ test("a turn on which agy says nothing for the watchdog window is cancelled and 
   }
 });
 
-test("an edit agy starts while the watchdog cancels its turn counts: the failure is final, never retried (red-team round 2, 2026-12-11)", async () => {
+test("an edit agy starts while the watchdog cancels its turn counts: never handed to agy as a new task again; the resend continues the session told the edit ran (red-team round 2, 2026-12-11; 2026-12-15)", async () => {
   const { adapter, pool } = rig({ watchdogMs: 400, settleMs: 400 });
   const cwd = workdir();
   try {
-    const failed = await serve(adapter, request(cwd, [user("edit on cancel")]));
+    const json = request(cwd, [user("edit on cancel")]);
+    const failed = await serve(adapter, json);
     assert.notEqual(failed.status, 200);
-    assert.equal(failed.headers["x-should-retry"], "false", "agy may have changed a file: a retry could repeat it");
-    assert.match(failed.outcome.note!, /agy had acted, not retried/);
+    assert.match(failed.outcome.note!, /agy had acted, a resend continues its session/);
     assert.doesNotMatch(failed.text, /nothing was changed/);
+    assert.notEqual(failed.headers["x-should-retry"], "false", "a retry continues the session: it repeats nothing");
+    const again = await serve(adapter, json);
+    assert.equal(again.status, 200, again.text);
+    assert.match(again.outcome.note!, /resent after the router cut the turn/);
+    const told = agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
+    assert.match(told, /cut on the router's side[\s\S]*- Edit a\.ts/, "told the edit already ran");
+    assert.doesNotMatch(told, /^edit on cancel$/m, "the task is not handed again");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("2026-12-15 (TabRipple): a command agy waits on that runs past the watchdog is no silence: no 529, the connection is kept, the turn ends with agy's report", async () => {
+  // The benchmark waited up to 30 min for the screen lock; here the command reports after ~4 watchdog windows.
+  process.env.RIPPLE_TEST_AGY_LONG_MS = "1600";
+  const { adapter, pool } = rig({ watchdogMs: 400, settleMs: 200, holdMs: 200, pingMs: 100 });
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, request(cwd, [user("long command")], { stream: true }));
+    assert.equal(served.status, 200, served.text);
+    assert.equal(stopReason(served.text), "end_turn", served.text);
+    assert.match(answer(served.text), /I will report when it finishes\.[\s\S]*Benchmark finished\./);
+    assert.match(progress(served.text), /⏳ still running \(\d+ min\): Run python3 bench\.py/, "each watchdog window says the command still runs");
+    assert.ok(frames(served.text).some((f) => f.event === "ping"), "the stream is kept alive meanwhile");
+    assert.ok(!agyLog().some((e) => e.method === "session/cancel"), "agy and its command were never cancelled");
+    assert.equal(fs.readFileSync(path.join(state, "long-command-runs"), "utf8"), "run\n", "the command ran once");
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_LONG_MS;
+    await pool.close();
+  }
+});
+
+test("a command agy waits on keeps the turn open only for its bound: past it the watchdog stops the turn as before", async () => {
+  process.env.RIPPLE_TEST_AGY_LONG_MS = "5000";
+  const { adapter, pool } = rig({ watchdogMs: 300, settleMs: 200, backgroundMs: 500 });
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, request(cwd, [user("long command")]));
+    assert.equal(served.status, 529, served.text);
+    assert.ok(agyLog().some((e) => e.method === "session/cancel"));
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_LONG_MS;
+    await pool.close();
+  }
+});
+
+test("2026-12-15 (TabRipple): Claude Code's resend after the router stopped a silent turn continues the same agy session, told what ran: no 409, nothing run twice, across a restart too", async () => {
+  const store = new BindingStore(bindingsFile(home));
+  const { adapter, pool } = rig({ watchdogMs: 400, settleMs: 200 }, store);
+  const cwd = workdir();
+  try {
+    const json = request(cwd, [user("hello")]);
+    const first = await serve(adapter, json);
+    assert.equal(first.status, 200);
+    const agySession = binding(store, "main\0s-1")!.agySessionId;
+    const turn = request(cwd, [user("hello"), assistant(answer(first.text)), user("tool then silent")], { stream: true });
+    const failed = await serve(adapter, turn);
+    assert.ok(frames(failed.text).some((f) => f.event === "error"), failed.text);
+    assert.match(failed.outcome.note!, /agy silent .*a resend continues its session/);
+    assert.equal(binding(store, "main\0s-1")!.resend?.started.join("|"), "Run npm run build");
+    // Claude Code's automatic retry of the very same request.
+    const again = await serve(adapter, turn);
+    assert.equal(again.status, 200, again.text);
+    assert.equal(stopReason(again.text), "end_turn", again.text);
+    assert.match(again.outcome.note!, /resent after the router cut the turn/);
+    assert.match(again.outcome.note!, new RegExp(`session=${agySession}`), "the same agy session");
+    const told = agyLog().filter((e) => e.prompt !== undefined).at(-1)!;
+    assert.equal(told.sessionId, agySession);
+    assert.match(told.prompt!, /cut on the router's side[\s\S]*do not run any of it again[\s\S]*\n- Run npm run build\n/);
+    assert.doesNotMatch(told.prompt!, /tool then silent/, "the task is not handed to agy again");
+    assert.equal(fs.readFileSync(path.join(state, "tool-then-silent-runs"), "utf8"), "run\n", "the command ran once");
+    assert.equal(binding(store, "main\0s-1")!.resend, undefined, "the continuation's claim drops the mark");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a resend after the router stopped a silent turn continues the agy session after a router restart too, never a 409", async () => {
+  const store = new BindingStore(bindingsFile(home));
+  const cwd = workdir();
+  const turn = request(cwd, [user("tool then silent")]);
+  const before = rig({ watchdogMs: 400, settleMs: 200 }, store);
+  let agySession = "";
+  try {
+    const failed = await serve(before.adapter, turn);
+    assert.notEqual(failed.status, 200);
+    agySession = binding(store, "main\0s-1")!.agySessionId;
+  } finally {
+    await before.pool.close();
+  }
+  const after = rig({ watchdogMs: 400, settleMs: 200 }, new BindingStore(bindingsFile(home)));
+  try {
+    const again = await serve(after.adapter, turn);
+    assert.equal(again.status, 200, again.text);
+    assert.match(again.outcome.note!, /resent after the router cut the turn; told what already ran \(continuing resumed session\)/);
+    assert.match(again.outcome.note!, new RegExp(`session=${agySession}`));
+    assert.equal(fs.readFileSync(path.join(state, "tool-then-silent-runs"), "utf8"), "run\n", "the command ran once");
+  } finally {
+    await after.pool.close();
+  }
+});
+
+test("a second router-side failure inside the resend's own continuation keeps the mark: the next resend still continues the session, told what ran, and the task is never handed again", async () => {
+  const store = new BindingStore(bindingsFile(home));
+  const { adapter, pool } = rig({ watchdogMs: 400, settleMs: 200 }, store);
+  const cwd = workdir();
+  try {
+    const turn = request(cwd, [user("tool then silent")]);
+    const failed = await serve(adapter, turn);
+    assert.notEqual(failed.status, 200);
+    const mark = binding(store, "main\0s-1")!.resend!;
+    assert.equal(mark.started.join("|"), "Run npm run build");
+    // The continuation says nothing either and is stopped by the router too, having started no tool of its own.
+    fs.writeFileSync(path.join(state, "recovery-silent"), "");
+    const second = await serve(adapter, turn);
+    assert.notEqual(second.status, 200, second.text);
+    assert.match(second.outcome.note!, /a resend continues its session/);
+    assert.match(agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!, /cut on the router's side/, "the second attempt was itself the continuation");
+    const kept = binding(store, "main\0s-1")!.resend;
+    assert.ok(kept, "the mark stays until a continuation ends well");
+    assert.ok(kept.at > mark.at, "stamped again: its window runs from the second failure");
+    assert.equal(kept.started.join("|"), "Run npm run build", "what the first turn started is still named");
+    // The third try goes on again from the same session, not handed the task as new: the command ran once.
+    fs.rmSync(path.join(state, "recovery-silent"));
+    const third = await serve(adapter, turn);
+    assert.equal(third.status, 200, third.text);
+    assert.match(third.outcome.note!, /resent after the router cut the turn/);
+    const told = agyLog().filter((e) => e.prompt !== undefined).map((e) => e.prompt!);
+    assert.equal(told.filter((prompt) => /tool then silent/.test(prompt)).length, 1, "the task was handed to agy once");
+    assert.match(told.at(-1)!, /cut on the router's side[\s\S]*\n- Run npm run build\n/);
+    assert.equal(fs.readFileSync(path.join(state, "tool-then-silent-runs"), "utf8"), "run\n", "the command ran once");
+    assert.equal(binding(store, "main\0s-1")!.resend, undefined, "dropped once a continuation ended well");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a resend whose cut agy session cannot be reopened gives the fresh session the task itself, told its tools may already have run", async () => {
+  const store = new BindingStore(bindingsFile(home));
+  const cwd = workdir();
+  const turn = request(cwd, [user("tool then silent")]);
+  const before = rig({ watchdogMs: 400, settleMs: 200 }, store);
+  let agySession = "";
+  try {
+    const failed = await serve(before.adapter, turn);
+    assert.notEqual(failed.status, 200);
+    agySession = binding(store, "main\0s-1")!.agySessionId;
+  } finally {
+    await before.pool.close();
+  }
+  // agy no longer has the session (resume and load both refused).
+  fs.writeFileSync(path.join(state, `lose-${agySession}`), "");
+  const after = rig({ watchdogMs: 400, settleMs: 200 }, new BindingStore(bindingsFile(home)));
+  try {
+    const again = await serve(after.adapter, turn);
+    assert.equal(again.status, 200, again.text);
+    assert.match(again.outcome.note!, /session lost \(agy could not reopen it\); replaying/);
+    const told = agyLog().filter((e) => e.prompt !== undefined).at(-1)!;
+    assert.notEqual(told.sessionId, agySession);
+    assert.match(told.prompt!, /tool then silent/, "the fresh session is given the task itself");
+    assert.match(told.prompt!, /cannot be reopened[\s\S]*check the files and the state they changed[\s\S]*\n- Run npm run build$/);
+    assert.doesNotMatch(told.prompt!, /^Then go on with the task from where you were/m, "not the note meant for the session that holds the work");
+  } finally {
+    await after.pool.close();
+  }
+});
+
+test("the same request resent after the retry window is the person's own rerun after a rewind: handed the task as a new turn, not a continuation", async () => {
+  const store = new BindingStore(bindingsFile(home));
+  const { adapter, pool } = rig({ watchdogMs: 400, settleMs: 200, retryWindowMs: 300 }, store);
+  const cwd = workdir();
+  try {
+    const turn = request(cwd, [user("tool then silent")]);
+    const failed = await serve(adapter, turn);
+    assert.notEqual(failed.status, 200);
+    assert.ok(binding(store, "main\0s-1")!.resend);
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    fs.writeFileSync(path.join(state, "tool-then-silent-ok"), "");
+    const again = await serve(adapter, turn);
+    assert.equal(again.status, 200, again.text);
+    assert.doesNotMatch(again.outcome.note!, /resent after the router cut the turn/);
+    const told = agyLog().filter((e) => e.prompt !== undefined).at(-1)!.prompt!;
+    assert.match(told, /tool then silent/, "the task is handed to agy again");
+    assert.doesNotMatch(told, /cut on the router's side/);
+    assert.equal(binding(store, "main\0s-1")!.resend, undefined, "the new turn's claim dropped the mark");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a notification-enabled command that has exited (its result carries an exit code) is finished, whatever its output says: the watchdog stops a silent turn, no heartbeat", async () => {
+  // Unit: a result with an exit code is no command left running; one without it that says so is.
+  const input = { CommandLine: "run.sh", WaitMsBeforeAsync: 1500, NotificationTimeoutSeconds: 3600 };
+  assert.equal(leavesBackground(input, { status: "completed", rawOutput: { output: "the build is still running\n", exitCode: 0 } }), false);
+  assert.equal(leavesBackground(input, { status: "completed", rawOutput: { output: "Command is still running in the background\n" } }), true);
+  const { adapter, pool } = rig({ watchdogMs: 300, settleMs: 200, backgroundMs: 6_000 });
+  const cwd = workdir();
+  try {
+    const t0 = Date.now();
+    const served = await serve(adapter, request(cwd, [user("long command with a report")]));
+    assert.equal(served.status, 529, served.text);
+    assert.ok(Date.now() - t0 < 3_000, `stopped at the watchdog, not held for the command's bound (${Date.now() - t0} ms)`);
   } finally {
     await pool.close();
   }

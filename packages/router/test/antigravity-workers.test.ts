@@ -603,6 +603,8 @@ test("Plan mode denies edit tools while allowing ripple worker MCP; subagents an
     // it is the one part of Claude Code's instruction agy is given, and it comes last).
     const compRes = await serve(adapter, makeRequest(dir, "Summarise.\n\nAdditional Instructions:\ndelegate worker"), { who: { session: "s-plan", compaction: true } });
     assert.equal(compRes.outcome.status, 200);
+    // The scripted answer holds no <summary> block, so agy is asked once more for the note (no MCP either time);
+    // Claude Code gets the second answer alone.
     assert.equal(compRes.text, "NO_MCP");
   } finally {
     stopMod();

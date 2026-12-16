@@ -39,6 +39,16 @@ export type Binding = {
    * rewind is, names that cut turn among what is withdrawn. Kept by the fork's claim and gone only once agy took that turn's prompt in, so a turn cut before then is told it again.
    */
   cutBefore?: true;
+  /**
+   * Beside `interrupted`, for a turn that failed on the router's side after agy took it in and started work
+   * (agy silent past the watchdog, its process lost): the request Claude Code would resend (`messagesHash`),
+   * when (`at`, for the adapter's `retryWindowMs`), why in the router's words, and the tools agy had started.
+   * That resend continues this session, told what already ran, never handed the task again and never
+   * refused 409 (2026-12-15, TabRipple). Only within the adapter's `retryWindowMs` of `at`. A new turn's claim
+   * drops it; the resend's own continuation carries it until it ends normally, and a continuation that fails
+   * keeps it, stamped anew with what it started added.
+   */
+  resend?: { hash: string; at: number; why: string; started: string[] };
   /** agy's own title for the main session's conversation, which answers Claude Code's title request. */
   title?: string;
   /**

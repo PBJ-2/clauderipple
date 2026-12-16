@@ -816,6 +816,30 @@ export function summaryRequest(personal?: string): string {
   return lines.join("\n");
 }
 
+/**
+ * Whether an answer holds a closed `<summary>` block: the only kind of summary Claude Code adopts. A reply
+ * without one fails its compaction ("the model's reply has no <summary> block"), and Claude Code then
+ * still holds the whole conversation (2026-12-15/16, TabRipple: two throwaway summaries in which agy
+ * started reading files and running `git status` instead, both refused, then agy's owed `/compact` ran for
+ * a compaction Claude Code never made).
+ */
+export function hasSummaryBlock(text: string): boolean {
+  return /<summary>[\s\S]*?<\/summary>/.test(text.replace(/<analysis>[\s\S]*?<\/analysis>/g, ""));
+}
+
+/**
+ * What agy is told, in the same session, when its answer to the summary request holds no `<summary>`
+ * block (it started on the work, or wrote something else): once, and only the note is asked for.
+ */
+export function summaryAgain(personal?: string): string {
+  const lines = [
+    "That was not the handover note. In this request nothing is to be done but the note: every tool is refused here, and the work itself goes on elsewhere.",
+    "Reply now with the handover note only, written from the conversation above, as plain text between <summary> and </summary>, under the seven headings asked for.",
+  ];
+  if (personal) lines.push("", `The person's own instructions for this note, which take precedence:\n${personal}`);
+  return lines.join("\n");
+}
+
 // Claude Code 2.1.339 adds the person's /compact argument after its prompt as "\n\nAdditional
 // Instructions:\n<argument>", followed by its "REMINDER: Do NOT call any tools …" line (read from its
 // binary).
@@ -2545,8 +2569,17 @@ export function leavesBackground(rawInput: unknown, update: { status?: unknown; 
   if (rawInput && typeof rawInput === "object" && (rawInput as { IsDaemon?: unknown }).IsDaemon === true) return true;
   if (update.status !== "completed") return false;
   const raw = update.rawOutput;
+  // A result that carries an exit code is a command that ended, whatever its output says ("still running" in a log it printed).
+  if (exitCodeOf(raw) !== undefined) return false;
   const text = typeof raw === "string" ? raw : raw && typeof raw === "object" && typeof (raw as { output?: unknown }).output === "string" ? (raw as { output: string }).output : "";
   return WENT_BACKGROUND.test(text) || WENT_BACKGROUND.test(failureText({ content: update.content }));
+}
+
+/** The exit code agy's `run_command` result carries (`exitCode`, `ExitCode`, `exit_code`), if it gives one. */
+export function exitCodeOf(rawOutput: unknown): number | undefined {
+  if (!rawOutput || typeof rawOutput !== "object") return undefined;
+  const raw = rawOutput as { exitCode?: unknown; ExitCode?: unknown; exit_code?: unknown };
+  return [raw.exitCode, raw.ExitCode, raw.exit_code].find((value) => typeof value === "number" && Number.isFinite(value)) as number | undefined;
 }
 
 /** How many of a finished command's last output lines the thinking block keeps. */
@@ -2559,8 +2592,8 @@ const OUTPUT_TAIL = 5;
  */
 export function commandDetail(title: unknown, rawOutput: unknown): string[] {
   if (!rawOutput || typeof rawOutput !== "object") return [];
-  const raw = rawOutput as { output?: unknown; exitCode?: unknown; ExitCode?: unknown; exit_code?: unknown };
-  const code = [raw.exitCode, raw.ExitCode, raw.exit_code].find((value) => typeof value === "number" && Number.isFinite(value)) as number | undefined;
+  const raw = rawOutput as { output?: unknown };
+  const code = exitCodeOf(rawOutput);
   const tail = typeof raw.output === "string" ? raw.output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-OUTPUT_TAIL) : [];
   if (code === undefined && !tail.length) return [];
   const command = oneLine(shortTitle(typeof title === "string" && title ? title : "command"), 80);
