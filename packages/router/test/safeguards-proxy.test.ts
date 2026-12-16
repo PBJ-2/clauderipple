@@ -35,6 +35,8 @@ async function rig(options: {
   pool?: { tokens: string[]; answer: (token: string) => PoolAnswer };
   /** The routed provider gzips its turn whenever the request it is sent still offers gzip, as a real one does. */
   gzipTurns?: boolean;
+  /** The routed provider declares a content-length on its streamed turn, as some edges do. */
+  sseContentLength?: boolean;
 }) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-safeguards-"));
   const ca = createCa({ cn: "safeguards test" });
@@ -94,13 +96,23 @@ async function rig(options: {
         return;
       }
       if (body.stream === true) {
+        const frames = [
+          sse("message_start", { message: { id: "m", type: "message", role: "assistant", content: [], usage: { input_tokens: 1, output_tokens: 1 } } }),
+          sse("content_block_start", { index: 0, content_block: { ...tool, input: {} } }),
+          sse("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(tool.input) } }),
+          sse("content_block_stop", { index: 0 }),
+          sse("message_delta", { delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 3 } }),
+          sse("message_stop", {}),
+        ];
+        if (options.sseContentLength) {
+          const text = frames.join("");
+          res.writeHead(200, { "content-type": "text/event-stream", "content-length": String(Buffer.byteLength(text)) });
+          res.end(text);
+          return;
+        }
         res.writeHead(200, { "content-type": "text/event-stream" });
-        res.write(sse("message_start", { message: { id: "m", type: "message", role: "assistant", content: [], usage: { input_tokens: 1, output_tokens: 1 } } }));
-        res.write(sse("content_block_start", { index: 0, content_block: { ...tool, input: {} } }));
-        res.write(sse("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(tool.input) } }));
-        res.write(sse("content_block_stop", { index: 0 }));
-        res.write(sse("message_delta", { delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 3 } }));
-        res.end(sse("message_stop", {}));
+        for (const frame of frames) res.write(frame);
+        res.end();
         return;
       }
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "m", type: "message", role: "assistant", content: [tool], stop_reason: "tool_use", usage: { input_tokens: 1, output_tokens: 1 } }));
@@ -506,5 +518,17 @@ test("a restart's drain waits for a review still running, so the stream is not c
     await drained;
     assert.ok(text.includes('"safeguard_results"') && text.includes('"outcome":"not_flagged"'), "the verdicts arrived");
     assert.ok(text.includes("message_stop"), "and the stream ends properly");
+  } finally { await r.stop(); }
+});
+
+test("a streamed answer whose provider declared a content-length is rewritten without the stale length", async () => {
+  const r = await rig({ safeguards: true, sseContentLength: true });
+  try {
+    const text = await r.send(turn());
+    const header = text.slice(0, text.indexOf("\r\n\r\n"));
+    assert.doesNotMatch(header, /content-length/i, "the provider's length is dropped, not sent stale");
+    assert.ok(text.includes('"safeguard_results"') && text.includes('"outcome":"not_flagged"'), "the stamped stream arrives whole");
+    assert.ok(text.includes("message_stop"), "the stream still ends");
+    assert.deepEqual(r.reviews, [{ stage: 1, model: "judge" }]);
   } finally { await r.stop(); }
 });

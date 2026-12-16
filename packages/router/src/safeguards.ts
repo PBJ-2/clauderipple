@@ -310,6 +310,23 @@ function headerPairs(arg: unknown): Pairs {
 
 const headerOf = (pairs: Pairs, name: string): string | undefined => pairs.find(([candidate]) => candidate.toLowerCase() === name)?.[1];
 
+/** Drop a declared `content-length` from writeHead's header argument; the rewritten bytes no longer match it. */
+function dropContentLength(arg: unknown): unknown {
+  if (Array.isArray(arg)) {
+    if (arg.every((item) => typeof item === "string")) {
+      const out: string[] = [];
+      for (let i = 0; i + 1 < arg.length; i += 2) {
+        if ((arg[i] as string).toLowerCase() === "content-length") continue;
+        out.push(arg[i] as string, arg[i + 1] as string);
+      }
+      return out;
+    }
+    return arg.filter((item) => !(Array.isArray(item) && String(item[0]).toLowerCase() === "content-length"));
+  }
+  if (isRecord(arg)) return Object.fromEntries(Object.entries(arg).filter(([name]) => name.toLowerCase() !== "content-length"));
+  return arg;
+}
+
 /**
  * Wrap a response so that a message from a routed provider leaves with `safeguard_results`.
  *
@@ -360,12 +377,21 @@ export function stampResponse(response: http.ServerResponse, options: StamperOpt
           held = { status, rest: args.slice(1).filter((arg) => typeof arg === "string"), headers };
           return guarded;
         }
+        if (mode === "sse") {
+          // Adding `safeguard_results` to message_delta changes the byte count, so a length the provider
+          // declared no longer holds; stripping it makes Node frame the stream by chunks instead.
+          if (!target.headersSent && typeof target.removeHeader === "function") target.removeHeader("content-length");
+          const stripped = args.map((arg) => (arg === headerArg ? dropContentLength(arg) : arg));
+          Reflect.apply(target.writeHead, target, stripped);
+          return guarded;
+        }
         Reflect.apply(target.writeHead, target, args);
         // The wrapper, not the response behind it: `writeHead(...).end(...)` must still reach `end` here.
         return guarded;
       };
       if (key === "write") return (chunk: unknown, ...rest: unknown[]) => {
         if (mode === undefined) mode = decide(target.statusCode, []);
+        if (mode === "sse" && !target.headersSent && typeof target.removeHeader === "function") target.removeHeader("content-length");
         if (mode === "pass") return Reflect.apply(target.write, target, [chunk, ...rest]);
         const buf = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk as Uint8Array);
         let writable = true;
@@ -379,6 +405,7 @@ export function stampResponse(response: http.ServerResponse, options: StamperOpt
       };
       if (key === "end") return (chunk?: unknown, ...rest: unknown[]) => {
         if (mode === undefined) mode = decide(target.statusCode, []);
+        if (mode === "sse" && !target.headersSent && typeof target.removeHeader === "function") target.removeHeader("content-length");
         if (mode === "pass") return Reflect.apply(target.end, target, [chunk, ...rest]);
         if (chunk !== undefined && typeof chunk !== "function") {
           const buf = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk as Uint8Array);
