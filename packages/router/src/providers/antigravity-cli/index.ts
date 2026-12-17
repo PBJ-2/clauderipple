@@ -3489,6 +3489,9 @@ export class AntigravityAgentAdapter {
       if (continuing && binding && binding.model !== model) switched = `; model ${agyModelId(binding.model)} → ${agyModel}`;
       if (continuing && binding) {
         reply.startInput = binding.used ?? 0;
+        // A sign-in change still being told apart from a token refresh is waited for (at most a few
+        // seconds, none when nothing is pending), so `take` goes by the confirmed verdict.
+        await this.pool.loginSettled();
         session = this.pool.take(key!);
         // A warm process started under the other native-subagents setting is restarted to follow it.
         // Likewise one started under the other `claudeSkills` setting.
@@ -3569,13 +3572,17 @@ export class AntigravityAgentAdapter {
       if (!key) this.pool.hold(session);
       const configured = await session.configure(agyModel, effort, mode, signal);
       if (configured.modeFallback) this.log.warn(`agy ${this.name}: agy refused auto mode (${configured.modeFallback})`);
-      // agy replaced itself while this process was being set up (after `take` or the start read its
-      // binary): nothing is sent to it. The conversation's agy session is reopened once in a new process on
-      // the new binary (a session opened for this turn holds nothing yet: a new one is opened instead).
-      const outdatedNow = session.outdated();
+      // agy replaced itself, or was signed in to another account, while this process was being set up
+      // (after `take` or the start checked it): nothing is sent to it. The conversation's agy session is
+      // reopened once in a new process (a session opened for this turn holds nothing yet: a new one is
+      // opened instead).
+      const outdatedNow = this.pool.stale(session);
       if (outdatedNow) {
         const old = session;
-        this.log.warn(`agy ${this.name}: agy was replaced while process ${old.child.pid ?? "?"} was being set up (${outdatedNow}); ${replay || !key ? "a new agy session is opened" : `agy session ${old.sessionId} is reopened`} in a new process before the prompt is sent`);
+        const reopened = `${replay || !key ? "a new agy session is opened" : `agy session ${old.sessionId} is reopened`} in a new process before the prompt is sent`;
+        this.log.warn(outdatedNow.login
+          ? `agy ${this.name}: agy's sign-in changed while process ${old.child.pid ?? "?"} was being set up (${outdatedNow.reason}); ${reopened}`
+          : `agy ${this.name}: agy was replaced while process ${old.child.pid ?? "?"} was being set up (${outdatedNow.reason}); ${reopened}`);
         this.pool.kill(key, old);
         if (key) await this.pool.exited(key);
         session = await this.startAgy(cli, cwd, env, signal, key ? startOptions(asksMain) : startOptions());
@@ -3587,7 +3594,7 @@ export class AntigravityAgentAdapter {
         turn.id = session.turnId;
         const again = await session.configure(agyModel, effort, mode, signal);
         if (again.modeFallback) this.log.warn(`agy ${this.name}: agy refused auto mode (${again.modeFallback})`);
-        label += "; reopened on the replaced agy binary";
+        label += outdatedNow.login ? "; reopened on agy's new sign-in" : "; reopened on the replaced agy binary";
       }
       /** Usage of agy's own /compact whose summary could not be used: the throwaway that writes it adds to it. */
       let attempted: RequestUsage | undefined;

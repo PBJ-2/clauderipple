@@ -3123,6 +3123,47 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   ended | before its next turn>: it runs an agy binary that is no longer installed — <reason>`.
   `AGY_CLI_DISABLE_AUTO_UPDATE` appears in agy 1.5.32's binary strings, but neither the docs nor the
   changelog describe it, so the router does not set it.
+- **agy signed in to another account (incident 2026-12-17, `login.ts`).** agy reads its sign-in once, at
+  process start (`keyringAuth: loaded unified token`, then `applyAuthResult: email=…` in the process's own
+  `~/.gemini/antigravity-cli/log/acp-server-<time>-<pid>.log`; the pid is the `agy acp` process's, checked
+  against the live processes). The owner signed agy into another Google account at 17:18:04 KST; the
+  router's warm processes (started 16:29, 17:01, 17:07) kept the old one and every turn failed with 429
+  "Individual quota reached" on it, until they were killed and the pool reopened each conversation
+  (`session/load`) in a new process on the new account. Now such a process is retired exactly as one on a
+  replaced binary (above: idle closed at once, a busy one when its turn ends, `take` never hands it a turn,
+  `rekey` never hands it over; the binding is kept); the log line reads `it runs on an agy sign-in that is
+  no longer current — <reason>` and never names the account.
+  *Signal, measured on macOS.* The sign-in lives in the login keychain (service `gemini`, account
+  `antigravity-unified`). Its metadata (`security find-generic-password -s gemini -a antigravity-unified`,
+  no `-g`/`-w`: attributes only) changes on a sign-in (`mdat` 17:18:04, `cdat` kept) **and on agy's
+  token refresh** (about hourly per process: process 18127's refresh at 16:34:19 re-created the item,
+  `cdat` 16:34:19, and rewrote `antigravity-oauth-token-unified` the same second; a refresh whose keychain
+  save fails, exit 45, falls back to that file), so a changed stamp never retires anything by itself: it
+  only asks which account is signed in now. That is one `agy --log-file <tmp> usage --output-format json`
+  (3.1–3.5 s, no session, no tokens, the subcommand usage.ts already runs), whose log names the account;
+  each process's own log names its account. Accounts are compared as a hash (sha256 prefix), never logged.
+  The incident's process 18127 (old account) hashes differently from the probe at 17:31; the three live
+  processes started after the sign-in hash the same as the probe.
+  *Event-driven only (owner, 2026-12-17), never polled.* The watch (`fs.watch` on `~/Library/Keychains`,
+  the folder, since a keychain write replaces the database by rename: measured on a throwaway keychain,
+  every `add-generic-password` and `-U` update fired `rename` events for the database's name) is armed when the pool
+  takes its first process and closed when it holds none. An event is debounced 1 s, then the stamp is read
+  once (`security`, 10–25 ms); only a changed stamp runs the probe, at most one at a time. Measured noise:
+  no event on `login.keychain-db` in 200 s of ordinary use (17:27–17:30). Reading a process's account is
+  one folder listing and a 256 KB head read, once per process. The 30 s binary check and `take` only use
+  what the watch last learned (no spawn). While a changed stamp waits for its probe, nothing is retired
+  on the pending change alone (a token refresh must not cost a warm process and its background commands):
+  the adapter instead waits for the check to settle (`AgyPool.loginSettled`, at most 6 s, no wait when
+  nothing is pending; a timeout hands the turn on as it is) right before `take`, which then goes by the
+  confirmed verdict only. A switch confirmed while a taken process is being set up is caught by the
+  adapter's recheck after `configure` (`AgyPool.stale`, binary or sign-in; logged by cause) and reopened
+  as for a replaced binary. A stamp that moved while the probe ran (a sign-in after the probe read its
+  account) is not adopted as checked: the probe runs once more (one extra round per event, so the probe's
+  own refresh cannot loop). A probe that cannot tell the account after a stamp change forgets the account
+  now (nothing is retired) and keeps the earlier stamp, so the next keychain event asks again. Anything unread (no keychain item, no log line, a failed probe, a
+  missed event) retires nothing, the behaviour before. Windows and Linux: no signal was measured, so
+  nothing is watched there and nothing changes. Not done: retrying a turn that agy refused with a quota or
+  sign-in error before writing anything on a fresh process (it would need the adapter's failure path).
 - **Native subagents (2026-12-10, `guard.ts`; allowable per provider since 2026-12-11,
   `native-subagents.ts`).** Refused by default as below; the provider's `nativeSubagents: true`
   (dashboard: the Antigravity agent form's checkbox) allows them, further down. agy can start subagents of its own (`invoke_subagent`,

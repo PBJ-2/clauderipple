@@ -10,6 +10,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import { Readable, Writable } from "node:stream";
 import type { ContentBlock, PromptResponse, RequestPermissionRequest, SessionConfigOption, SessionNotification } from "@agentclientprotocol/sdk";
 import { VERSION } from "../../version.ts";
@@ -184,6 +185,12 @@ export class AgySession {
   cli = "";
   /** Set once `outdated` saw another binary: it stays so. */
   private replaced: string | undefined;
+  /** The home folder agy ran under (its logs, which name the account it signed in as: login.ts). */
+  home = "";
+  /** When the process was spawned (epoch ms): a sign-in change seen after it may not be its account's. */
+  startedAt = 0;
+  /** The environment it was started with: asking agy which account is signed in now uses the same (login.ts). */
+  env: NodeJS.ProcessEnv = {};
   /** The running turn's hooks; between turns agy's notifications (a load's replay) go nowhere. */
   hooks: TurnHooks | undefined;
   /** Session-local loopback MCP server for main-session worker delegation, closed with this process. */
@@ -290,6 +297,7 @@ export class AgySession {
     // Read before the spawn: a binary replaced in between is then taken for a change once (the process
     // retired needlessly), never a new binary recorded for a process running the old one.
     const binary = agyBinary(cli);
+    const startedAt = Date.now();
     const child = spawn(cli, ["acp", ...(options.guard ? ["--add-dir", options.guard] : []), ...(options.skills ? ["--add-dir", options.skills] : [])], {
       cwd, env: { ...env, [AGY_TURN_ENV]: turnId }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
       // Its own process group (POSIX), so a kill stops the tools it started too.
@@ -323,6 +331,9 @@ export class AgySession {
     session.nativeSubagents = options.nativeSubagents === true;
     session.binary = binary;
     session.cli = cli;
+    session.home = env.HOME || os.homedir();
+    session.startedAt = startedAt;
+    session.env = env;
     child.stderr!.setEncoding("utf8");
     child.stderr!.on("data", (chunk: string) => { session!.stderr = (session!.stderr + chunk).slice(-MAX_STDERR); });
     child.once("error", (error) => conn.close(error));

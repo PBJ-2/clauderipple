@@ -2,9 +2,11 @@
 // conversation lock (ARCHITECTURE §4d-iii). A conversation's process stays warm between turns for
 // ten minutes, at most eight idle at once; past that its session is closed (still resumable) and the
 // next turn reopens it from the binding. A process whose `agy` binary was replaced (agy updated itself)
-// is closed as soon as it is idle and never handed another turn (`checkBinaries`, `take`, `done`).
+// is closed as soon as it is idle and never handed another turn (`checkBinaries`, `take`, `done`); so is
+// one signed in to an account agy is no longer signed in to (login.ts, `AgyLogin`).
 
 import type { AgySession } from "./session.ts";
+import { AgyLogin } from "./login.ts";
 import type { BindingStore } from "./bindings.ts";
 import type { AgyTurnInfo } from "../../restart-wait.ts";
 
@@ -16,6 +18,9 @@ export const BINARY_CHECK_MS = 30_000;
 
 /** The longest a reopen waits for the conversation's previous process to exit (`AgyPool.exited`): a close's SIGKILL comes within 3 s. */
 export const EXIT_WAIT_MS = 5_000;
+
+/** The longest a turn waits for a sign-in change to be told apart from a token refresh (`AgyPool.loginSettled`): the probe takes about 3.5 s. */
+export const LOGIN_WAIT_MS = 6_000;
 
 export type Lock = { release(): void };
 
@@ -251,10 +256,47 @@ export class AgyPool {
     return undefined;
   }
 
-  constructor(store: BindingStore, timings: PoolTimings, warn: (message: string) => void = () => {}) {
+  /** Watches agy's sign-in while the pool holds a process (login.ts); null: never. */
+  private readonly login: AgyLogin | null;
+
+  constructor(store: BindingStore, timings: PoolTimings, warn: (message: string) => void = () => {}, login: AgyLogin | null = new AgyLogin()) {
     this.store = store;
     this.timings = timings;
     this.warn = warn;
+    this.login = login;
+  }
+
+  /**
+   * Why `session` must not serve another turn: its agy binary was replaced (`AgySession.outdated`), or
+   * agy is signed in to another account than the one it started with (`AgyLogin.stale`, a confirmed
+   * switch only). `login` says which. The adapter rechecks it after `configure` (the process may have
+   * been set up across a switch or a replacement).
+   */
+  stale(session: AgySession): { reason: string; login: boolean } | undefined {
+    const binary = session.outdated();
+    if (binary) return { reason: binary, login: false };
+    const login = this.login?.stale(session);
+    return login ? { reason: login, login: true } : undefined;
+  }
+
+  /**
+   * Wait (at most `maxMs`) for a sign-in change that is being told apart from a token refresh, before a
+   * turn is handed a warm process (`take`): no wait when nothing is pending, and a timeout hands the turn
+   * on as it is. Nothing is retired for a pending check, so a refresh never costs a process.
+   */
+  loginSettled(maxMs = LOGIN_WAIT_MS): Promise<void> {
+    return this.login ? this.login.whenChecked(maxMs) : Promise.resolve();
+  }
+
+  /** A process is live: watch agy's sign-in (event-driven, login.ts). */
+  private watchLogin(session: AgySession): void {
+    if (this.closed || !this.login || !session.cli) return;
+    this.login.arm({ cli: session.cli, env: session.env }, () => { if (!this.closed) this.checkBinaries(); });
+  }
+
+  /** No process left: nothing to retire, so agy's sign-in is no longer watched. */
+  private quiet(): void {
+    if (!this.lives.size && !this.loose.size && !this.busy.size) this.login?.disarm();
   }
 
   /**
@@ -317,15 +359,17 @@ export class AgyPool {
     this.idle.delete(key);
     if (!session.alive) {
       this.lives.delete(key);
+      this.quiet();
       return undefined;
     }
-    const outdated = session.outdated();
+    const outdated = this.stale(session);
     if (outdated) {
       this.lives.delete(key);
       this.retiring.delete(session);
       this.retired(session, outdated, "before its next turn");
       this.going(key, session);
       session.kill();
+      this.quiet();
       return undefined;
     }
     this.busy.add(session);
@@ -357,10 +401,18 @@ export class AgyPool {
     if (late) this.warn(`Antigravity agent: the conversation's previous agy process had not exited after ${EXIT_WAIT_MS / 1000} s; its agy session is reopened anyway`);
   }
 
-  /** One log line per process retired because agy was replaced under it. */
-  private retired(session: AgySession, reason: string, when: string): void {
+  /** One log line per process retired because agy was replaced under it, or signed in to another account. */
+  private retired(session: AgySession, stale: { reason: string; login: boolean }, when: string): void {
     const background = session.backgroundUntil > Date.now() ? "; the commands it left running in the background end with it" : "";
-    this.warn(`Antigravity agent: closed agy process ${session.child.pid ?? "?"} (session ${session.sessionId ?? "none"}) ${when}: it runs an agy binary that is no longer installed — ${reason}${background}. The conversation keeps its binding; its next turn reopens the same agy session on the new binary.`);
+    const what = stale.login ? "it runs on an agy sign-in that is no longer current" : "it runs an agy binary that is no longer installed";
+    const next = stale.login ? "in a new process signed in as agy is now" : "on the new binary";
+    this.warn(`Antigravity agent: closed agy process ${session.child.pid ?? "?"} (session ${session.sessionId ?? "none"}) ${when}: ${what} — ${stale.reason}${background}. The conversation keeps its binding; its next turn reopens the same agy session ${next}.`);
+  }
+
+  /** The line for a stale process serving a turn: it is closed when the turn ends (`done`). */
+  private flagged(session: AgySession, stale: { reason: string; login: boolean }): void {
+    const what = stale.login ? "runs on an agy sign-in that is no longer current" : "runs an agy binary that is no longer installed";
+    this.warn(`Antigravity agent: agy process ${session.child.pid ?? "?"}${session.sessionId ? ` (session ${session.sessionId})` : ""} ${what} (${stale.reason}); it is closed when its turn ends`);
   }
 
   /** Live processes found outdated while serving a turn, closed when it ends (`done`). */
@@ -385,12 +437,12 @@ export class AgyPool {
     let closed = 0;
     for (const [key, session] of [...this.lives]) {
       if (!session.alive) continue;
-      const outdated = session.outdated();
+      const outdated = this.stale(session);
       if (!outdated) continue;
       if (this.busy.has(session)) {
         if (!this.retiring.has(session)) {
           this.retiring.add(session);
-          this.warn(`Antigravity agent: agy process ${session.child.pid ?? "?"} (session ${session.sessionId ?? "none"}) runs an agy binary that is no longer installed (${outdated}); it is closed when its turn ends`);
+          this.flagged(session, outdated);
         }
         continue;
       }
@@ -403,10 +455,10 @@ export class AgyPool {
       closed++;
     }
     for (const session of this.loose) {
-      const outdated = session.alive ? session.outdated() : undefined;
+      const outdated = session.alive ? this.stale(session) : undefined;
       if (outdated && !this.retiring.has(session)) {
         this.retiring.add(session);
-        this.warn(`Antigravity agent: agy process ${session.child.pid ?? "?"} runs an agy binary that is no longer installed (${outdated}); it is closed when its turn ends`);
+        this.flagged(session, outdated);
       }
     }
     return closed;
@@ -415,6 +467,7 @@ export class AgyPool {
   /** `session` now holds the conversation; the one it replaces is closed unless it is serving a turn. */
   adopt(key: string, session: AgySession): void {
     this.watchBinaries();
+    this.watchLogin(session);
     const old = this.lives.get(key);
     this.lives.set(key, session);
     this.busy.add(session);
@@ -427,6 +480,7 @@ export class AgyPool {
 
   /** A session not kept for any conversation; it is closed when the turn ends (`done`). */
   hold(session: AgySession): void {
+    this.watchLogin(session);
     this.loose.add(session);
     this.busy.add(session);
   }
@@ -443,7 +497,7 @@ export class AgyPool {
       this.release(session);
       return;
     }
-    const outdated = session.outdated();
+    const outdated = this.stale(session);
     if (outdated) {
       this.lives.delete(key);
       clearTimeout(this.idle.get(key));
@@ -483,6 +537,7 @@ export class AgyPool {
     }
     if (key) this.going(key, session);
     session.kill();
+    this.quiet();
   }
 
   /**
@@ -495,7 +550,7 @@ export class AgyPool {
   rekey(from: string, to: string): AgySession | undefined {
     const session = this.lives.get(from);
     // A process on a replaced agy is not handed over: the caller closes it (`retire`), and the fork's turn reopens the session.
-    if (!session || from === to || this.lives.has(to) || this.busy.has(session) || !session.alive || this.closed || session.outdated()) return undefined;
+    if (!session || from === to || this.lives.has(to) || this.busy.has(session) || !session.alive || this.closed || this.stale(session)) return undefined;
     clearTimeout(this.idle.get(from));
     this.idle.delete(from);
     this.lives.delete(from);
@@ -518,6 +573,7 @@ export class AgyPool {
     if (!session) return;
     this.lives.delete(key);
     if (this.busy.has(session)) return;
+    this.quiet();
     await session.close().catch((error: Error) => this.warn(`Antigravity agent: closing a session failed: ${error.message}`));
   }
 
@@ -531,6 +587,7 @@ export class AgyPool {
   }
 
   private release(session: AgySession): void {
+    this.quiet();
     void session.close().catch((error: Error) => this.warn(`Antigravity agent: closing a session failed: ${error.message}`));
   }
 
@@ -553,6 +610,7 @@ export class AgyPool {
     this.lives.clear();
     this.loose.clear();
     this.busy.clear();
+    this.login?.disarm();
     await Promise.allSettled([...all].map((session) => session.close()));
   }
 }
