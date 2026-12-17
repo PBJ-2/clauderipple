@@ -4221,7 +4221,30 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   `live: {line, at}`; no other query does, so no other session's band sees it. The band
   (`band.tsx` route slot) shows it in the last route's place while the chat works (the router's notice
   still outranks it), cut to the room like the route, written to its atom only when it changes (each
-  write redraws the band). Usage: agy's PromptResponse
+  write redraws the band). **Workers (2026-12-17).** A Claude Code subagent on agy (`agy-gemini-4-carbon`)
+  showed "토큰 – 캐시 – 도구 0 · 추론 중" on its Agents card for over five minutes while agy ran ~6 tools
+  and wrote a long answer: the card's step and tool count come from Claude Code's own tool events, which
+  agy's internal tools never produce, and its tokens from the response's usage, which comes only at the
+  end. A worker's turn (`x-claude-code-agent-id`, the same id as the mod's `AgentRec.id` — the worker
+  bridge already matches them so) is therefore kept too, apart from the band's line, by session and agent
+  id (`progress.ts` `workerBegin`…`workerEnd`): the same steps as a main turn's (base step and thought
+  included), a writing mark while agy's own answer text arrives (`Reply.onWrite`), agy's tool calls
+  counted once each by ACP id (a refused one taken back; `update_steps` is a checklist, not a tool), and
+  the usage the response's end would tell Claude Code if it ended now — the very `shownUsage` call with
+  the turn's current figures, so until agy reports `used` (only at its prompt's end) it is the request's
+  own size plus ceil(answer chars / 4), growing as agy writes, and the end's figure (agy's real context,
+  which also holds its tool results) replaces it. None is given once the response's end is written. The
+  same poll carries them as `workers: {[agentId]: {turn, at, tools, line?, step?, writing?, usage?:
+  {input, cached, output}, ended?}}`, only that session's; the turn's end (done, failed or cut, in the
+  turn's `finally`) drops step, writing and usage at once and keeps `tools` 60 s as `ended`
+  (`WORKER_ENDED_MS`), at most `MAX_SESSIONS` entries. The mod (`agent-live.ts`) draws a running record's
+  overlay over its card — `now` worded by `liveStep` or "답변 작성 중" with `toolSince` = `at`, agy's
+  tools added, the live usage in place of the last step's while the record's output total is still the
+  one seen when the turn first appeared (so the turn's own step, once it lands, is never added on top) —
+  and writes the record once per turn (`agyTurn`) to keep agy's tool count when the turn is reported
+  ended or vanishes (router restart: the last count seen). A finished record is never overlaid. The poll
+  keeps running with the band hidden while an agent runs or an overlay is drawn. agy's own subagents
+  (`native`) are a separate list and untouched. Usage: agy's PromptResponse
   `usage` is the **sum over all of agy's internal model calls in the turn** (measured 2026-12-09: one
   question, `in=195140 cached=3522262 out=29732`; sent as-is, Claude Code saw a 3.7M-token conversation
   and compacted), so the client is **not** given it. The final `message_delta` (and a buffered body)

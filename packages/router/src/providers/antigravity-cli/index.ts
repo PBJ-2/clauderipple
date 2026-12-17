@@ -55,7 +55,7 @@ import { readOnlyRelay, isRelayMcpPermission, isRelayToolId, openRelayMcp, relay
 
 export { answersToolCalls, eagerDelegation, eagerDelegationPrompt, extractTask, isTitleRequest, sessionFolder, workingDirectory, type EagerDelegation } from "./transcript.ts";
 export { AgyPool } from "./pool.ts";
-export { AgentProgress, stepLine, type LiveStep, type StepInfo } from "./progress.ts";
+export { AgentProgress, stepLine, WORKER_ENDED_MS, type LiveStep, type LiveUsage, type StepInfo, type WorkerLive } from "./progress.ts";
 export { AGY_EFFORT_LEVELS, AGY_MODEL_PREFIX, agyModelId } from "./models.ts";
 export { agyConversationsDir, type AgyCall } from "./generations.ts";
 export { WorkerBridge, openWorkerMcp, isWorkerMcpPermission, workersFile, workerNotice, noticeIn, NOTICE_TAG, WORKER_MCP_NAME, WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, WORKER_TOOL_WAIT, WORKER_TOOL_STOP, DEFAULT_MCP_WAIT_MS, DEFAULT_DELEGATE_WAIT_MS, type WorkerSpec, type WorkerJobOffer, type WorkerOutcome, type WorkerOutcomeStatus, type WorkerBridgeOptions, type WorkerWaitResult } from "./workers.ts";
@@ -346,6 +346,8 @@ class Reply {
   private readonly onOpen: () => void;
   /** Told the turn's current step as each progress line goes out, and null once the step is over (its tool settled, or agy writes its answer). */
   onStep: ((live: { line: string; step?: StepInfo } | null) => void) | undefined;
+  /** Told when agy's own answer text arrives (a worker's card says it writes its answer). */
+  onWrite: (() => void) | undefined;
 
   /**
    * `linkRoot`: the turn's folder, which the links of the answer's text are made relative to;
@@ -369,6 +371,11 @@ class Reply {
 
   get committed(): boolean {
     return this.open || this.res.headersSent;
+  }
+
+  /** The response is over (its end, or its failure, is written): its usage is the client's now. */
+  get finished(): boolean {
+    return this.res.writableEnded;
   }
 
   private write(chunk: string): void {
@@ -456,6 +463,7 @@ class Reply {
     this.raw += piece;
     // The answer's text took the step away.
     this.onStep?.(null);
+    this.onWrite?.();
     if (this.withheld !== undefined) {
       this.withheld += piece;
       return;
@@ -2948,9 +2956,19 @@ export class AntigravityAgentAdapter {
     // The main session's turn tells the session's band what it is doing now; a worker's and a
     // compaction's do not (the band is the main chat's, and its workers have cards of their own).
     const live = !compaction && !work.who.agentId && work.who.session && this.progress ? { session: work.who.session, progress: this.progress } : undefined;
+    // A worker's turn keeps the same steps apart, for its own card (2026-12-17: an agy worker's card said
+    // "thinking, tools 0" for five minutes while agy ran tools and wrote its answer). `owner` is the turn,
+    // whichever response of it is being written; the entry starts once agy is prompted.
+    const workerLive = !compaction && work.who.agentId && work.who.session && this.progress ? { session: work.who.session, agent: work.who.agentId, progress: this.progress, owner: {} } : undefined;
     const follow = (target: Reply): void => {
       if (live) target.onStep = (now) => now ? live.progress.set(live.session, now.line, target, now.step) : live.progress.clear(live.session, target);
+      if (workerLive) {
+        target.onStep = (now) => workerLive.progress.workerStep(workerLive.session, workerLive.agent, workerLive.owner, now);
+        target.onWrite = () => workerLive.progress.workerWriting(workerLive.session, workerLive.agent, workerLive.owner);
+      }
     };
+    /** agy's own tool calls in a worker's turn, by ACP id, each once (refused ones did not run). */
+    const workerToolIds = new Set<string>();
     follow(reply);
     // A main session's agy may ask the person (its `ask_question`), shown as Claude Code's own card
     // when the request being answered offers AskUserQuestion; a worker or a compaction has no card.
@@ -3790,6 +3808,19 @@ export class AntigravityAgentAdapter {
       // across a restart). A prompt agy never took in leaves the retry free to run.
       else if (key && !compaction) take([], session.sessionId!, json.messages, true);
       prompting = true;
+      // A worker's card follows its turn from here. Its tokens are what the response's end would tell
+      // Claude Code if it ended now, by the very rule and figures the end uses (`shownUsage`): agy reports
+      // `used` only as its prompt ends, so until then the size is the request's own (`before + handedAll`)
+      // and the answer's estimate grows as agy writes; the end's figure then takes its place.
+      if (workerLive) {
+        const prompted = session;
+        workerLive.progress.workerBegin(workerLive.session, workerLive.agent, workerLive.owner, () => {
+          // Once the response's end is written, Claude Code has the real figure: none is given beside it.
+          if (reply.finished) return undefined;
+          const now = shownUsage(prompted.used, reply.text, before + handedAll, handedSince);
+          return { input: now.input, cached: now.cached, output: now.output };
+        });
+      }
       session.workerMcp?.setTurn({
         signal: turnWorkers.signal,
         onStep: (line, step) => reply.stepped(line, { text: step }),
@@ -3880,9 +3911,15 @@ export class AntigravityAgentAdapter {
           if (tool.id) {
             ranTools.delete(tool.id);
             deniedTools.add(tool.id);
+            if (workerLive && workerToolIds.delete(tool.id)) workerLive.progress.workerTools(workerLive.session, workerLive.agent, workerLive.owner, workerToolIds.size);
           }
           declined.push(title ?? "an action");
           return;
+        }
+        // A worker's card counts each of agy's tool calls once, by its id (a permission's `act` names none).
+        if (workerLive && tool?.id && !deniedTools.has(tool.id) && !workerToolIds.has(tool.id)) {
+          workerToolIds.add(tool.id);
+          workerLive.progress.workerTools(workerLive.session, workerLive.agent, workerLive.owner, workerToolIds.size);
         }
         if (changes) mayHaveChanged = true;
         if (changes && title) started.push(title.replace(/\s+/g, " ").slice(0, 200));
@@ -4617,6 +4654,8 @@ export class AntigravityAgentAdapter {
       session?.relayMcp?.setTurn(undefined);
       reply.stop();
       live?.progress.clear(live.session, reply);
+      // However it ended (answered, failed, cut), the worker's card has no step or live usage left.
+      workerLive?.progress.workerEnd(workerLive.session, workerLive.agent, workerLive.owner);
       // A message the person sends from now on is a turn of its own.
       if (lock && lockKey) this.pool.steerClear(lockKey);
       // Reports of workers that end from now on wait for the mod's notification turn.

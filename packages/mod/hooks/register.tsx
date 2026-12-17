@@ -29,6 +29,7 @@ import { AppStateReporter } from './desktop-state'
 import type { LaunchDecline, LaunchResult, PhoneLaunch } from './desktop-create'
 import { addTask, agentsAfterNotice, agentsAfterStop, endTasks, endWaiting, endWithAgent, finishedByNotice, ownRunning, settleTasks, settleWithAgent, stillRunning, stopTask, taskEnds, taskStarted, waitOnOwn, type TaskEnd } from './tasks'
 import { addAgentStep, addJudge, addPrompt, addRequest, addWarm, addWorker, emptyStats, formatStats, sentEffort } from './stats'
+import { agentLiveOf, foldAgentLive, liveOverlays, withAgentLive } from './agent-live'
 import { besideBand, renderBand, renderFooter } from './ui/band'
 import { renderAlert } from './ui/alerts'
 import { PHONE_QUEUE_ROWS, renderPhoneQueue } from './ui/queue'
@@ -75,6 +76,8 @@ const modelIs = atom({ plugin: 'ripple', key: 'modelIs' } as const, null)
 const lastRequest = atom({ plugin: 'ripple', key: 'lastRequest' } as const, null)
 const lastSpawn = atom({ plugin: 'ripple', key: 'lastSpawn' } as const, null)
 const agents = atom({ plugin: 'ripple', key: 'agents' } as const, [])
+/** Running Antigravity worker turns drawn over their cards (agent-live.ts), from the band's request poll. */
+const agentLive = atom({ plugin: 'ripple', key: 'agentLive' } as const, {})
 /** Commands and watches left running in the background, listed in the Agents pane (tasks.ts). */
 const bgTasks = atom({ plugin: 'ripple', key: 'bgTasks' } as const, [])
 /** What the band shows of the agents (countAgents): it reads this, never the list above. */
@@ -775,10 +778,15 @@ async function refreshRouter($: EngineInterface): Promise<void> {
     // Read even with the band hidden: the strip shows over whatever is above the prompt.
     await refreshPhoneQueue($, session)
     const open = await isLogUp($)
-    if (!open && await read($, bandHidden)) { await setNotice($, null); return }
-    const own = await $.http.fetch(`${admin}/api/requests?kind=messages&n=${open ? 60 : 20}&session=${encodeURIComponent(session)}`)
+    // With the band hidden the poll still runs while an agent runs or a worker turn is drawn: the Agents
+    // pane's cards read the router's worker turns from it (agent-live.ts).
+    const hidden = !open && await read($, bandHidden)
+    if (hidden && !(await read($, agents)).some(a => a.state === 'running') && !Object.keys(await read($, agentLive)).length) { await setNotice($, null); return }
+    const own = await $.http.fetch(`${admin}/api/requests?kind=messages&n=${hidden ? 1 : open ? 60 : 20}&session=${encodeURIComponent(session)}`)
     if (!own.ok) throw new Error(t(language, 'commands.routerHttp', { status: own.status }))
     const answer: unknown = JSON.parse(own.text)
+    await followAgentLive($, answer)
+    if (hidden) { await setNotice($, null); return }
     const mine = (object(answer).requests ?? []) as StatusRequest[]
     // The Antigravity agent's current step in this chat's running turn, written only when it changes:
     // each write redraws the band.
@@ -805,6 +813,19 @@ async function refreshRouter($: EngineInterface): Promise<void> {
     await setNotice($, 'down')
     await report($, 'router poll', error)
   } finally { polling = false }
+}
+/**
+ * The router's worker turns in the poll's answer (agent-live.ts): a turn that is over keeps agy's tool
+ * count on its record, once; the running ones are drawn over their cards. Each written only when it
+ * changes (a write redraws the Agents pane).
+ */
+async function followAgentLive($: EngineInterface, answer: unknown): Promise<void> {
+  const fresh = agentLiveOf(answer)
+  const shown = await read($, agentLive)
+  if (!Object.keys(fresh).length && !Object.keys(shown).length) return
+  if (foldAgentLive(await read($, agents), shown, fresh)) await update($, agents, list => foldAgentLive(list, shown, fresh) ?? list)
+  const next = liveOverlays(await read($, agents), fresh, shown)
+  if (JSON.stringify(next) !== JSON.stringify(shown)) await update($, agentLive, () => next)
 }
 
 // Files and availability are sampled at spawn, not cached across quota/account changes.
@@ -4741,7 +4762,11 @@ export const register: Register = on => {
       if (id === null || !isRich(frame)) await read($, agentsTick)
       const open = id === null ? undefined : { id, talk: await agentTalk($, id, records.find(record => record.id === id)), runsOpen: await read($, agentRunsOpen) }
       if (open && 'deny' in open.talk) throw new Error(open.talk.deny)
-      return renderAgents($.ui.resolve(e), frame, { agents: records, tasks: await read($, bgTasks), now: frame.now, showDone: await read($, agentsShowDone), ...(open ? { open } : {}) }, agentsActions($)) as RenderElement
+      // A worker on the Antigravity agent: its step, agy's tools and the live usage over its card.
+      const live = await read($, agentLive)
+      const lang = frame.lang
+      const drawn = records.map(record => withAgentLive(record, live[record.id], lang))
+      return renderAgents($.ui.resolve(e), frame, { agents: drawn, tasks: await read($, bgTasks), now: frame.now, showDone: await read($, agentsShowDone), ...(open ? { open } : {}) }, agentsActions($)) as RenderElement
     } catch (error) { return agentsRenderFailure($, e, error, { ...(frame ? { frame } : {}), records, wasOpen: id !== null }) }
   }).catch(($, e, next) => agentsRenderFailure($, e, next.error.message ?? next.error.kind))
   on('ui.render', { component: 'Pane', requestId: CONTEXT_PANE }, async ($, e) => {

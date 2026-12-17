@@ -2639,6 +2639,37 @@ test("GET /api/requests?session= carries that session's live Antigravity agent s
   });
 });
 
+test("GET /api/requests?session= carries that session's agy worker turns by agent id, and no other query does (2026-12-17)", async () => {
+  await withAdmin(makeCfg(), async ({ home }) => {
+    const requests = new RequestLog(path.join(home, "logs", "requests.jsonl"));
+    const cfg = makeCfg({ admin: { port: 0 } });
+    const progress = new AgentProgress();
+    const turn = {};
+    progress.workerBegin("s-a", "agent-1", turn, () => ({ input: 10, cached: 990, output: 25 }));
+    progress.workerStep("s-a", "agent-1", turn, { line: "📖 Read a.ts", step: { kind: "read", target: "a.ts" } });
+    progress.workerTools("s-a", "agent-1", turn, 2);
+    progress.workerBegin("s-b", "agent-2", {});
+    const extra = await startAdmin({ config: () => cfg, configFile: path.join(home, "extra-config.json"), log: new Logger(null, 1_000_000, 1, false), stats: () => ({ inFlight: 0, messagesInFlight: 0, started: 0, completed: 0, failed: 0 }), health: () => 0, version: "test", requests,
+      agentProgress: (session) => progress.get(session), agentWorkers: (session) => progress.workers(session) });
+    try {
+      const body = async (query: string): Promise<{ live?: unknown; workers?: Record<string, Record<string, unknown>> }> => (await (await fetch(`${base()}:${extra.port}/api/requests?kind=messages&${query}`)).json()) as { live?: unknown; workers?: Record<string, Record<string, unknown>> };
+      const own = await body("session=s-a");
+      assert.deepEqual(Object.keys(own.workers ?? {}), ["agent-1"], "only this session's workers");
+      const worker = own.workers!["agent-1"]!;
+      assert.equal(worker.line, "📖 Read a.ts");
+      assert.deepEqual(worker.step, { kind: "read", target: "a.ts" });
+      assert.equal(worker.tools, 2);
+      assert.deepEqual(worker.usage, { input: 10, cached: 990, output: 25 });
+      assert.equal(typeof worker.turn, "string");
+      assert.equal(own.live, undefined, "a worker's step is never the band's line");
+      assert.equal((await body("n=60")).workers, undefined, "the log of every session carries none");
+      assert.equal((await body("session=s-c")).workers, undefined, "a session with no worker turn carries none");
+    } finally {
+      extra.close();
+    }
+  });
+});
+
 test("GET /api/requests/summary?from=&to= answers any period from hourly usage", async () => {
   await withAdmin(makeCfg(), async ({ home }) => {
     const records = new RequestLog(path.join(home, "logs", "requests.jsonl"));

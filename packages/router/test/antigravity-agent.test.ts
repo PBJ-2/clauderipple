@@ -27,6 +27,7 @@ import {
   extractTask,
   sessionFolder,
   stepLine,
+  WORKER_ENDED_MS,
   workingDirectory,
   type AgentRequest,
   type AgentTimings,
@@ -4306,6 +4307,102 @@ test("a step line is a plan's first open entry, else the batch's last line", () 
   assert.equal(progress.get("s")?.line, "▶ two", "an earlier turn's end does not clear a later turn's line");
   progress.clear("s", b);
   assert.equal(progress.get("s"), undefined);
+});
+
+test("a worker turn's step, tools and live usage are kept by session and agent id, apart from the band's line (2026-12-17)", () => {
+  const progress = new AgentProgress();
+  const turn = {};
+  let usage = { input: 5, cached: 100, output: 0 };
+  progress.workerBegin("s", "agent-1", turn, () => usage);
+  progress.workerStep("s", "agent-1", turn, { line: "▶ Run ls", step: { kind: "execute", target: "ls" } });
+  progress.workerTools("s", "agent-1", turn, 1);
+  assert.equal(progress.get("s"), undefined, "the band's line is untouched");
+  const running = progress.workers("s")!["agent-1"]!;
+  assert.equal(running.line, "▶ Run ls");
+  assert.deepEqual(running.step, { kind: "execute", target: "ls" });
+  assert.equal(running.tools, 1);
+  assert.deepEqual(running.usage, { input: 5, cached: 100, output: 0 });
+  assert.equal(running.ended, undefined);
+  // agy writes: the step goes, the card says it writes, and the usage is read at each poll.
+  progress.workerWriting("s", "agent-1", turn);
+  usage = { input: 5, cached: 100, output: 40 };
+  const writing = progress.workers("s")!["agent-1"]!;
+  assert.equal(writing.line, undefined);
+  assert.equal(writing.writing, true);
+  assert.equal(writing.usage?.output, 40);
+  // A clear while it writes leaves the writing mark; a new step replaces it.
+  progress.workerStep("s", "agent-1", turn, null);
+  assert.equal(progress.workers("s")!["agent-1"]!.writing, true);
+  progress.workerStep("s", "agent-1", turn, { line: "✎ Edit a.ts", step: { kind: "edit", target: "a.ts" } });
+  assert.equal(progress.workers("s")!["agent-1"]!.writing, undefined);
+  // Another turn's calls (an earlier, replaced request) change nothing.
+  progress.workerTools("s", "agent-1", {}, 9);
+  progress.workerEnd("s", "agent-1", {});
+  assert.equal(progress.workers("s")!["agent-1"]!.tools, 1);
+  assert.equal(progress.workers("s")!["agent-1"]!.ended, undefined);
+  // Only the session asked for, never another's.
+  progress.workerBegin("s2", "agent-2", {});
+  assert.deepEqual(Object.keys(progress.workers("s")!), ["agent-1"]);
+  assert.equal(progress.workers("nobody"), undefined);
+  // The end: step, writing and usage go at once; the tool count stays, marked ended, and later calls do nothing.
+  progress.workerEnd("s", "agent-1", turn);
+  const ended = progress.workers("s")!["agent-1"]!;
+  assert.deepEqual({ tools: ended.tools, ended: ended.ended, line: ended.line, step: ended.step, writing: ended.writing, usage: ended.usage }, { tools: 1, ended: true, line: undefined, step: undefined, writing: undefined, usage: undefined });
+  progress.workerStep("s", "agent-1", turn, { line: "late" });
+  assert.equal(progress.workers("s")!["agent-1"]!.line, undefined, "an ended turn takes no step");
+  // A new turn of the same agent replaces it, with a new turn id and tools from 0.
+  const next = {};
+  progress.workerBegin("s", "agent-1", next);
+  const again = progress.workers("s")!["agent-1"]!;
+  assert.notEqual(again.turn, ended.turn);
+  assert.equal(again.tools, 0);
+  // An ended turn is dropped once WORKER_ENDED_MS passed.
+  progress.workerEnd("s", "agent-1", next);
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + WORKER_ENDED_MS + 1;
+    assert.equal(progress.workers("s"), undefined);
+  } finally { Date.now = realNow; }
+});
+
+test("a worker's agy turn reports its step, agy's tool calls and the usage its end would tell, and only its tool count once over (2026-12-17)", async () => {
+  type Seen = { tools: number; line?: string; writing?: true; usage?: { input: number; cached: number; output: number }; ended?: true };
+  class Recorder extends AgentProgress {
+    readonly seen: Seen[] = [];
+    private note(session: string, agent: string): void {
+      const now = this.workers(session)?.[agent];
+      if (now) this.seen.push({ tools: now.tools, ...(now.line !== undefined ? { line: now.line } : {}), ...(now.writing ? { writing: now.writing } : {}), ...(now.usage ? { usage: now.usage } : {}), ...(now.ended ? { ended: now.ended } : {}) });
+    }
+    override workerStep(session: string, agent: string, owner: object, now: { line: string; step?: StepInfo } | null): void { super.workerStep(session, agent, owner, now); this.note(session, agent); }
+    override workerWriting(session: string, agent: string, owner: object): void { super.workerWriting(session, agent, owner); this.note(session, agent); }
+    override workerTools(session: string, agent: string, owner: object, tools: number): void { super.workerTools(session, agent, owner, tools); this.note(session, agent); }
+  }
+  const recorder = new Recorder();
+  const store = new BindingStore(bindingsFile(home));
+  const pool = new AgyPool(store, { idleMs: FAST.idleMs!, maxIdle: FAST.maxIdle! });
+  const adapter = new AntigravityAgentAdapter("agy", { type: "antigravity-cli", cli, models: MODELS }, log, pool, { timings: FAST, progress: recorder });
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, request(cwd, [user("text tool text")], { stream: true }), { who: { session: "s-w", agentId: "agent-7", conversation: "s-w:agent-7" } });
+    assert.equal(answer(served.text), "First.Second.");
+    assert.equal(recorder.get("s-w"), undefined, "the band's line never shows a worker's step");
+    // agy's three tools counted once each, in order; its text in between reads as writing.
+    const tools = recorder.seen.map((s) => s.tools);
+    assert.ok(tools.every((n, i) => i === 0 || n >= tools[i - 1]!), `never counts down: ${tools.join(",")}`);
+    assert.equal(tools.at(-1), 3);
+    // What the card shows in turn, each change once: writing, each tool, writing again, the last tool.
+    const shown = recorder.seen.map((s) => s.line ?? (s.writing ? "writing" : "")).filter((line, i, all) => line && line !== all[i - 1]);
+    assert.deepEqual(shown, ["writing", "📖 Read a.ts", "▶ Run ls", "writing", "✎ Edit a.ts"]);
+    // The live usage is the end's rule on the text so far: "First." is 2 tokens of output once written.
+    const atRead = recorder.seen.find((s) => s.line === "📖 Read a.ts")!;
+    assert.equal(atRead.usage?.output, Math.ceil("First.".length / 4));
+    assert.ok(atRead.usage!.input + atRead.usage!.cached > 0, "the request's own size until agy reports its context");
+    // Once over: no step, writing or usage; agy's tool count stays, marked ended.
+    const ended = recorder.workers("s-w")!["agent-7"]!;
+    assert.deepEqual({ tools: ended.tools, ended: ended.ended, line: ended.line, writing: ended.writing, usage: ended.usage }, { tools: 3, ended: true, line: undefined, writing: undefined, usage: undefined });
+  } finally {
+    await pool.close();
+  }
 });
 
 test("usage is agy's own; message_start carries the session's last known context use (R10b)", async () => {
