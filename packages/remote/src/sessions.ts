@@ -594,6 +594,8 @@ export class Sessions {
   /** Mac session → whether a turn was running at the last poll; absent until the session is first seen. */
   private macTurns = new Map<string, boolean>();
   private creating = new Map<string, Promise<string>>();
+  /** Side chat requests in flight, by clientMsgId (sideChat): a retry rides the first instead of forking again. */
+  private sideChats = new Map<string, { parent: string; fingerprint: string; pending: Promise<string> }>();
   private handingOff = new Map<string, { messages: SdkUserMessage[] }>();
   private shuttingDown = false;
   /** Live Remote Control sessions a phone opened whose record waits for their big transcript's background import. */
@@ -4162,10 +4164,26 @@ export class Sessions {
    * listed; the phone attaches to the returned id and asks follow-ups with ordinary sends. A resend of the same
    * `clientMsgId` answers the side chat it already made.
    */
-  async sideChat(parent: string, clientMsgId: string, text: string): Promise<string> {
-    if (typeof clientMsgId !== "string" || !/^[\w-]{1,100}$/.test(clientMsgId)) throw new Error("invalid clientMsgId");
-    if (typeof text !== "string" || !text.trim()) throw new Error("empty side chat question");
-    for (const r of this.records.values()) if (r.sideChat && r.createdBy === clientMsgId) return r.id;
+  sideChat(parent: string, clientMsgId: string, text: string): Promise<string> {
+    if (typeof clientMsgId !== "string" || !/^[\w-]{1,100}$/.test(clientMsgId)) return Promise.reject(new Error("invalid clientMsgId"));
+    if (typeof text !== "string" || !text.trim()) return Promise.reject(new Error("empty side chat question"));
+    // The id is held from here, before the first await below: a retry that arrives while the first request is still
+    // checking the folder rides it (one record, one fork), and one carrying other words under the same id is refused.
+    const fingerprint = sendFingerprint(text, []);
+    const riding = this.sideChats.get(clientMsgId);
+    if (riding) return riding.fingerprint === fingerprint && riding.parent === parent ? riding.pending : Promise.reject(new Error(SAME_ID_OTHER_CONTENT));
+    for (const r of this.records.values()) if (r.sideChat && r.createdBy === clientMsgId) {
+      return r.sideChat.parent === parent && !this.receipts.conflict(`send:${r.id}:${clientMsgId}`, fingerprint) ? Promise.resolve(r.id) : Promise.reject(new Error(SAME_ID_OTHER_CONTENT));
+    }
+    const pending = this.createSideChat(parent, clientMsgId, text).finally(() => this.sideChats.delete(clientMsgId));
+    this.sideChats.set(clientMsgId, { parent, fingerprint, pending });
+    return pending;
+  }
+
+  private async createSideChat(parent: string, clientMsgId: string, text: string): Promise<string> {
+    // These act on the session they are sent to (a new conversation, an archive): there is no question to answer here,
+    // and the first send would refuse them after the record was made. Refused before anything is.
+    if (CLEAR_TEXT.test(text) || /^\/exit\s*$/.test(text)) throw new CodedError("side_chat_command", "이 명령은 사이드 채팅으로 보낼 수 없습니다. 질문을 입력해 주세요.");
     if (!this.has(parent)) throw new Error("no such session");
     const record = this.records.get(parent);
     if (record?.sideChat) throw new CodedError("side_chat_nested", "사이드 채팅 안에서는 새 사이드 채팅을 열 수 없습니다.");
@@ -4181,8 +4199,25 @@ export class Sessions {
     this.records.set(r.id, r);
     this.save();
     this.append(r.id, { kind: "state", state: "starting" });
-    await this.send(r.id, clientMsgId, text);
+    try { await this.send(r.id, clientMsgId, text); }
+    catch (error) {
+      // A first send that was refused (or failed before the SDK took it) leaves no side chat: a record nothing was ever
+      // sent to would answer the retry as if it had run, and would count as work. An unknown outcome keeps the record,
+      // as its receipt does, so the retry finds the one send.
+      if (!(error instanceof OutcomeUnknownError) && !this.live.has(r.id) && !this.seen(r.id, clientMsgId)) this.discardSideChat(r);
+      throw error;
+    }
     return r.id;
+  }
+
+  private discardSideChat(r: SessionRecord): void {
+    this.logs.get(r.id)?.close();
+    this.logs.delete(r.id);
+    this.seenIds.delete(r.id);
+    this.records.delete(r.id);
+    fs.rmSync(path.join(this.opts.dir, "sessions", r.id), { recursive: true, force: true });
+    this.save();
+    this.opts.onSessions();
   }
 
   /** Match both the bridge organization and the app's current account, never guess between identities. */
