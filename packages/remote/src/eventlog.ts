@@ -649,6 +649,21 @@ export class EventLog {
     return bodies;
   }
 
+  /** Blob ids this log handed to a phone as the result of its upload (as opposed to ones its own conversion made). */
+  private uploaded = new Set<string>();
+
+  /** `image` for a phone's upload: the id is remembered as one that was acknowledged, so a log that replaces this one can
+   * keep it even when the conversion stored the same bytes under the same id. */
+  upload(base64: string): string {
+    const id = this.image(base64);
+    this.uploaded.add(id);
+    return id;
+  }
+
+  uploadedBlobs(): ReadonlySet<string> { return this.uploaded; }
+
+  markUploaded(id: string): void { this.uploaded.add(id); }
+
   /** Content-addressed within this epoch: a rebase expires every old file/image reference. */
   image(base64: string): string {
     const id = this.imageId(base64);

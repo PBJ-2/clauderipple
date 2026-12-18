@@ -2128,11 +2128,14 @@ export class DesktopSessions {
     try { names = fs.readdirSync(source); } catch { return; }
     for (const name of names) {
       const blob = name.slice(0, -".txt".length);
-      if (!name.endsWith(".txt") || !UUID.test(blob) || made?.has(blob)) continue;
+      // A picture the transcript holds too has the id the conversion gave it: an upload of the same bytes is the same id,
+      // so what was acknowledged to a phone is told apart by the log's record of its uploads, not by who stored it (H3).
+      if (!name.endsWith(".txt") || !UUID.test(blob) || made?.has(blob) && !from.log.uploadedBlobs().has(blob)) continue;
       try {
         fs.mkdirSync(target, { recursive: true });
         try { fs.renameSync(path.join(source, name), path.join(target, name)); }
         catch { fs.copyFileSync(path.join(source, name), path.join(target, name)); }
+        to.log.markUploaded(blob);
       } catch (error) { this.opts.log?.(`[import] a photo uploaded to the preview could not be kept: ${error instanceof Error ? error.message : String(error)}`); }
     }
   }

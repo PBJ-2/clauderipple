@@ -992,7 +992,7 @@ export class HostServer {
         const paddingAt = data.indexOf("=");
         const bytes = data.length / 4 * 3 - padding;
         if (!data || data.length % 4 !== 0 || (paddingAt !== -1 && paddingAt !== data.length - padding) || bytes > ATTACHMENT_CAP) throw new Error("Invalid attachment bytes.");
-        return { blob: s.log(op.session).image(data) };
+        return { blob: s.log(op.session).upload(data) };
       }
       case "models": {
         if (!this.models || Date.now() - this.models.at > 30_000) this.models = { at: Date.now(), data: await this.opts.router.models() };

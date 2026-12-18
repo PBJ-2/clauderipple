@@ -47,6 +47,8 @@ function fixture(t: import("node:test").TestContext, mb: number) {
   return { root, projects, file, rounds, desktop, imported };
 }
 
+const upload = (log: EventLog, data: string): string => (log as unknown as { upload(data: string): string }).upload(data);
+
 /** The longest gap between ticks of a 5 ms timer while `run` goes on. */
 async function loopGaps<T>(run: () => Promise<T>): Promise<{ worst: number; ticks: number; value: T }> {
   let last = performance.now(), worst = 0, ticks = 0;
@@ -287,7 +289,8 @@ test("a photo uploaded while the preview is served is still there once the whole
   const f = fixture(t, 12);
   const preview = f.desktop.log(id);
   const photo = Buffer.from("synthetic photo bytes").toString("base64");
-  const blob = preview.image(photo);
+  // The id comes from the upload path, as the server's `upload` op hands it to the phone (round 2: ids are tracked there).
+  const blob = upload(preview, photo);
   assert.equal(preview.blob(blob), photo);
   await f.desktop.whenImported(id);
   const full = f.desktop.log(id);
@@ -312,6 +315,21 @@ test("an unfinished live answer written to the preview is whole in the log that 
   full.append({ kind: "delta", msg: next.key, text: next.text });
   const said = all(full).flatMap(event => event.kind === "delta" && event.msg === first.key ? [event.text] : []).join("");
   assert.equal(said, "Hello world");
+});
+
+test("H3: an upload of a picture the transcript already holds is carried, though the conversion made the same id", { timeout: 60_000 }, async t => {
+  // Content addressing gives the upload and the conversion's copy of the same picture one id, and the carry skipped every id
+  // the conversion made: the id the phone was given no longer resolved after the replacement.
+  const f = fixture(t, 12);
+  const photo = Buffer.from("synthetic photo bytes").toString("base64");
+  fs.appendFileSync(f.file, JSON.stringify({ type: "user", uuid: "photo-line", cwd: "/synthetic/project", timestamp: "2026-12-02T00:00:00.000Z", message: { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: photo } }, { type: "text", text: "see" }] } }) + "\n");
+  const preview = f.desktop.log(id);
+  const inTranscript = all(preview).flatMap(event => event.kind === "user" ? event.images ?? [] : []).map(image => image.blob);
+  assert.equal(inTranscript.length, 1, "the picture is in the preview's conversion");
+  const blob = upload(preview, photo);
+  assert.equal(blob, inTranscript[0], "same bytes, same id within the epoch");
+  await f.desktop.whenImported(id);
+  assert.equal(f.desktop.log(id).blob(blob), photo, "the acknowledged id still resolves");
 });
 
 // Red team round 2 (2026-12-18): M5 on what a replaced preview must keep.
