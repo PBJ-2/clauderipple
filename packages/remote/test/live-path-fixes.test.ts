@@ -222,3 +222,46 @@ test("R2 H2: a queued message is not released after the mod's idle marker has ex
   await f.sessions.pollDesktop(); f.sessions.pollQueued(); await tick(); await tick();
   assert.equal(f.sessions.modInbox.pending(bridgeId)[0]?.itemId, "queued", "and goes once the wait is over");
 });
+
+// H4 round 2: the turn message 1 starts is told apart from the one that ended before it by a start observed after the
+// submission, not by a timestamp (a registry-idle update the preceding turn wrote late, or an idle marker stamped in
+// the same millisecond as the submission, both read as "later" by clock).
+for (const rc of [true, false]) for (const sameMillisecond of [false, true]) test(`R2 H4: message 2 is not offered on the preceding turn's late idle before message 1's turn started, RC=${rc}, same millisecond=${sameMillisecond}`, async t => {
+  const f = bridgeFixture(t);
+  const process = f.registry.get(bridgeId)!;
+  if (!rc) delete process.bridgeSessionId;
+  process.status = "busy"; process.statusAt = f.now() - 100;
+  f.status("running");
+  f.sessions.log(bridgeId);
+  await tick(); await tick();
+  const report = reporter(f);
+  report("requesting");
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  f.sessions.enqueue(bridgeId, "q1", "first");
+  f.sessions.enqueue(bridgeId, "q2", "second");
+  await tick();
+  process.status = "idle"; process.statusAt = f.now(); f.status("idle");
+  if (!sameMillisecond) f.advance();
+  report("idle");
+  await tick(); await tick();
+  assert.deepEqual(f.sessions.modInbox.pending(bridgeId).map(offer => offer.itemId), ["q1"]);
+  assert.equal(f.sessions.modInbox.claim("q1"), true);
+  assert.equal(f.sessions.modInbox.result("q1", "submitted"), true);
+  await tick(); await tick();
+  // The registry's idle of the preceding turn reaches the host only now, stamped after the submission.
+  f.advance();
+  process.status = "idle"; process.statusAt = f.now();
+  f.sessions.pollQueued();
+  await tick(); await tick();
+  await wait(30);
+  assert.deepEqual(f.sessions.modInbox.pending(bridgeId).map(offer => offer.itemId), [], "no turn of message 1 has started yet");
+  // Message 1's turn starts (the mod reports it, and the registry reads busy) and ends.
+  f.advance();
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  report("requesting", { status: { turnId: "next", phase: "requesting", startedAt: f.now(), phaseAt: f.now() } });
+  f.advance();
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  report("idle", { status: { turnId: "next", phase: "idle", startedAt: f.now(), phaseAt: f.now() } });
+  await tick(); await tick();
+  assert.deepEqual(f.sessions.modInbox.pending(bridgeId).map(offer => offer.itemId), ["q2"]);
+});

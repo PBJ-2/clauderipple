@@ -704,8 +704,12 @@ export class Sessions {
   private bridgedResults = new Set<string>();
   /** The first desktop poll has read every record's state: a state a stopped host left saved is not a turn that ended now. */
   private alertsArmed = false;
-  /** Claude app conversation id → when the mod last submitted a phone message into it (modTurnUnseen). */
-  private modSubmitted = new Map<string, number>();
+  /** Claude app conversation id → the phone message the mod last submitted into it (modTurnUnseen): when, the mod turn that
+   * was the last reported then, and whether a turn that started after it has been seen (a mod report of another turn
+   * running, or the registry busy after it). Evidence of a start is what lifts the fence, never a clock comparison. */
+  private modSubmitted = new Map<string, { at: number; turn?: string; started: boolean }>();
+  /** Claude app conversation id → the turn id of the mod's last accepted activity report. */
+  private modLastTurn = new Map<string, string>();
   /** Claude app sessions: the status line read from the transcript at `size`. Recomputed only when
    * that file grew, so a poll never rereads a transcript it has already read (a 256 KB window). */
   private statuses = new Map<string, { size: number; status: string }>();
@@ -2189,6 +2193,11 @@ export class Sessions {
     }
     if (!status || status.phase !== "idle" && turn !== status.turnId) return outcome;
     const running = status.phase !== "idle";
+    // A turn other than the one the submission found running, reported running now, is the one the submission started.
+    const submitted = this.modSubmitted.get(body.session);
+    if (submitted && running && status.turnId !== submitted.turn) submitted.started = true;
+    this.modLastTurn.set(body.session, status.turnId);
+    if (this.modLastTurn.size > 100) this.modLastTurn.delete(this.modLastTurn.keys().next().value!);
     if (!this.desktop.modTurn(body.session, running, body.sentAt)) return outcome;
     const process = this.desktop.liveProcess(body.session);
     if (!process?.modTurn) return outcome;
@@ -3196,6 +3205,7 @@ export class Sessions {
       const r = this.records.get(id);
       if (r && !r.desktopBridge) { void this.drainQueue(id); continue; }
       const process = this.desktop?.liveProcess(r?.sdkSessionId ?? id);
+      if (process) this.noteTurnStart(r?.sdkSessionId ?? id, process);
       if (!process || process.status === "idle") void this.drainQueue(id, process?.status === "idle");
     }
   }
@@ -3859,7 +3869,7 @@ export class Sessions {
     // What the person sent, as queued: a photo's text the mod submitted carries path lines, a command's offer only its arguments.
     const queued = this.sendQueue.items(id).find(item => item.id === offer.itemId);
     // A prompt's turn starts after the mod's answer; a command answers once it has run (a /compact starts no turn).
-    if (outcome === "submitted" && (offer.kind === undefined || offer.kind === "prompt")) this.modSubmitted.set(offer.sessionId, this.now());
+    if (outcome === "submitted" && (offer.kind === undefined || offer.kind === "prompt")) this.modSubmitted.set(offer.sessionId, { at: this.now(), started: false, ...(this.modLastTurn.get(offer.sessionId) ? { turn: this.modLastTurn.get(offer.sessionId)! } : {}) });
     // Something entered the session: no Stop holds it any more.
     if (outcome === "submitted") this.stoppedApps.delete(offer.sessionId);
     const prompt = offer.kind === undefined || offer.kind === "prompt";
@@ -6410,20 +6420,29 @@ export class Sessions {
     // turn's idle (modTurn) says nothing about it, whether or not background work keeps the registry busy, so the next
     // queued message is not offered in the gap before that turn shows. A session whose mod reports no activity has
     // no such idle to mistake, and keeps the registry's word.
-    if (process && (process.backgroundOnly || process.modTurn) && this.modTurnUnseen(desktopId, process.turnEndedAt, process.status === "idle" ? process.statusAt : undefined)) return true;
+    if (process) this.noteTurnStart(desktopId, process);
+    if (process && (process.backgroundOnly || process.modTurn) && this.modTurnUnseen(desktopId)) return true;
     return process ? process.status !== "idle" : this.desktop.isOpen(desktopId);
   }
 
-  /** The mod submitted a message after the conversation's last turn end, and the transcript has not
-   * shown that turn yet: while background agents keep the registry busy, nothing else says it runs,
-   * so the next queued message would follow it in at once. A minute without the turn appearing frees it. */
-  private modTurnUnseen(desktopId: string, endedAt: number | undefined, registryIdleAt?: number): boolean {
-    const at = this.modSubmitted.get(desktopId);
-    if (at === undefined) return false;
-    if (this.now() - at >= 60_000) { this.modSubmitted.delete(desktopId); return false; }
-    // The registry went idle after the submission: the turn it started has run and ended.
-    if (registryIdleAt !== undefined && registryIdleAt > at) return false;
-    return endedAt === undefined || at > endedAt;
+  /** The mod submitted a message and no turn that started after it has been seen: while background agents keep the
+   * registry busy, or a turn's idle marker is still fresh, nothing else says the submitted prompt's turn has yet to
+   * run, so the next queued message would follow it in at once. What lifts it is evidence of that turn (noteTurnStart),
+   * never a timestamp: the previous turn's idle can reach the host late, stamped after the submission, or in the same
+   * millisecond as it. A minute without the turn appearing frees it. */
+  private modTurnUnseen(desktopId: string): boolean {
+    const sub = this.modSubmitted.get(desktopId);
+    if (!sub) return false;
+    if (this.now() - sub.at >= 60_000) { this.modSubmitted.delete(desktopId); return false; }
+    return !sub.started;
+  }
+
+  /** What the registry and the transcript say of a turn after the mod's last submission: busy set after it (and not the
+   * mod's own marker), or a turn end the transcript wrote after it, is the turn it started. */
+  private noteTurnStart(desktopId: string, process: DesktopProcess): void {
+    const sub = this.modSubmitted.get(desktopId);
+    if (!sub || sub.started || process.modTurn) return;
+    if (process.status === "busy" && !process.backgroundOnly && (process.statusAt ?? 0) > sub.at || process.backgroundOnly && (process.turnEndedAt ?? -Infinity) > sub.at) sub.started = true;
   }
 
   /** appBusy, or the app's background agents still run in this conversation after its turn ended: the
