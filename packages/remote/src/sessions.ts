@@ -4213,7 +4213,14 @@ export class Sessions {
     const fingerprint = sendFingerprint(text, []);
     const riding = this.sideChats.get(clientMsgId);
     if (riding) return riding.fingerprint === fingerprint && riding.parent === parent ? riding.pending : Promise.reject(new Error(SAME_ID_OTHER_CONTENT));
-    for (const r of this.records.values()) if (r.sideChat && r.createdBy === clientMsgId) {
+    for (const r of [...this.records.values()]) if (r.sideChat && r.createdBy === clientMsgId) {
+      // A record is the answer to a retry only if its first send was accepted (a receipt, or its message in the log, or a
+      // live query). One with no such trace (the host stopped between making it and sending) is not: it is dropped, and
+      // the request is made again below, so the id never comes back with nothing sent and the record counted as work.
+      if (!this.receipts.status(`send:${r.id}:${clientMsgId}`) && !this.seen(r.id, clientMsgId) && !this.live.has(r.id) && !r.sdkSessionId) {
+        try { this.discardSideChat(r); } catch (error) { this.opts.log?.(`[side chat] ${r.id}: an unsent record could not be removed: ${String(error)}`); }
+        continue;
+      }
       return r.sideChat.parent === parent && !this.receipts.conflict(`send:${r.id}:${clientMsgId}`, fingerprint) ? Promise.resolve(r.id) : Promise.reject(new Error(SAME_ID_OTHER_CONTENT));
     }
     const pending = this.createSideChat(parent, clientMsgId, text).finally(() => this.sideChats.delete(clientMsgId));
@@ -4238,14 +4245,18 @@ export class Sessions {
       title: oneLine(text, 80), createdAt: now, updatedAt: now, state: "starting", createdBy: clientMsgId, contextWindow: null,
       desktopHandoff: "excluded", sideChat: { parent, from } };
     this.records.set(r.id, r);
-    this.save();
-    this.append(r.id, { kind: "state", state: "starting" });
-    try { await this.send(r.id, clientMsgId, text); }
-    catch (error) {
-      // A first send that was refused (or failed before the SDK took it) leaves no side chat: a record nothing was ever
-      // sent to would answer the retry as if it had run, and would count as work. An unknown outcome keeps the record,
-      // as its receipt does, so the retry finds the one send.
-      if (!(error instanceof OutcomeUnknownError) && !this.live.has(r.id) && !this.seen(r.id, clientMsgId)) this.discardSideChat(r);
+    try {
+      this.save();
+      this.append(r.id, { kind: "state", state: "starting" });
+      await this.send(r.id, clientMsgId, text);
+    } catch (error) {
+      // A creation that failed anywhere before the SDK took the question (the record could not be saved, its first state
+      // could not be written, the send was refused) leaves no side chat: a record nothing was ever sent to would answer the
+      // retry as if it had run, and would count as work. An unknown outcome keeps the record, as its receipt does, so the
+      // retry finds the one send.
+      if (!(error instanceof OutcomeUnknownError) && !this.live.has(r.id) && !this.seen(r.id, clientMsgId) && !this.receipts.status(`send:${r.id}:${clientMsgId}`)) {
+        try { this.discardSideChat(r); } catch (rollback) { this.opts.log?.(`[side chat] ${r.id}: the failed record could not be removed: ${String(rollback)}`); }
+      }
       throw error;
     }
     return r.id;

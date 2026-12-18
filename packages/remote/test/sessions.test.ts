@@ -5325,3 +5325,40 @@ test("a side chat whose first send is refused for another reason is rolled back 
   await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
   assert.equal(parentQuery.options.length, 2, "the parent and exactly one fork: the refused attempt started nothing");
 });
+
+test("R2 M9: a side chat whose initial state could not be written leaves no record, and the retry really sends", async t => {
+  const PARENT = "99999999-9999-4999-8999-999999999999";
+  const parentQuery = scriptedQuery({}, PARENT);
+  const f = fixture(t, {}, { queryFn: params => parentQuery.queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  const sessions = f.sessions as unknown as { append: (id: string, body: { kind: string; state?: string }) => unknown };
+  const realAppend = sessions.append.bind(f.sessions);
+  let broken = true;
+  sessions.append = (id, body) => { if (broken && body.kind === "state" && body.state === "starting") throw new Error("injected log failure"); return realAppend(id, body); };
+  await assert.rejects(f.sessions.sideChat(parent, "init-1", "question"), /injected log failure/);
+  assert.equal(f.sessions.busy(), false, "a record nothing was sent to is not work");
+  broken = false;
+  const side = await f.sessions.sideChat(parent, "init-1", "question");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  assert.equal(parentQuery.options.length, 2, "the parent and one fork: the retry sent the question once");
+  assert.equal(f.sessions.log(side).tail().events.filter(event => event.kind === "user").length, 1);
+});
+
+test("R2 M9: a side chat record found with no trace of its first send is not answered to a retry as if it had run", async t => {
+  const PARENT = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+  const parentQuery = scriptedQuery({}, PARENT);
+  const f = fixture(t, {}, { queryFn: params => parentQuery.queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  // What an earlier crash between making the record and sending leaves behind.
+  const records = (f.sessions as unknown as { records: Map<string, { id: string }> }).records;
+  const now = Date.now();
+  const stale = { id: "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb", sdkSessionId: null, cwd: path.join(f.dir, "project"), model: "m", effort: null, permissionMode: "default", title: "question", createdAt: now, updatedAt: now, state: "starting", createdBy: "stale-1", contextWindow: null, desktopHandoff: "excluded", sideChat: { parent, from: PARENT } } as unknown as { id: string };
+  records.set(stale.id, stale);
+  const side = await f.sessions.sideChat(parent, "stale-1", "question");
+  assert.notEqual(side, stale.id, "the unsent record was replaced, not returned");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  assert.equal(parentQuery.options.length, 2);
+  assert.equal(records.has(stale.id), false);
+});
