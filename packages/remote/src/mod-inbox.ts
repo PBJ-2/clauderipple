@@ -76,6 +76,25 @@ type OfferState = { offer: ModOffer; claimed: boolean; /** The number this claim
 /** In-memory arbitration; the claim callback must persist before the winner is told. */
 export class ModInbox {
   private offers = new Map<string, OfferState>();
+  private readers = new Set<(offer?: ModOffer) => void>();
+
+  /** A held read is only a wake-up: the caller reads pending again; a withdrawal or revision still wins.
+   * Renew at the old heartbeat interval (mode, holding, launches), within the router's 5 s timeout. */
+  wait(session: string, stops: boolean, signal: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      const wake = (offer?: ModOffer): void => {
+        if (offer && (offer.sessionId !== session || stops && offer.kind !== "abort")) return;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", cancel);
+        this.readers.delete(wake);
+        resolve();
+      };
+      const cancel = () => wake();
+      const timer = setTimeout(cancel, 1500);
+      this.readers.add(wake);
+      if (signal.aborted) cancel(); else signal.addEventListener("abort", cancel, { once: true });
+    });
+  }
   /** Session → when its mod's inbox run last read this session's inbox: it takes messages (`listening`). */
   private heard = new Map<string, number>();
   /** Session → when its mod last read the inbox for a Stop alone (STOPS_ONLY), its inbox run busy: it takes a stop only. */
@@ -141,7 +160,7 @@ export class ModInbox {
    * happened and why. Never the message: the offer's text and command stay out.
    */
   private note(offer: ModOffer, what: string): void {
-    try { this.log(`[mod inbox] ${what} s=${offer.sessionId.slice(0, 8)} item=${offer.itemId} kind=${offer.kind ?? "prompt"}`); } catch { /* a log line never fails the inbox */ }
+    try { this.log(`[mod inbox] ${what} s=${offer.sessionId.slice(0, 8)} item=${offer.itemId} kind=${offer.kind ?? "prompt"}${offer.steer ? " steer=1" : ""}`); } catch { /* a log line never fails the inbox */ }
   }
 
   /** Sets the timer that ends a claimed offer nobody reported on: a prompt failed, a command unknown (it may still be running). */
@@ -178,6 +197,7 @@ export class ModInbox {
         resolve("expired");
       }, waitMs);
       this.offers.set(offer.itemId, { offer, claimed: false, resolve, timer });
+      for (const wake of this.readers) wake(offer);
     });
   }
 
@@ -423,6 +443,7 @@ export class ModInbox {
   }
 
   close(): void {
+    for (const wake of this.readers) wake();
     for (const [id, state] of this.offers) {
       clearTimeout(state.timer);
       if (!state.claimed) state.resolve("withdrawn");

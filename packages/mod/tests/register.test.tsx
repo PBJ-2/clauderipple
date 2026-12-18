@@ -5209,6 +5209,24 @@ test('a claim response delayed past the safe window never submits the message', 
   expect(results).toEqual(['failed'])
 })
 
+test('phone inbox renews a held read immediately but falls back to the old clock on downgrade', async ($, on) => {
+  const b = boundaries(on, {}, { env: APP_ENV })
+  const waits: boolean[] = []
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, async (_, e) => {
+    waits.push(new URL(e.url).searchParams.get('caps')!.split(',').includes('wait'))
+    return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers: [], ...(waits.length === 1 ? { wait: true } : {}) }) } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  await b.clock.advance(10)
+  expect(waits).toEqual([false, true])
+  await b.clock.advance(1400)
+  expect(waits).toHaveLength(2)
+  await b.clock.advance(100)
+  expect(waits).toEqual([false, true, false])
+})
+
 test('phone inbox skips overlapping polls and backs off after a failed request', async ($, on) => {
   const b = boundaries(on, {}, { env: APP_ENV })
   let calls = 0
