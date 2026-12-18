@@ -170,3 +170,22 @@ test("M7: the mod's answer is held for a bounded time only when the line never c
   await wait(250);
   assert.deepEqual(kinds(appended), ["delta:답변"]);
 });
+
+test("M8: live words of the new conversation reach the record that followed a /clear in place, whose own id is also in moved", async t => {
+  const { f, appended } = await opened(t);
+  const next = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  // The app cleared the session in place: the record keeps its id and follows the new CLI conversation.
+  (f.sessions as unknown as { repoint(from: string, to: string): void }).repoint(bridgeId, next);
+  appended.length = 0;
+  const store = new ActivityStore({ now: f.now, summarize: () => "", onChange() {} });
+  let seq = 0;
+  const report = (session: string, text: string, offset = 0) => f.sessions.receiveActivity(store, {
+    v: 1, session, producer: "mod", generation: 0, seq: ++seq, sentAt: f.now(),
+    status: { turnId: "turn", phase: "responding", startedAt: f.now(), phaseAt: f.now() },
+    live: [{ turnId: "turn", step: 0, index: 0, offset, text, kind: "text", startedAt: f.now() }],
+  });
+  report(next, "새 대화");
+  assert.deepEqual(appended.flatMap(e => e.kind === "delta" ? [e.text] : []), ["새 대화"], "the new conversation's words are drawn");
+  report(bridgeId, "옛 대화", 0);
+  assert.deepEqual(appended.flatMap(e => e.kind === "delta" ? [e.text] : []), ["새 대화"], "the conversation the app left is not");
+});

@@ -2164,7 +2164,10 @@ export class Sessions {
     if (!outcome.ok || !this.desktop || this.shuttingDown || this.live.has(id)) return outcome;
     const status = body.status;
     const turn = store.activity(id)?.turnId;
-    if (body.live && this.attached.has(id) && !this.moved.has(id) && !this.retired.has(id) &&
+    // A public id the app's /clear in place moved on from is in `moved`, but a record that followed it to the new
+    // conversation still holds that id: its words are the ones the record's current CLI conversation sends.
+    const current = this.records.get(id)?.sdkSessionId === body.session;
+    if (body.live && this.attached.has(id) && (!this.moved.has(id) || current) && !this.retired.has(id) &&
         (this.records.has(id) || this.desktop.snapshot(body.session))) {
       const keys = this.desktop.keysFor(body.session);
       for (const block of body.live) {
