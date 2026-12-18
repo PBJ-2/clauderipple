@@ -1566,6 +1566,25 @@ test("backpressured tail updates coalesce and deliver the latest snapshot after 
   assert.equal(f.peer.frames.filter(frame => frame.t === "events").length, 0);
 });
 
+test("a tail deferred by backpressure still says it continues the phone's epoch once the connection drains", async t => {
+  // Red team 2026-12-18 M11: the deferred tail remembered only the session, so the retry sent a plain tail and the
+  // phone, which had resumed this epoch from seq 1, replaced its rows instead of merging.
+  const f = await memoryHost(t);
+  seedLargeLog(f.sessions, f.id, 240);
+  const log = f.sessions.log(f.id);
+  f.peer.frames.length = 0;
+  f.peer.bufferedAmount = 2 * 1024 * 1024;
+  f.peer.receive({ t: "attach", session: f.id, epoch: log.epoch, afterSeq: 1 });
+  await nextTick();
+  t.mock.timers.tick(1000);
+  assert.equal(f.peer.frames.filter(frame => frame.t === "events").length, 0);
+  f.peer.bufferedAmount = 0;
+  t.mock.timers.tick(200);
+  const tail = await f.peer.take("events");
+  assert.equal(tail.epoch, log.epoch);
+  assert.deepEqual(tail.tail, { hasOlder: true, keepThrough: 1 });
+});
+
 /** Script only the SDK boundary: observe the model when each input is actually read. */
 function orderedQuery() {
   const modelReply = Promise.withResolvers<void>();
