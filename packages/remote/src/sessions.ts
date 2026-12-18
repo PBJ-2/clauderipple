@@ -2126,7 +2126,7 @@ export class Sessions {
   /** Whether a streamed block's words are confirmed by a transcript line, under the key they were streamed with or the
    * row they actually went out under (the mod's, when it published first and Remote Control joined its row). */
   private blockWritten(stream: DesktopStream, block: { key: string; published?: string }): boolean {
-    return stream.written.has(block.key);
+    return stream.written.has(block.key) || block.published !== undefined && stream.written.has(block.published);
   }
 
   /** Whether lines Remote Control announced for an earlier message are still missing from the transcript. A message
@@ -5305,6 +5305,12 @@ export class Sessions {
         if (stream.lines && stream.message) {
           const candidates = (): typeof abandoned => [...stream.blocks].filter(([, block]) => block.sent > 0 && block.uuid === undefined && !this.blockWritten(stream, block));
           abandoned = candidates();
+          if (abandoned.length) {
+            // A line the transcript already wrote (the tail has not run since) confirms its block: read it before giving up.
+            const r = this.records.get(id);
+            if (r) { try { this.tailBridge(r); } catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${id}: ${String(error)}`); } }
+            abandoned = candidates();
+          }
         }
         for (const [index] of abandoned) stream.blocks.delete(index);
         for (const [, block] of abandoned) {
@@ -5407,6 +5413,8 @@ export class Sessions {
       if (block.text.length <= block.sent) continue;
       const joined = this.desktop?.keysFor(r.sdkSessionId ?? id).fromRC(index, block.kind, block.text, block.key);
       const msg = joined?.key ?? block.key, text = joined?.text ?? block.text.slice(block.sent);
+      // The row Remote Control joined may be one the transcript has confirmed already: its words are final, no delta follows.
+      if (stream.written.has(msg)) { block.sent = block.text.length; block.published = msg; continue; }
       block.sent = block.text.length;
       block.published = msg;
       if (!text) continue;

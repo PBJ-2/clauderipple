@@ -314,3 +314,23 @@ test("R2 M6: a retry that starts inside the batching window still clears the fai
   assert.deepEqual(shownText(appended), ["다시 쓴 답"], "the abandoned words are gone, the retry's words stay");
 });
 
+test("R2 H1: an answer the transcript confirmed under the mod's row stays when the next message starts, though Remote Control's own line frame was missed", async t => {
+  const { f, appended } = await withEarlierLine(t);
+  const report = reporter(f);
+  report("requesting");
+  report("responding", { live: [{ turnId: "turn", step: 0, index: 0, offset: 0, text: "끝난 답", kind: "text", startedAt: f.now() }] });
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "끝난 답"));
+  await wait(80);
+  assert.deepEqual(shownText(appended), ["끝난 답"]);
+  // The transcript writes the answer; Remote Control's durable frame for it never arrived (a gap in the stream).
+  fs.appendFileSync(f.file, transcript("line-1", "msg_1", { type: "text", text: "끝난 답" }));
+  await f.sessions.pollDesktop();
+  assert.deepEqual(shownText(appended), ["끝난 답"], "confirmed once");
+  f.emitEphemeral(start("msg_2"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "다음 답"));
+  await wait(120);
+  assert.deepEqual(shownText(appended), ["끝난 답", "다음 답"], "the confirmed answer is not emptied by the next message");
+});
