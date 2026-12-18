@@ -532,12 +532,14 @@ const STREAM_ORDER_WAIT_MS = 2500;
  * transcript line replaces that row in place (desktop.ts MessageKeys); a phone of any version already
  * draws deltas, as for its own sessions.
  */
+interface StreamedBlock { kind: "text" | "thinking"; key: string; text: string; sent: number; uuid?: string; /** The row key its words actually went out under: the mod's when the mod published the block first (MessageKeys.fromRC). */ published?: string }
+
 interface DesktopStream {
   /** The top-level message streaming now (its API id), and its text and thinking blocks by block index.
    * A thinking block streams as `thinking` events (an agy turn's progress arrives as unsigned thinking,
    * and a phone watching would see nothing for minutes otherwise); its transcript line takes its key too. */
   message: string | null;
-  blocks: Map<number, { kind: "text" | "thinking"; key: string; text: string; sent: number; uuid?: string; /** The row key its words actually went out under: the mod's when the mod published the block first (MessageKeys.fromRC). */ published?: string }>;
+  blocks: Map<number, StreamedBlock>;
   /** Assistant lines Remote Control has announced (uuid → message id) that the tail has not written yet.
    * A message's words go out only after the earlier messages' lines, or they would stand above them. */
   awaiting: Map<string, string>;
@@ -2119,6 +2121,12 @@ export class Sessions {
       if (followed) return followed.id;
     }
     return cliId;
+  }
+
+  /** Whether a streamed block's words are confirmed by a transcript line, under the key they were streamed with or the
+   * row they actually went out under (the mod's, when it published first and Remote Control joined its row). */
+  private blockWritten(stream: DesktopStream, block: { key: string; published?: string }): boolean {
+    return stream.written.has(block.key);
   }
 
   /** Whether lines Remote Control announced for an earlier message are still missing from the transcript. A message
@@ -5290,11 +5298,15 @@ export class Sessions {
         // the CLI started over) would stand for good above the retry's answer: their row is emptied, which
         // the timeline does not draw. Only once Remote Control is known to name lines, so a CLI that never
         // does keeps its words until the transcript brings them.
-        const abandoned = stream.lines && stream.message
-          ? [...stream.blocks].filter(([, block]) => block.sent > 0 && block.uuid === undefined && !stream.written.has(block.key)) : [];
-        for (const [index] of abandoned) stream.blocks.delete(index);
-        // What the last message could not send yet comes with its transcript line instead.
+        // The last message's buffered words go out first (a retry can start inside the 40 ms window): abandonment is
+        // chosen over what the phones were really shown, not over what had been sent when the window happened to close.
         this.flushDesktopStream(id);
+        let abandoned: [number, StreamedBlock][] = [];
+        if (stream.lines && stream.message) {
+          const candidates = (): typeof abandoned => [...stream.blocks].filter(([, block]) => block.sent > 0 && block.uuid === undefined && !this.blockWritten(stream, block));
+          abandoned = candidates();
+        }
+        for (const [index] of abandoned) stream.blocks.delete(index);
         for (const [, block] of abandoned) {
           // The row the words stand in: the mod's, when it published first and Remote Control joined its row.
           const row = block.published ?? block.key;
@@ -5391,7 +5403,7 @@ export class Sessions {
     }
     stream.heldSince = null;
     for (const [index, block] of [...stream.blocks.entries()].sort(([a], [b]) => a - b)) {
-      if (stream.written.has(block.key)) { block.sent = block.text.length; continue; }
+      if (this.blockWritten(stream, block)) { block.sent = block.text.length; continue; }
       if (block.text.length <= block.sent) continue;
       const joined = this.desktop?.keysFor(r.sdkSessionId ?? id).fromRC(index, block.kind, block.text, block.key);
       const msg = joined?.key ?? block.key, text = joined?.text ?? block.text.slice(block.sent);

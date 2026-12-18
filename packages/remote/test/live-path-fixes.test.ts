@@ -290,3 +290,27 @@ test("R2 M7: a missing earlier line's timeout expires only the lines that are ov
   await wait(250);
   assert.deepEqual(kinds(appended), ["tool:toolu_b", "delta:답변"], "the second line, then the words");
 });
+
+async function withEarlierLine(t: import("node:test").TestContext) {
+  const o = await opened(t);
+  // An earlier message shows Remote Control names lines in this session.
+  o.f.emitEphemeral(start("msg_0"));
+  o.f.emit(durable("tool-line", "msg_0", [{ type: "tool_use", id: "toolu_a", name: "Bash", input: {} }]));
+  fs.appendFileSync(o.f.file, transcript("tool-line", "msg_0", { type: "tool_use", id: "toolu_a", name: "Bash", input: {} }));
+  await o.f.sessions.pollDesktop();
+  return o;
+}
+
+test("R2 M6: a retry that starts inside the batching window still clears the failed answer's buffered words", async t => {
+  const { f, appended } = await withEarlierLine(t);
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "끊긴 답"));
+  // The request failed before the 40 ms window closed: the words are still buffered when the retry's message starts.
+  f.emitEphemeral(start("msg_2"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "다시 쓴 답"));
+  await wait(120);
+  assert.deepEqual(shownText(appended), ["다시 쓴 답"], "the abandoned words are gone, the retry's words stay");
+});
+
