@@ -3809,6 +3809,37 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     from the router's task cards and Claude Code's results in the request's history (`taskBookFrom`, in
     order, keys as `matchEntries` made them), and `planShownIn` restores whether the app's list was shown.
     Before, a restarted router created every task again and sent `first_task`.
+- **Worker reports (SubagentHandback) (2026-12-15).** The Claude desktop app's Claude Code 2.1.345
+  takes a subagent's report only as a `SubagentHandback` tool call; its final plain-text answer is
+  discarded, so every Gemini worker's report vanished in the desktop app (reproduced). The tool is a
+  real (not deferred) entry in the subagent request's `tools`, with one input field:
+  `{ "message": "<the whole report>" }`. Measured on a real DeepSeek worker recording: a successful
+  call's result is `{"success":true,"message":"Report delivered to your caller."}`, and Claude Code
+  then sends no further request — the run ends. Headless `claude -p` does not offer the tool and
+  passes the plain answer through unchanged, so this applies only when the request offers it.
+  Claude Code never passes its tool definitions to agy, so agy cannot call it. Instead a worker turn
+  (`work.who.agentId`, not a compaction) that offers it as an ordinary `tools` entry named exactly
+  `SubagentHandback` whose `input_schema.properties` has `message` (`offersHandback`, false for a
+  deferred-list mention or another schema, which keep plain text) ends after its normally finished
+  turn (`end.kind === "done"`, client still present) on the router's own call: `reply.toolUse` with id
+  `toolu_agyh_<24 hex>` (`isRouterToolId` holds `h`), name `SubagentHandback`, input `message` = the
+  answer text trimmed (the fixed sentence "agy ended its turn without a written answer." when there is
+  none), and the response ends `stop_reason: "tool_use"` (streamed and buffered alike; the recorded
+  stop reason too). No waiting card is made: the router's turn ends, session and record updates as
+  before. The recorded reply (`settleTaken`) keeps the report beside its text (`AnsweredCard.handback`),
+  also when the client left as agy finished, so Claude Code's retry of the request, its response lost,
+  gets the `SubagentHandback` call again with agy not run (review of this change: recorded as text alone,
+  the retry delivered plain text, which the desktop app drops). A later request that carries only
+  `toolu_agyh_` result(s) — the call's turn gone — is handled like the other late card results in
+  `handle()`, with agy not run: a successful result ends 200 with an empty `end_turn`; a refused one
+  (Claude Code's "… is not active for this agent. Write your report as plain text instead.") sends
+  that call's `input.message` from the request's history back as plain text under `end_turn`, so the
+  plain-text path delivers the report. A **SendMessage follow-up** to the same worker carries the
+  assistant message [report text + `SubagentHandback` tool_use] and the user message [its tool_result
+  + the new words]: `isRouterToolId` holds `h`, so `answersToolCalls` does not decline it as another
+  model's tool loop; `normaliseMessage`/`historyOf` see the assistant message as its report text and
+  ignore the tool_result, so the digest matches the record and the same agy session continues (no
+  replay) with only the new text as the task (`extractTask`, `cardReplies` likewise).
 - **Audit batch 2 and red-team round 2 (2026-12-11).** Beside the mode mapping, deliverables and images
   card above:
   - *Edits.* Measured with agy 1.5 and Gemini 4 Hydrogen (low effort, a temp folder): `write_file` and

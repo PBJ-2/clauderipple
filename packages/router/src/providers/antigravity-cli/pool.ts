@@ -95,7 +95,8 @@ export type TaskBook = Map<string, { id?: string; status: "pending" | "in_progre
 export type AnsweredCard = (
   | { kind: "running"; changed: Promise<void> }
   | { kind: "asked"; next: string }
-  | { kind: "done"; text: string; usage: { input: number; output: number; cached: number } }
+  /** `handback`: a worker turn's report, which went out as its `SubagentHandback` call and goes out so again. */
+  | { kind: "done"; text: string; usage: { input: number; output: number; cached: number }; handback?: string }
   | { kind: "cut"; reason: string }
   /**
    * The turn failed on the router's side (agy silent past the watchdog, agy's process lost) after agy took

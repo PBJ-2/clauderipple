@@ -33,10 +33,46 @@ export function isTaskToolId(id: unknown): boolean {
  * Any of the router's own tool_use ids: a question card (`toolu_agyq_`), a task card (`toolu_agyt_`), a
  * plan card (`toolu_agyp_`), a call of agy's relayed to Claude Code's own tool (`toolu_agyr_`, relay.ts),
  * a steer point (`toolu_agys_`), the images of agy's answer handed to the app (`toolu_agyf_`), agy's
- * workers started as Claude Code's own background agents (`toolu_agyw_`, workers.ts).
+ * workers started as Claude Code's own background agents (`toolu_agyw_`, workers.ts), a worker's report
+ * handed back to Claude Code (`toolu_agyh_`).
  */
 export function isRouterToolId(id: unknown): boolean {
-  return typeof id === "string" && /^toolu_agy[qtprsfw]_/.test(id);
+  return typeof id === "string" && /^toolu_agy[qtprsfwh]_/.test(id);
+}
+
+// ---- A worker's report handed back to Claude Code (§4d-iii "Worker reports (SubagentHandback)") --
+//
+// Claude Code 2.1.345 in the desktop app receives a subagent's report only as a `SubagentHandback`
+// tool call, offered in the subagent request's `tools`. agy cannot call it (Claude Code's tool
+// definitions never reach agy), so a worker turn that offers it ends on this call, carrying the
+// report as agy's answer text. Only when the request offers the tool as a real (non-deferred) entry
+// with an input schema taking `message`: headless `claude -p` does not offer it and gets plain text.
+
+const HANDBACK_MARK = "agyh_";
+
+/** The tool Claude Code's subagents report back with. */
+export const HANDBACK_TOOL = "SubagentHandback";
+
+export function handbackToolId(): string {
+  return `toolu_${HANDBACK_MARK}${crypto.randomBytes(12).toString("hex")}`;
+}
+
+export function isHandbackToolId(id: unknown): boolean {
+  return typeof id === "string" && id.startsWith(`toolu_${HANDBACK_MARK}`);
+}
+
+/**
+ * Whether the request offers `SubagentHandback` as a tool with an input schema taking `message`:
+ * present in `tools` (not only in a deferred list), with `input_schema.properties.message`. False
+ * otherwise, leaving the turn ending as plain text as before.
+ */
+export function offersHandback(json: { tools?: unknown }): boolean {
+  if (!Array.isArray(json.tools)) return false;
+  return (json.tools as { name?: unknown; input_schema?: { properties?: unknown } }[]).some((tool) => {
+    if (tool?.name !== HANDBACK_TOOL) return false;
+    const properties = tool.input_schema?.properties;
+    return !!properties && typeof properties === "object" && !Array.isArray(properties) && "message" in properties;
+  });
 }
 
 // ---- agy's images shown in the conversation (§4d-iii "Rendering") -----------------------------

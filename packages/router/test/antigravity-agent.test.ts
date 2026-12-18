@@ -23,7 +23,9 @@ import {
   sweepAttachments,
   agyEnvironment,
   answeredTask,
+  answersToolCalls,
   classifyAgyFailure,
+  HANDBACK_EMPTY,
   extractTask,
   sessionFolder,
   stepLine,
@@ -40,6 +42,7 @@ import { answerFor, DECIDE_LABEL, isQuestionToolId, mapElicitation, questionText
 import {
   agyModeFor, deniesAsks, permissionAction, permissionCard, permissionChoice, permissionShown, PERMISSION_SHOW_MAX, SHOW_ALL_NOTE, takesPreview,
   approvedPrompt, isPlanToolId, isRouterToolId, isTaskToolId, noteResults, offeredTools, PLAN_NOT_SAVED, planExitCall, planFile, planVerdict, planWriteCall, revisePrompt, taskCalls, taskChanges, taskStatus, taskTools, todoCall,
+  HANDBACK_TOOL, handbackToolId, isHandbackToolId, offersHandback,
   planListCall, planListKey, PLAN_TOOL, planShownIn, taskBookFrom,
 } from "../src/providers/antigravity-cli/cards.ts";
 import { changesThings, editDetail, forkParent, leavesBackground, notificationsBeside, sessionPlatform, finishedAnswer, transcriptMark, unstreamed, userFacingPlan, userFacingPlanFile } from "../src/providers/antigravity-cli/transcript.ts";
@@ -7871,6 +7874,240 @@ test("an agent waiting on its own background work is told to agy as paused (it m
     assert.equal(third.status, 200, third.text);
     assert.equal(prompts().at(-1)!.prompt, "A background agent (Agent \"Lint\" finished) paused while background work of its own is still running; it did not end and may report again. Its result so far: Lint started.");
     assert.doesNotMatch(JSON.stringify(agyLog()), /CLAUDE-CODE-NOTE|task-notification/);
+  } finally {
+    await pool.close();
+  }
+});
+
+// ---- Worker reports handed back as SubagentHandback (ARCHITECTURE §4d-iii "Worker reports (SubagentHandback)") ----
+
+/** Claude Code 2.1.345's `SubagentHandback` as a subagent request offers it (a real tool, not deferred). */
+const HANDBACK_DEF = { name: "SubagentHandback", description: "Deliver a subagent's report to its caller.", input_schema: { type: "object", properties: { message: { type: "string" } }, required: ["message"] } };
+const handbackRequest = (cwd: string, messages: unknown[], extra: Record<string, unknown> = {}) =>
+  request(cwd, messages, { tools: [{ name: "SECRET_TOOL_DEFINITION", input_schema: { type: "object" } }, HANDBACK_DEF], ...extra });
+const WORKER: AgentRequest = { session: "s-worker", agentId: "agent-w", conversation: "conv-worker" };
+type HandbackUse = { id: string; name: string; input: { message?: string } };
+function answerBlocks(text: string): { type: string; id?: string; name?: string; input?: unknown }[] {
+  return text.startsWith("event:") ? [] : (JSON.parse(text) as { content: { type: string; id?: string; name?: string; input?: unknown }[] }).content;
+}
+function blockTypes(text: string): string[] {
+  return text.startsWith("event:") ? assertBlocksWellFormed(text) : answerBlocks(text).map((block) => block.type);
+}
+function toolCalls(text: string): HandbackUse[] {
+  if (text.startsWith("event:")) return toolUses(text) as unknown as HandbackUse[];
+  return answerBlocks(text).filter((block) => block.type === "tool_use").map((block) => ({ id: block.id!, name: block.name!, input: (block.input ?? {}) as HandbackUse["input"] }));
+}
+const finish = (text: string): unknown => text.startsWith("event:") ? stopReason(text) : (JSON.parse(text) as { stop_reason?: unknown }).stop_reason;
+const handbackReply = (id: string, message: string) => ({ role: "assistant", content: [{ type: "text", text: message }, { type: "tool_use", id, name: HANDBACK_TOOL, input: { message } }] });
+const handbackResult = (id: string, text: string, isError = false) => ({
+  role: "user",
+  content: [{ type: "tool_result", tool_use_id: id, ...(isError ? { is_error: true } : {}), content: [{ type: "text", text }] }],
+});
+
+test("SubagentHandback ids are router ids, and the tool is offered only as a real tool taking message", () => {
+  const id = handbackToolId();
+  assert.match(id, /^toolu_agyh_[0-9a-f]{24}$/);
+  assert.ok(isHandbackToolId(id) && isRouterToolId(id));
+  assert.ok(isHandbackToolId("toolu_agyh_0123") && isRouterToolId("toolu_agyh_0123"));
+  for (const mark of ["q", "t", "p", "r", "s", "f", "w"]) assert.ok(isRouterToolId(`toolu_agy${mark}_0123`), `marker ${mark}`);
+  assert.ok(!isHandbackToolId("toolu_agyw_0123") && !isRouterToolId("toolu_agyx_0123"));
+  assert.ok(!isHandbackToolId("toolu_agyh") && !isRouterToolId("toolu_agyh") && !isRouterToolId(undefined) && !isHandbackToolId(42));
+  assert.equal(offersHandback({ tools: [HANDBACK_DEF] }), true);
+  assert.equal(offersHandback({ tools: [{ name: "Bash" }, HANDBACK_DEF] }), true);
+  assert.equal(offersHandback({ tools: [{ name: "SubagentHandback", input_schema: { type: "object", properties: { report: { type: "string" } } } }] }), false);
+  assert.equal(offersHandback({ tools: [{ name: "SubagentHandback" }] }), false);
+  assert.equal(offersHandback({ tools: [{ name: "SubagentHandback", input_schema: { type: "object", properties: "message" } }] }), false);
+  const deferredOnly = {
+    tools: [{ name: "Bash", input_schema: { type: "object" } }],
+    system: [{ type: "text", text: "The following deferred tools are now available via ToolSearch. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use ToolSearch with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nSubagentHandback: deliver a subagent's report\n\n" }],
+  };
+  assert.equal(offersHandback(deferredOnly), false, "only in a deferred list: not offered");
+  assert.equal(offersHandback({}), false);
+  // A SubagentHandback result is a router card's, never another model's tool loop; its tool exchange
+  // digests as the plain report text, so a SendMessage follow-up continues the same session.
+  const brief = user("brief");
+  const exchange = [brief, handbackReply(id, "the report"), handbackResult(id, "ok")];
+  assert.equal(answersToolCalls(exchange), false);
+  assert.equal(digestTurns(historyOf(exchange)), digestTurns([{ role: "user", text: "brief" }, { role: "assistant", text: "the report" }]));
+});
+
+test("a worker turn that offers SubagentHandback ends on the call carrying its answer text, streamed and buffered", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    for (const stream of [false, true]) {
+      const who: AgentRequest = { session: `s-a-${stream}`, agentId: `agent-a-${stream}`, conversation: `conv-a-${stream}` };
+      const served = await serve(adapter, handbackRequest(cwd, [user("hello")], { stream }), { who });
+      assert.equal(served.status, 200, served.text);
+      const text = answer(served.text);
+      assert.ok(text.trim(), "agy wrote an answer");
+      assert.deepEqual(blockTypes(served.text), ["text", "tool_use"], "the tool call follows the text block");
+      const calls = toolCalls(served.text);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]!.name, HANDBACK_TOOL);
+      assert.match(calls[0]!.id, /^toolu_agyh_/);
+      assert.ok(isHandbackToolId(calls[0]!.id) && isRouterToolId(calls[0]!.id));
+      assert.deepEqual(calls[0]!.input, { message: text.trim() });
+      assert.equal(finish(served.text), "tool_use");
+      assert.equal(served.outcome.stopReason, "tool_use");
+    }
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a worker turn whose request offers no SubagentHandback ends as before: end_turn and no tool_use", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, request(cwd, [user("hello")], { stream: true }), { who: WORKER });
+    assert.equal(served.status, 200, served.text);
+    assert.deepEqual(blockTypes(served.text), ["text"]);
+    assert.deepEqual(toolCalls(served.text), []);
+    assert.equal(finish(served.text), "end_turn");
+    assert.equal(served.outcome.stopReason, "end_turn");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a main session turn that offers SubagentHandback stays plain text with end_turn", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const served = await serve(adapter, handbackRequest(cwd, [user("hello")], { stream: true }), { who: { session: "s-main" } });
+    assert.equal(served.status, 200, served.text);
+    assert.deepEqual(blockTypes(served.text), ["text"]);
+    assert.deepEqual(toolCalls(served.text), []);
+    assert.equal(finish(served.text), "end_turn");
+    assert.equal(served.outcome.stopReason, "end_turn");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a worker turn offering SubagentHandback with no written answer carries the fixed sentence", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    for (const stream of [false, true]) {
+      const who: AgentRequest = { session: `s-d-${stream}`, agentId: `agent-d-${stream}`, conversation: `conv-d-${stream}` };
+      const served = await serve(adapter, handbackRequest(cwd, [user("empty answer")], { stream }), { who });
+      assert.equal(served.status, 200, served.text);
+      assert.deepEqual(blockTypes(served.text), ["tool_use"], "no empty text block");
+      const [call] = toolCalls(served.text);
+      assert.equal(call?.name, HANDBACK_TOOL);
+      assert.deepEqual(call?.input, { message: HANDBACK_EMPTY });
+      assert.equal(answer(served.text), "");
+      assert.equal(finish(served.text), "tool_use");
+      assert.equal(served.outcome.stopReason, "tool_use");
+    }
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a late successful SubagentHandback result ends 200 empty with agy not run", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const id = handbackToolId();
+  const messages = [user("brief"), handbackReply(id, "The work is done."), handbackResult(id, '{"success":true,"message":"Report delivered to your caller."}')];
+  try {
+    for (const stream of [false, true]) {
+      const served = await serve(adapter, handbackRequest(cwd, messages, { stream }), { who: WORKER });
+      assert.equal(served.status, 200, served.text);
+      assert.equal(answer(served.text), "");
+      assert.deepEqual(toolCalls(served.text), []);
+      assert.equal(finish(served.text), "end_turn");
+      assert.equal(served.outcome.stopReason, "end_turn");
+      assert.match(served.outcome.note ?? "", /worker report handed back after its turn was over; agy not run/);
+    }
+    assert.equal(agyLog().filter((entry) => entry.prompt !== undefined).length, 0, "agy never ran");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a late refused SubagentHandback result sends the report back as plain text, agy not run", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const id = handbackToolId();
+  const report = "All tests pass; nothing is left open.";
+  const messages = [user("brief"), handbackReply(id, report), handbackResult(id, "SubagentHandback is not active for this agent. Write your report as plain text instead.", true)];
+  try {
+    for (const stream of [false, true]) {
+      const served = await serve(adapter, handbackRequest(cwd, messages, { stream }), { who: WORKER });
+      assert.equal(served.status, 200, served.text);
+      assert.equal(answer(served.text), report);
+      assert.deepEqual(toolCalls(served.text), []);
+      assert.equal(finish(served.text), "end_turn");
+      assert.equal(served.outcome.stopReason, "end_turn");
+      assert.match(served.outcome.note ?? "", /sent as plain text; agy not run/);
+    }
+    assert.equal(agyLog().filter((entry) => entry.prompt !== undefined).length, 0, "agy never ran");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a SendMessage follow-up after a SubagentHandback report is taken, and continues the same agy session with the new text", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const brief = user("hello");
+    const first = await serve(adapter, handbackRequest(cwd, [brief], { stream: true }), { who: WORKER });
+    assert.equal(first.status, 200, first.text);
+    assert.equal(finish(first.text), "tool_use");
+    const [call] = toolCalls(first.text);
+    assert.ok(call && isHandbackToolId(call.id));
+    const one = info(first.text);
+    const followUp = {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: call.id, content: [{ type: "text", text: '{"success":true,"message":"Report delivered to your caller."}' }] },
+        { type: "text", text: "Now check the tests." },
+      ],
+    };
+    const next = await serve(adapter, handbackRequest(cwd, [brief, handbackReply(call.id, answer(first.text).trim()), followUp], { stream: true }), { who: WORKER });
+    assert.equal(next.status, 200, next.text);
+    assert.doesNotMatch(next.text, /tool results, not a task/);
+    const two = info(next.text);
+    assert.equal(two.sessionId, one.sessionId, "same agy session");
+    assert.equal(two.turns, 2);
+    assert.equal(two.replay, false);
+    const logged = agyLog().filter((entry) => entry.prompt !== undefined);
+    assert.equal(logged.length, 2);
+    assert.equal(logged.at(-1)!.prompt, "Now check the tests.");
+    assert.doesNotMatch(logged.at(-1)!.prompt!, /Report delivered to your caller/);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("Claude Code's retry of a worker turn, its response lost, gets the SubagentHandback call again, agy not run", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    for (const stream of [false, true]) {
+      const who: AgentRequest = { session: `s-r-${stream}`, agentId: `agent-r-${stream}`, conversation: `conv-r-${stream}` };
+      const ask = handbackRequest(cwd, [user("hello")], { stream });
+      const done = await serve(adapter, ask, { who });
+      assert.equal(done.status, 200, done.text);
+      const [first] = toolCalls(done.text);
+      assert.equal(first?.name, HANDBACK_TOOL);
+      const told = prompts().length;
+      const again = await serve(adapter, structuredClone(ask), { who });
+      assert.equal(again.status, 200, again.text);
+      assert.match(again.outcome.note!, /recorded reply sent again; agy not run/);
+      assert.equal(prompts().length, told, "agy not run again");
+      assert.equal(answer(again.text), answer(done.text));
+      const [call] = toolCalls(again.text);
+      assert.equal(call?.name, HANDBACK_TOOL);
+      assert.deepEqual(call?.input, first!.input, "the same report");
+      assert.ok(isHandbackToolId(call!.id));
+      assert.equal(finish(again.text), "tool_use");
+      assert.equal(again.outcome.stopReason, "tool_use");
+    }
   } finally {
     await pool.close();
   }

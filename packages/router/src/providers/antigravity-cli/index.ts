@@ -38,6 +38,7 @@ import {
   planVerdict, planWriteCall, isPlanToolId, revisePrompt, taskCalls, taskTools, todoCall, isSteerToolId, STEER_TOOL, steerToolId,
   planListCall, planListKey, PLAN_TOOL, taskStatus, taskBookFrom, planShownIn,
   mediaFiles, mediaKind, isFileToolId, sendFileCall, SEND_FILE_MAX, SEND_FILE_TOOL,
+  HANDBACK_TOOL, handbackToolId, isHandbackToolId, offersHandback,
   type PlanVerdict, type Step, type TaskTools, type ToolCall,
 } from "./cards.ts";
 import { AgyModelMissing, AgyRestoreFailed, AgySession, AgySetupStalled, SETUP_TIMEOUT_MS, type AgyMode, type ElicitRequest, type ElicitResponse, type PermissionChoice, type PermissionDecision } from "./session.ts";
@@ -61,6 +62,9 @@ export { agyConversationsDir, type AgyCall } from "./generations.ts";
 export { WorkerBridge, openWorkerMcp, isWorkerMcpPermission, workersFile, workerNotice, noticeIn, NOTICE_TAG, WORKER_MCP_NAME, WORKER_TOOL_SINGLE, WORKER_TOOL_PARALLEL, WORKER_TOOL_WAIT, WORKER_TOOL_STOP, DEFAULT_MCP_WAIT_MS, DEFAULT_DELEGATE_WAIT_MS, type WorkerSpec, type WorkerJobOffer, type WorkerOutcome, type WorkerOutcomeStatus, type WorkerBridgeOptions, type WorkerWaitResult } from "./workers.ts";
 
 export const AGY_SIGN_IN_HINT = "run `agy` on the router host and sign in";
+
+/** What a worker's `SubagentHandback` carries when agy ended its turn without writing an answer. */
+export const HANDBACK_EMPTY = "agy ended its turn without a written answer.";
 
 // ---- Finding and starting agy ------------------------------------------------------------------
 
@@ -2021,9 +2025,13 @@ export class AntigravityAgentAdapter {
       }
       const reply = new Reply(res, json.stream === true, model, this.timings, () => {});
       if (taken.text) reply.push(taken.text);
-      reply.done(taken.usage);
+      // A worker's report goes out again as its `SubagentHandback` call (§4d-iii "Worker reports"): as text
+      // alone it would vanish once more. Not offered by this request after all, the text alone, as before.
+      const handback = taken.handback !== undefined && offersHandback(json) ? taken.handback : undefined;
+      if (handback !== undefined) reply.toolUse(handbackToolId(), HANDBACK_TOOL, { message: handback });
+      reply.done(taken.usage, handback !== undefined ? "tool_use" : "end_turn");
       this.log.info(`agy ${this.name}: a resent answer to agy's question got the turn's recorded reply again; agy not run`);
-      return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "resent answer to agy's question: the turn's recorded reply sent again; agy not run" };
+      return { status: 200, bytes: reply.bytes, stopReason: handback !== undefined ? "tool_use" : "end_turn", messageId: reply.messageId, note: "resent answer to agy's question: the turn's recorded reply sent again; agy not run" };
     }
   }
 
@@ -2055,6 +2063,20 @@ export class AntigravityAgentAdapter {
     reply.done(usage);
     this.log.warn(`agy ${this.name}: Claude Code did not save agy's plan (its result came after the turn was gone); the plan is shown as text, agy not run`);
     return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "agy's plan not saved after its turn was gone: shown as text; agy not run" };
+  }
+
+  /** The `message` input of a `SubagentHandback` tool_use in the request's history (`id`), trimmed. */
+  private handbackMessage(messages: unknown, id: string): string | undefined {
+    if (!Array.isArray(messages)) return undefined;
+    for (const message of messages as { role?: unknown; content?: unknown }[]) {
+      if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+      for (const block of message.content as { type?: unknown; id?: unknown; input?: unknown }[]) {
+        if (block?.type !== "tool_use" || block.id !== id) continue;
+        const text = (block.input as { message?: unknown } | undefined)?.message;
+        if (typeof text === "string" && text.trim()) return text.trim();
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -2378,6 +2400,25 @@ export class AntigravityAgentAdapter {
       reply.done({ input: record?.used ?? 0, output: 0, cached: 0 });
       this.log.info(`agy ${this.name}: Claude Code started agy's workers after their turn was over; the turn ends, agy not run`);
       return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "agy's workers started after its turn was over; agy not run" };
+    }
+    // Claude Code's result for agy's worker report call (`SubagentHandback`, `toolu_agyh_`) whose turn is
+    // gone (the router restarted, or the call was answered late): agy is not run. A taken result ends
+    // the turn with nothing more to say; a refused one (Claude Code's "... is not active for this agent.
+    // Write your report as plain text instead.") gets the report back as plain text, which that path
+    // delivers.
+    const handbackResults = !who.compaction && !resume && !own && !images.length && !besideText && !taskResults.length && !relayFound.length ? cardReplies(json.messages, isHandbackToolId) : [];
+    if (handbackResults.length && !answersToolCalls(json.messages)) {
+      const reply = new Reply(res, json.stream === true, model, this.timings, () => {});
+      const failed = handbackResults.find((one) => one.isError);
+      if (!failed) {
+        reply.done({ input: record?.used ?? 0, output: 0, cached: 0 });
+        this.log.info(`agy ${this.name}: Claude Code took agy's worker report (SubagentHandback) after its turn was over; the turn ends, agy not run`);
+        return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "worker report handed back after its turn was over; agy not run" };
+      }
+      reply.push(this.handbackMessage(json.messages, failed.toolUseId) ?? HANDBACK_EMPTY);
+      reply.done({ input: record?.used ?? 0, output: 0, cached: 0 });
+      this.log.info(`agy ${this.name}: Claude Code refused agy's worker report (SubagentHandback); the report is sent as plain text, agy not run`);
+      return { status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, note: "worker report refused by SubagentHandback; sent as plain text; agy not run" };
     }
     const carryOn = !resume && !own && !images.length && taskResults.length ? CARRY_ON : undefined;
     // The person's verdict on a plan card whose turn is gone (a router restart, the card withdrawn): agy
@@ -4506,7 +4547,16 @@ export class AntigravityAgentAdapter {
       if (compaction && !adopted && !signal.aborted) this.log.warn(`agy ${this.name}: the summary still has no <summary> block; Claude Code will not adopt it, so nothing is compacted or owed for it`);
       if (signal.aborted || !adopted) forgetCompaction();
       else summaryOut = true;
-      reply.done(shown);
+      // A worker turn whose request offers `SubagentHandback` (Claude Code 2.1.345 desktop): the report
+      // reaches Claude Code only as that tool call, agy cannot call it itself, so it goes out as the
+      // router's own call carrying the answer text, and the response ends on it. Also when the client
+      // already left: the recorded reply (`settleTaken`) carries the report, so Claude Code's retry of the
+      // request, its response lost, gets the call again rather than text alone, which would vanish too.
+      const handback = !compaction && !!work.who.agentId && end.kind === "done" && offersHandback(json)
+        ? reply.text.trim() || HANDBACK_EMPTY
+        : undefined;
+      if (handback !== undefined) reply.toolUse(handbackToolId(), HANDBACK_TOOL, { message: handback });
+      reply.done(shown, handback !== undefined ? "tool_use" : "end_turn");
       // Claude Code now holds the summary written beside the waiting turn: agy's own /compact is owed from here,
       // once however many times the same compaction comes while the card is out (`QuestionWait.summary`).
       if (owedFor && summaryOut) {
@@ -4521,7 +4571,7 @@ export class AntigravityAgentAdapter {
       }
       // A resent answer gets this reply again (`sentBefore`); one whose client left does not. An ordinary
       // request's retry gets it even then: agy finished it, and only the response was lost.
-      if (!signal.aborted || (taking && !taking.ids.length)) settleTaken({ kind: "done", text: reply.text, usage: { input: shown.input, output: shown.output, cached: shown.cached } });
+      if (!signal.aborted || (taking && !taking.ids.length)) settleTaken({ kind: "done", text: reply.text, usage: { input: shown.input, output: shown.output, cached: shown.cached }, ...(handback !== undefined ? { handback } : {}) });
       if (key && !compaction && this.pool.compactOwed.delete(key) && session.alive) {
         // Claude Code compacted while this turn held the session, so its summary came from a throwaway
         // session and agy's own context is still the whole conversation. The answer is out; agy's prompt
@@ -4570,7 +4620,7 @@ export class AntigravityAgentAdapter {
       // that row comes after them and carries only what they missed.
       const calls = await this.callsOf(watch, usage);
       return {
-        status: 200, bytes: reply.bytes, stopReason: "end_turn", messageId: reply.messageId, ...reported(calls, usage), context: shown.ctx,
+        status: 200, bytes: reply.bytes, stopReason: handback !== undefined ? "tool_use" : "end_turn", messageId: reply.messageId, ...reported(calls, usage), context: shown.ctx,
         note: `agy ${seconds}s ${label} session=${session.sessionId}${usage ? ` in=${usage.input} cached=${usage.cached} out=${usage.output}` : " usage unreported"}${calls ? ` calls=${calls.n}${calls.unusable ? " (then unreadable)" : ""}` : ""} ctx=${shown.ctx}`,
       };
     } catch (error) {
