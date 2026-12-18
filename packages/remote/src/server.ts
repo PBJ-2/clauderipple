@@ -846,6 +846,9 @@ export class HostServer {
         }
         return;
       case "send": {
+        const session = typeof msg.session === "string" ? msg.session.slice(0, 8).replace(/[^\w-]/g, "_") : "?";
+        const item = typeof msg.clientMsgId === "string" && /^[\w-]{1,100}$/.test(msg.clientMsgId) ? msg.clientMsgId : "?";
+        this.opts.log?.(`[send] recv s=${session} item=${item} sentAt=${Number.isSafeInteger(msg.sentAt) ? msg.sentAt : "-"} at=${Date.now()}`);
         try {
           const desktop = s.list().some(session => session.id === msg.session && session.origin === "desktop");
           const id = await s.orderedSend(msg.session, msg.clientMsgId, msg.text, msg.attachments, msg.behavior);

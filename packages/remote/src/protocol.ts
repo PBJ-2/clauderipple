@@ -748,7 +748,7 @@ export type ClientMsg =
   /** "Mark unread": put the attention back, guessed from what the session is doing now. */
   | { t: "unread"; session: string }
   | { t: "set_mode"; reqId: string; sessionId: string; mode: PermissionMode }
-  | { t: "send"; session: string; clientMsgId: string; text: string; behavior?: SendBehavior; attachments?: Attachment[] }
+  | { t: "send"; session: string; clientMsgId: string; text: string; behavior?: SendBehavior; attachments?: Attachment[]; /** Phone epoch ms, diagnostics only. */ sentAt?: number }
   | { t: "decide"; session: string; id: string; decision: "allow" | "allow_always" | "deny"; reqId?: string; message?: string; answers?: Record<string, string> }
   | { t: "interrupt"; session: string; reqId?: string }
   | { t: "set_model"; session: string; model: string; effort: Effort | null; reqId?: string }

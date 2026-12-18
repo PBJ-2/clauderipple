@@ -214,14 +214,17 @@ test("refresh cannot race a queued bridge send before its running state is recor
 test("a send refused with a machine code answers that code, not the generic send error (#177)", async t => {
   // A Remote Control app session whose mod does not answer: the host cannot deliver it.
   const f = bridgeFixture(t);
+  const logs: string[] = [];
   const server = new HostServer({ listen: "127.0.0.1", port: 0, token, webDir, sessions: f.sessions, router,
-    hostName: "test", version: "test", recentCli: async () => [] });
+    hostName: "test", version: "test", recentCli: async () => [], log: line => logs.push(line) });
   const peer = new MemoryPeer();
   t.after(() => server.close());
   server.connected(peer);
   peer.receive({ t: "hello", token, clientId: "coded-phone" });
   await peer.take("ready");
-  peer.receive({ t: "send", session: bridgeId, clientMsgId: "no-mod", text: "Hello" });
+  peer.receive({ t: "send", session: bridgeId, clientMsgId: "no-mod", text: "Hello", sentAt: 123456789 });
+  assert.match(logs.find(line => line.startsWith("[send] recv")) ?? "", /item=no-mod sentAt=123456789/);
+  assert.ok(!logs.some(line => line.includes("Hello")));
   for (let attempt = 0; attempt < 200 && !peer.frames.some(frame => frame.t === "error"); attempt++) await delay(5);
   const error = await peer.take("error");
   assert.equal(error.code, "desktop_mod_offline");
