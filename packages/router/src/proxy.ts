@@ -63,10 +63,10 @@ import { BindingStore, bindingsFile, conversationKey as agyConversationKey } fro
 import { guardDir } from "./providers/antigravity-cli/guard.ts";
 import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
 import { cardReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
-import { conversationKey, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
+import { conversationKey, estimateInputTokens, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
 import type { CertStore } from "./certs.ts";
-import { chatPickerModels, injectPickerModels, isBootstrapPath } from "./picker.ts";
+import { chatPickerModels, injectPickerModels, isBootstrapPath, targetModelWindow } from "./picker.ts";
 import { effortLevelsForModel } from "./admin.ts";
 import { CLAUDE_SMALL_MODEL, claudeLastResortProviders, effortLevels, isTargetProvider, runsServerTools } from "./targets.ts";
 import { attachModPhotos, hintModPhotos, modPhotosFolder, modPhotosRoot, PhotoBlocklist, REQUEST_LIMIT } from "./photo-blocks.ts";
@@ -82,6 +82,9 @@ import { dropForeignThinking, ThinkingOrigins } from "./thinking.ts";
 
 const MAX_BODY = 64 * 1024 * 1024;/** A pass-through request body at least this large (or of unknown length) is piped, not collected. */
 const STREAM_BODY_MIN = 256 * 1024;
+
+/** The request's estimated input tokens (undefined when it has no JSON body). Memoised by its owner, asked only when a fallback is judged. */
+type RequestTokens = () => number | undefined;
 
 /** The headers a client sent that identify its login, for the profile lookup that names it. */
 function loginHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {
@@ -1212,6 +1215,15 @@ export class Proxy {
     const isMessages = path.startsWith("/v1/messages");
     // The CLI sends `/v1/messages?beta=true`: compare the pathname, not the raw path.
     const pathname = path.split("?")[0] ?? path;
+    // A count_tokens request never touches the credential pool, whatever its outcome (issue #207,
+    // 2026-12-18): Anthropic rate-limits token counting apart from message creation, and one counting
+    // request that failed to connect rested a one-account pool for 10 s, so the next real turn
+    // failed over to a fallback too small for the session. Every pool charge and credit a request
+    // makes goes through these three, which are no-ops for it. `providerHealth.observe` skips it too.
+    const countingTokens = pathname.startsWith("/v1/messages/count_tokens");
+    const chargeCredential = (...args: Parameters<CredentialPool["penalise"]>): void => { if (!countingTokens) this.pool.penalise(...args); };
+    const creditCredential = (...args: Parameters<CredentialPool["succeed"]>): void => { if (!countingTokens) this.pool.succeed(...args); };
+    const noteOutcome = (provider: string, status: number): void => { if (!countingTokens) this.recordOutcome(provider, status); };
     const isLoggedRequest = pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens";
     if (isMessages) {
       this.stats.messagesInFlight++;
@@ -1678,7 +1690,15 @@ export class Proxy {
       // always was: the retirement's skip to a fallback would send its body upstream instead.
       const retiredPrimary = placed && cfg.providers[placed.provider] ? providerFor(cfg.providers[placed.provider]!, placed.model) : undefined;
       const countsOnRetired = pathname.startsWith("/v1/messages/count_tokens") && retiredPrimary?.type === "google" && retiredPrimary.auth === "antigravity-acp";
-      let route = placed ? (countsOnRetired ? placed : this.chooseTarget(placed, cfg, log, ladderKey, why)) : null;
+      // What a fallback's window is judged against (issue #207): the request as it arrived, estimated
+      // once and only if a fallback with a known window is considered, so a route without fallbacks
+      // never serialises its body for it. An unwritten-fallback retry reuses the same figure.
+      let tokenEstimate: number | undefined;
+      const requestTokens: RequestTokens = () => {
+        if (tokenEstimate === undefined && json) tokenEstimate = estimateInputTokens(json as unknown as AnthropicRequest);
+        return tokenEstimate;
+      };
+      let route = placed ? (countsOnRetired ? placed : this.chooseTarget(placed, cfg, log, ladderKey, why, requestTokens)) : null;
       if (resolved?.ladderPick && route && (route.provider !== resolved.provider || route.model !== resolved.model)) {
         unwrittenFallbackNote = `ladder pick=${resolved.ladderPick} fallback ${resolved.provider}/${resolved.model} → ${route.provider}/${route.model}: ${why.reason ?? this.unavailableReason(resolved) ?? "provider_unusable"}`;
       }
@@ -1907,7 +1927,7 @@ export class Proxy {
               if (!classify(status, undefined, body).retryable) return null;
               const candidate = this.pool.pick(poolName, credentials.filter((c) => !tried.has(c.id)), affinity);
               if (!candidate) return null;
-              this.pool.penalise(poolName, using.id, status, retryAfter, body);
+              chargeCredential(poolName, using.id, status, retryAfter, body);
               log.info(`RETRY ${poolName}: ${this.credentialLabel(poolName, using, credentials)} answered ${status}, trying ${this.credentialLabel(poolName, candidate, credentials)}`);
               using = candidate;
               recordCredential(poolName, using, credentials, true);
@@ -1916,15 +1936,15 @@ export class Proxy {
             } : undefined;
             try {
               const o = await this.openai(route.provider, provider).handle(req, res, path, json as unknown as AnthropicRequest, route.model, routeEffort, { headers: using.headers, ...(next ? { next } : {}) }, { kind: route.kind });
-              if (o.status >= 400) this.pool.penalise(poolName, using.id, o.upstreamStatus ?? o.status, o.retryAfterMs, o.errorBody);
-              else if (o.status > 0) this.pool.succeed(poolName, using.id);
+              if (o.status >= 400) chargeCredential(poolName, using.id, o.upstreamStatus ?? o.status, o.retryAfterMs, o.errorBody);
+              else if (o.status > 0) creditCredential(poolName, using.id);
               if (!path.startsWith("/v1/messages/count_tokens")) {
                 this.providerHealth.observe(route.provider, o.status, o.exhaustion);
                 this.modelHealth.observe(route.provider, route.model, o.modelUnavailable);
               }
               finish(String(o.status), o.bytes, o.note, o.status >= 400, { ...o, ...(searchAttempted ? { upstreamCalled: undefined } : {}) });
             } catch (e) {
-              if (!res.destroyed && !req.aborted) this.pool.penalise(poolName, using.id, 0);
+              if (!res.destroyed && !req.aborted) chargeCredential(poolName, using.id, 0);
               finish("-", 0, `openai error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
               if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: (e as Error).message } }));
               else res.destroy();
@@ -1939,7 +1959,7 @@ export class Proxy {
             const out = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } });
             tag = `ACP-RETIRED ${route.tag}`;
             unwrittenTried.add(triedKey(route));
-            const fallback = resolved && !res.headersSent && !res.destroyed ? this.unwrittenFallback(resolved, route, cfg, "capacity", unwrittenTried) : null;
+            const fallback = resolved && !res.headersSent && !res.destroyed ? this.unwrittenFallback(resolved, route, cfg, "capacity", unwrittenTried, { log, tokens: requestTokens }) : null;
             if (fallback) {
               unwrittenFallbackNote = `ACP retired; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
               log.info(`FAILOVER ${unwrittenFallbackNote}`);
@@ -1991,7 +2011,7 @@ export class Proxy {
               const current = using!;
               const candidate = this.pool.pick(poolName, credentials.filter((c) => !tried.has(c.id)), affinity);
               if (!candidate) return null;
-              this.pool.penalise(poolName, current.id, judgedStatus, retryAfter, body);
+              chargeCredential(poolName, current.id, judgedStatus, retryAfter, body);
               log.info(`RETRY ${poolName}: ${this.credentialLabel(poolName, current, credentials)} answered ${status}, trying ${this.credentialLabel(poolName, candidate, credentials)}`);
               using = candidate;
               recordCredential(poolName, candidate, credentials, true);
@@ -2007,7 +2027,7 @@ export class Proxy {
                 // Not when the refusal is this request's content (agy's give-up notice): that rests
                 // nothing, or a sibling model of this provider on the ladder is skipped untried.
                 if (!o.requestSpecific) {
-                  this.pool.penalise(poolName, "default", o.status, o.retryAfterMs);
+                  chargeCredential(poolName, "default", o.status, o.retryAfterMs);
                   this.providerHealth.observe(route.provider, o.status, o.exhaustion);
                 }
                 const alreadyRetried = unwrittenSeen;
@@ -2018,7 +2038,7 @@ export class Proxy {
                   if (!res.destroyed && !res.writableEnded) res.destroy();
                   return;
                 }
-                const fallback = !alreadyRetried && resolved ? this.unwrittenFallback(resolved, route, cfg, "quota", unwrittenTried) : null;
+                const fallback = !alreadyRetried && resolved ? this.unwrittenFallback(resolved, route, cfg, "quota", unwrittenTried, { log, tokens: requestTokens }) : null;
                 if (fallback) {
                   unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
                   log.info(`FAILOVER ${unwrittenFallbackNote}`);
@@ -2040,7 +2060,7 @@ export class Proxy {
                   return;
                 }
                 const fallback = !alreadyRetried && resolved
-                  ? this.unwrittenFallback(resolved, route, cfg, why, unwrittenTried) : null;
+                  ? this.unwrittenFallback(resolved, route, cfg, why, unwrittenTried, { log, tokens: requestTokens }) : null;
                 if (fallback) {
                   unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
                   log.info(`FAILOVER ${unwrittenFallbackNote}`);
@@ -2056,15 +2076,15 @@ export class Proxy {
               // The answer is charged to the key that actually produced it, which after a retry is a
               // later one than the turn started on.
               if (using) {
-                if (o.status >= 400) this.pool.penalise(poolName, using.id, poolStatus(o.upstreamStatus ?? o.status, o.errorBody ?? ""), o.retryAfterMs, o.errorBody);
-                else if (o.status > 0) this.pool.succeed(poolName, using.id);
+                if (o.status >= 400) chargeCredential(poolName, using.id, poolStatus(o.upstreamStatus ?? o.status, o.errorBody ?? ""), o.retryAfterMs, o.errorBody);
+                else if (o.status > 0) creditCredential(poolName, using.id);
               } else if (provider.auth === "antigravity-acp") {
                 // agy owns its login. A fresh external sign-in can recover without a config edit.
-                if (o.status >= 400) { if (!o.requestSpecific) this.pool.penalise(poolName, "default", o.status === 401 ? 403 : o.status, o.retryAfterMs); }
-                else if (o.status > 0 && !path.startsWith("/v1/messages/count_tokens")) this.pool.succeed(poolName, "default");
+                if (o.status >= 400) { if (!o.requestSpecific) chargeCredential(poolName, "default", o.status === 401 ? 403 : o.status, o.retryAfterMs); }
+                else if (o.status > 0) creditCredential(poolName, "default");
               } else if (o.status !== 0 || !res.destroyed) {
                 // A caller cancelling its stream is not a connection failure on the provider.
-                this.recordOutcome(route.provider, o.status);
+                noteOutcome(route.provider, o.status);
               }
               if (!path.startsWith("/v1/messages/count_tokens")) {
                 this.providerHealth.observe(route.provider, o.status, o.exhaustion);
@@ -2072,8 +2092,8 @@ export class Proxy {
               }
               finish(String(o.status), o.bytes, o.note, o.status >= 400, { ...o, ...(searchAttempted ? { upstreamCalled: undefined } : {}) });
             } catch (e) {
-              if (using) this.pool.penalise(poolName, using.id, 0);
-              else this.recordOutcome(route.provider, 0);
+              if (using) chargeCredential(poolName, using.id, 0);
+              else noteOutcome(route.provider, 0);
               finish("-", 0, `google error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
               if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: (e as Error).message } }));
               else res.destroy();
@@ -2183,7 +2203,7 @@ export class Proxy {
                 this.modelHealth.observe(route.provider, route.model, o.modelUnavailable);
               } else if (!counting && o.status > 0 && o.status !== 400 && !o.requestSpecific) {
                 this.providerHealth.observe(route.provider, o.status, o.exhaustion);
-                this.recordOutcome(route.provider, o.status);
+                noteOutcome(route.provider, o.status);
               }
               if (o.unwritten) {
                 // Not signed in, quota spent, agy missing: nothing ran and nothing was written, so the
@@ -2192,7 +2212,7 @@ export class Proxy {
                 // provider and costs that one fallback nothing, so a ladder walks on past it.
                 unwrittenTried.add(triedKey(route));
                 const fallback = (o.declined || !unwrittenSeen) && resolved && !res.headersSent && !res.destroyed
-                  ? this.unwrittenFallback(resolved, route, cfg, "capacity", unwrittenTried) : null;
+                  ? this.unwrittenFallback(resolved, route, cfg, "capacity", unwrittenTried, { log, tokens: requestTokens }) : null;
                 if (!o.declined) unwrittenSeen = true;
                 if (fallback) {
                   unwrittenFallbackNote = `${o.note}; fallback ${route.provider}/${route.model} → ${fallback.provider}/${fallback.model}`;
@@ -2243,7 +2263,7 @@ export class Proxy {
               }
               finish(String(o.status), o.bytes, o.note, o.status >= 400 || o.status === 0, { ...(o.usage ? { usage: o.usage } : {}), ...(o.stopReason ? { stopReason: o.stopReason } : {}), ...(o.messageId ? { messageId: o.messageId } : {}), ...(o.calls ? { agentCalls: o.calls } : {}), ...(o.context !== undefined ? { context: o.context } : {}) });
             } catch (e) {
-              this.recordOutcome(agyProvider, 0);
+              noteOutcome(agyProvider, 0);
               finish("-", 0, `agy error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
               if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: (e as Error).message } }));
               else res.destroy();
@@ -2269,9 +2289,9 @@ export class Proxy {
             try {
               const o = await handleCommandCode(req, res, path, json as unknown as AnthropicRequest, route.model, route.provider, provider, log, route.kind);
               if (o.status >= 400) {
-                this.pool.penalise(route.provider, "default", o.upstreamStatus ?? o.status, o.retryAfterMs, o.errorBody);
+                chargeCredential(route.provider, "default", o.upstreamStatus ?? o.status, o.retryAfterMs, o.errorBody);
               } else if (o.status > 0) {
-                this.pool.succeed(route.provider, "default");
+                creditCredential(route.provider, "default");
               }
               if (!path.startsWith("/v1/messages/count_tokens")) {
                 this.providerHealth.observe(route.provider, o.status, o.exhaustion);
@@ -2279,7 +2299,7 @@ export class Proxy {
               }
               finish(String(o.status), o.bytes, o.note, o.status >= 400, { ...o, ...(searchAttempted ? { upstreamCalled: undefined } : {}) });
             } catch (error) {
-              if (!res.destroyed && !req.aborted) this.recordOutcome(route.provider, 0);
+              if (!res.destroyed && !req.aborted) noteOutcome(route.provider, 0);
               const out = JSON.stringify({ type: "error", error: { type: "api_error", message: "ClaudeRipple could not prepare the Command Code request." } });
               if (!res.headersSent && !res.destroyed) res.writeHead(502, { "content-type": "application/json" }).end(out);
               else if (!res.destroyed) res.destroy();
@@ -2304,10 +2324,10 @@ export class Proxy {
             tag = `GROK ${route.tag} effort=${routeEffort ?? "-"}`;
             try {
               const o = await this.grok(route.provider, provider).handle(req, res, path, json as unknown as AnthropicRequest, route.model, routeEffort, { kind: route.kind });
-              this.recordOutcome(route.provider, o.status);
+              noteOutcome(route.provider, o.status);
               finish(String(o.status), o.bytes, o.note, o.status >= 400, { ...(o.usage ? { usage: o.usage } : {}), ...(o.stopReason ? { stopReason: o.stopReason } : {}) });
             } catch (e) {
-              this.recordOutcome(route.provider, 0);
+              noteOutcome(route.provider, 0);
               finish("-", 0, `grok error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
               if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "api_error", message: (e as Error).message } }));
               else res.destroy();
@@ -2723,7 +2743,7 @@ export class Proxy {
         if (target.host === cfg.upstream) this.deps.health.failure(e);
         // Nothing reached the provider, so this says nothing about the credential — but it does say
         // the route is unusable for a moment, and a pool with somewhere else to go should use it.
-        if (penalised) this.pool.penalise(penalised.provider, penalised.id, 0);
+        if (penalised) chargeCredential(penalised.provider, penalised.id, 0);
         finish("-", 0, `upstream error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
         if (!res.headersSent) {
           res.writeHead(502, { "content-type": "application/json", connection: "close" });
@@ -2830,9 +2850,9 @@ export class Proxy {
         // A 400 is our own request and is charged to nobody (see `classify`).
         if (penalised) {
           if (status >= 400) {
-            this.pool.penalise(penalised.provider, penalised.id, status, restMs, errBody, scope);
+            chargeCredential(penalised.provider, penalised.id, status, restMs, errBody, scope);
             if (status === 401 && cfg.providers[penalised.provider]?.type === "anthropic") this.claudeAccounts.reject(penalised.id);
-          } else this.pool.succeed(penalised.provider, penalised.id, poolScope);
+          } else creditCredential(penalised.provider, penalised.id, poolScope);
           if (cfg.providers[penalised.provider]?.type === "anthropic") {
             // An answer on the app's own login is what keeps it in the pool; a 401 drops it
             // (issue #123, 2026-11-05). A message answer also states its window usage in the
@@ -3257,7 +3277,7 @@ export class Proxy {
    * When nothing anywhere is usable the primary is kept: the provider gets to refuse the request
    * rather than the router inventing a refusal, and the answer it gives is what updates the pool.
    */
-  private chooseTarget(resolved: Resolved, cfg: Config, log: Logger, ladderKey?: string, why?: { reason?: string }): Resolved {
+  private chooseTarget(resolved: Resolved, cfg: Config, log: Logger, ladderKey?: string, why?: { reason?: string }, tokens?: RequestTokens): Resolved {
     if (!resolved.fallbacks?.length) {
       // The turn runs on the primary, so a remembered fallback is over: re-ticking it later must not
       // pull this worker off a primary that is usable. Only the worker's own ladder turn says so: a
@@ -3272,13 +3292,15 @@ export class Proxy {
     if (sticky) {
       const f = resolved.fallbacks.find(x => x.provider === sticky.provider && x.model === sticky.model &&
         (x.effort ?? resolved.effort) === sticky.effort && !(x.provider === resolved.provider && x.model === resolved.model));
-      if (f && this.targetUsable({ ...f, effort: f.effort ?? resolved.effort }, cfg)) {
+      // A remembered fallback the request no longer fits (the session grew past its window) is not
+      // kept; the skip is logged once, by the selection below.
+      if (f && this.targetUsable({ ...f, effort: f.effort ?? resolved.effort }, cfg) && this.fallbackFits(f, cfg, undefined, tokens)) {
         log.info(`LADDER pick=${resolved.ladderPick} ${resolved.provider}/${resolved.model} → ${f.provider}/${f.model} reason=sticky`);
         if (why) why.reason = "sticky";
         return this.fallbackRoute(resolved, f);
       }
     }
-    const route = this.selectTarget(resolved, cfg, log, why);
+    const route = this.selectTarget(resolved, cfg, log, why, tokens);
     if (resolved.ladderPick && ladderKey) {
       this.ladderSticky.delete(ladderKey);
       if (route !== resolved) {
@@ -3289,7 +3311,7 @@ export class Proxy {
     return route;
   }
 
-  private selectTarget(resolved: Resolved, cfg: Config, log: Logger, why?: { reason?: string }): Resolved {
+  private selectTarget(resolved: Resolved, cfg: Config, log: Logger, why?: { reason?: string }, tokens?: RequestTokens): Resolved {
     const reason = this.unavailableReason(resolved);
     // A ladder worker is not held on a primary just because nothing has been declared exhausted: an
     // API key that every credential of is cooling after a 429 would stall it. `targetUsable` below
@@ -3298,11 +3320,29 @@ export class Proxy {
     for (const f of resolved.fallbacks ?? []) {
       if (f.provider === resolved.provider && f.model === resolved.model) continue;
       if (!this.targetUsable({ ...f, effort: f.effort ?? resolved.effort }, cfg)) continue;
+      if (!this.fallbackFits(f, cfg, log, tokens)) continue;
       log.info(`${resolved.ladderPick ? `LADDER pick=${resolved.ladderPick}` : "FAILOVER"} ${resolved.provider}/${resolved.model} → ${f.provider}/${f.model} reason=${reason ?? "provider_unusable"}`);
       if (why) why.reason = reason ?? "provider_unusable";
       return this.fallbackRoute(resolved, f);
     }
     return resolved;
+  }
+
+  /**
+   * Whether a fallback can take this request: false only when the window of that provider's model
+   * is known and the request's estimated input is larger (issue #207, 2026-12-18: a 65536-token
+   * gateway model took a ~200k-token session and answered 413). An unknown window, or a request
+   * that cannot be estimated, fits. The estimate is asked only after a window is known, so a route
+   * without a known window pays nothing. One line per skip when `log` is given.
+   */
+  private fallbackFits(f: { provider: string; model: string }, cfg: Config, log: Logger | undefined, tokens: RequestTokens | undefined): boolean {
+    if (!tokens) return true;
+    const window = targetModelWindow(cfg, f.provider, f.model);
+    if (window === undefined) return true;
+    const estimate = tokens();
+    if (estimate === undefined || estimate <= window) return true;
+    log?.info(`FAILOVER skip ${f.provider}/${f.model}: request ~${estimate} tokens > window ${window}`);
+    return false;
   }
 
   private fallbackRoute(resolved: Resolved, f: NonNullable<Resolved["fallbacks"]>[number]): Resolved {
@@ -3323,11 +3363,12 @@ export class Proxy {
   }
 
   /** Only configured route fallbacks, not another account or an invented provider. */
-  private unwrittenFallback(resolved: Resolved, attempted: Resolved, cfg: Config, why: "prompt" | "capacity" | "quota", tried?: ReadonlySet<string>): Resolved | null {
+  private unwrittenFallback(resolved: Resolved, attempted: Resolved, cfg: Config, why: "prompt" | "capacity" | "quota", tried?: ReadonlySet<string>, fit?: { log: Logger; tokens: RequestTokens }): Resolved | null {
     for (const f of resolved.fallbacks ?? []) {
       if (f.provider === attempted.provider && f.model === attempted.model) continue;
       if (tried?.has(`${f.provider}\0${f.model}`)) continue;
       if (!this.targetUsable({ ...f, effort: f.effort ?? resolved.effort }, cfg)) continue;
+      if (fit && !this.fallbackFits(f, cfg, fit.log, fit.tokens)) continue;
       return {
         provider: f.provider, model: f.model, effort: f.effort ?? resolved.effort,
         ...(f.accountPin ? { accountPin: f.accountPin } : {}),

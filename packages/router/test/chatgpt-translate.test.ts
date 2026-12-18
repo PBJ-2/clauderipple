@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { StreamMapper, conversationId, conversationKey, estimateTokens, formatSse, normalizeSchema, toResponsesRequest, toolNameForResponses, toolNameRestoreMap, type AnthropicRequest } from "../src/providers/chatgpt/translate.ts";
+import { StreamMapper, conversationId, conversationKey, estimateInputTokens, estimateTokens, formatSse, normalizeSchema, toResponsesRequest, toolNameForResponses, toolNameRestoreMap, type AnthropicRequest } from "../src/providers/chatgpt/translate.ts";
 import { SseParser } from "../src/providers/chatgpt/sse.ts";
 import { encodeEnvelope } from "../src/reasoning.ts";
 
@@ -572,4 +572,24 @@ test("schema literals under const, enum, default and examples are not scrubbed",
   const out = normalizeSchema(schema) as { properties: { value: Record<string, unknown> } };
   assert.deepEqual(out.properties.value, { const: data, enum: [data], default: data, examples: [data] });
   assert.deepEqual(schema, before);
+});
+
+test("#207: the fit estimate counts an image as about 1,600 tokens, not as its base64 text", () => {
+  const screenshot = "A".repeat(2_000_000);
+  const req: AnthropicRequest = {
+    model: "claude-opus-4-8",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "what is on screen?" }, { type: "image", source: { type: "base64", media_type: "image/png", data: screenshot } }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: "/a.png" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: screenshot } }] }] },
+    ],
+  } as unknown as AnthropicRequest;
+  const estimate = estimateInputTokens(req);
+  assert.ok(estimate >= 3200 && estimate < 4000, `two images and a little text, got ${estimate}`);
+  assert.ok(estimateTokens(req) > 1_000_000, "the plain estimate still reads the base64 as text");
+  const reasoning = { model: "m", messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [{ type: "thinking", thinking: "t".repeat(200_000), signature: "s".repeat(4000) }, { type: "redacted_thinking", data: "r".repeat(40_000) }, { type: "text", text: "ok" }] }] } as unknown as AnthropicRequest;
+  assert.ok(estimateInputTokens(reasoning) < 100, "earlier reasoning counts nothing");
+  const toolInput = { model: "m", messages: [{ role: "assistant", content: [{ type: "tool_use", id: "t", name: "mcp__x", input: { type: "thinking", body: "b".repeat(40_000) } }] }] } as unknown as AnthropicRequest;
+  assert.ok(estimateInputTokens(toolInput) > 10_000, "a tool input shaped like a reasoning block is still counted");
+  assert.equal(estimateInputTokens({ model: "m", messages: [{ role: "user", content: "x".repeat(4000) }] } as AnthropicRequest), estimateTokens({ model: "m", messages: [{ role: "user", content: "x".repeat(4000) }] } as AnthropicRequest));
 });

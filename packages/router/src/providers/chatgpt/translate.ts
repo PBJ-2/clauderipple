@@ -527,6 +527,38 @@ export function estimateTokens(req: AnthropicRequest): number {
   return Math.ceil(text.length / 4);
 }
 
+/** What one image costs at most once the provider has resized it (Anthropic's vision guide: about 1,600 tokens). */
+const IMAGE_TOKENS = 1600;
+
+/**
+ * Estimated input of a request for judging whether a fallback's window holds it (issue #207).
+ * `estimateTokens` reads a base64 image as text, so one screenshot counts as hundreds of thousands of
+ * tokens and would keep every fallback from a short session; here each image counts as
+ * `IMAGE_TOKENS`, and reasoning blocks count nothing. Text stays at four characters a token, which undercounts CJK text: a misjudged
+ * request is then sent as before, and only a known-too-large one is held back.
+ */
+export function estimateInputTokens(req: AnthropicRequest): number {
+  let images = 0;
+  // Reasoning blocks of earlier turns are not part of the input a provider counts (Anthropic drops
+  // them from the window; another provider's are removed before a native fallback sees them), so
+  // they would only hold back a fallback the request fits. Only a message's own content blocks are
+  // dropped: a tool's input may be any object, and it is sent.
+  const messages = req.messages.map((m) => Array.isArray(m.content)
+    ? { ...m, content: (m.content as { type?: unknown }[]).filter((b) => b.type !== "thinking" && b.type !== "redacted_thinking") }
+    : m);
+  const text = JSON.stringify({ s: req.system ?? "", m: messages, t: req.tools ?? [] }, (_key, value: unknown) => {
+    if (value && typeof value === "object") {
+      const v = value as { type?: unknown; media_type?: unknown; data?: unknown };
+      if (v.type === "base64" && typeof v.data === "string" && typeof v.media_type === "string" && v.media_type.startsWith("image/")) {
+        images++;
+        return { type: "base64", media_type: v.media_type };
+      }
+    }
+    return value;
+  });
+  return Math.ceil(text.length / 4) + images * IMAGE_TOKENS;
+}
+
 // ---- Responses stream → Anthropic stream -------------------------------------------
 
 export type AnthropicUsage = {

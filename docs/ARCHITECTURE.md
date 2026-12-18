@@ -1731,6 +1731,33 @@ tight, and nothing at 100 or more.
     that the turn is committed, because replacing a half-sent stream splices two answers together.
     A credential is tried at most once per turn, and a failure that is the request's own fault is
     not retried at all, so a bad body cannot walk the whole pool.
+  - **A count_tokens request never charges or credits the pool, and a failover never lands on a
+    fallback too small for the request (2026-12-18, issue #207).** Measured: a route
+    `claude-fable-5-2` → one signed-in Claude account, `fallbacks` a gateway model declaring
+    `contextWindow: 65536`. A burst of `POST /v1/messages/count_tokens` had one request fail to
+    connect (ETIMEDOUT); the passthrough charged it to the account as a connect failure (the ten-second
+    rest above), the next real turn found no usable account, took the fallback
+    (`FAILOVER … reason=provider_unusable`), and the gateway answered 413 "Request too large" to a
+    session several times its window. Anthropic rate-limits token counting apart from message
+    creation, so a counting request says nothing about whether the account can answer a turn.
+    Rule 1: every pool charge and credit a request makes (`penalise`, `succeed`, `recordOutcome`, on
+    the native, anthropic-compatible, openai, google, command-code, grok and agy paths) goes through
+    three guards in `Proxy.handle` (`chargeCredential`, `creditCredential`, `noteOutcome`) that do
+    nothing for `/v1/messages/count_tokens`, as `providerHealth.observe` already skipped it. A real
+    `/v1/messages` connect failure still rests the account exactly as above. The Claude account
+    bookkeeping that is not the pool (`claudeAccounts.reject`/`noteAnswer` on a 401) is unchanged.
+    Rule 2: `selectTarget`, the ladder-sticky branch of `chooseTarget` and `unwrittenFallback` skip a
+    fallback whose window is known (`targetModelWindow` in `picker.ts`: the operator's picker window
+    for that provider's model, else the ChatGPT live catalogue, else that provider's declared
+    `models[].contextWindow`, looked up by the fallback's own provider, never by model id alone) and
+    smaller than the request's estimated input (`estimateInputTokens`, characters / 4 over system,
+    messages and tools with each base64 image counted as 1,600 tokens instead of its text — read as
+    text, one screenshot is hundreds of thousands of "tokens" and would hold every fallback back from
+    a short session; computed once per request and only when a fallback with a known window is
+    judged). An unknown window is not a reason to skip. When no fallback fits the primary is kept,
+    as with nothing usable (above). Each skip logs `FAILOVER skip <provider>/<model>: request ~N
+    tokens > window W`. Not done: retrying the primary after a fallback's 413. Tests:
+    `proxy-failover.test.ts` (`#207`), the count_tokens and skip cases confirmed red first.
   - Covered by `test/proxy-failover.test.ts`, which drives a real proxy rather than the state
     machine: rotation, the exhausted-pool header, the cancelled turn, failover, the ingress-only
     refusal, the same-turn retry, its stopping condition, and a 400 not being retried. Three were

@@ -129,3 +129,22 @@ test("a routed model's effort menu is narrowed to the levels it takes, with high
   assert.equal(by["claude-opus-5-5"]!.thinking?.effort_options.length, 5, "the Claude entry itself is untouched");
   assert.equal(by["claude-opus-5-5"]!.thinking?.effort_options.find((o) => o.id === "xhigh")?.recommended, true);
 });
+
+test("#207: targetModelWindow takes the exact dated revision and a bare picker window only for the model it names", async () => {
+  const { DEFAULTS } = await import("../src/config.ts");
+  const { targetModelWindow } = await import("../src/picker.ts");
+  const cfg = {
+    ...structuredClone(DEFAULTS),
+    providers: {
+      gateway: { type: "openai-compatible", url: "https://example.test", models: [
+        { id: "m-20250901", contextWindow: 32000 }, { id: "m-20251001", contextWindow: 128000 },
+        { id: "wide", contextWindow: 128000 }, { id: "small", contextWindow: 40000 },
+      ] },
+    },
+    routes: { wide: { provider: "gateway", model: "small" } },
+    cli: { autoCompactWindow: 400000, extraModels: [{ model: "wide", name: "Wide", contextWindow: 40000 }] },
+  } as unknown as import("../src/config.ts").Config;
+  assert.equal(targetModelWindow(cfg, "gateway", "m-20251001"), 128000, "the exact revision, not the first undated match");
+  assert.equal(targetModelWindow(cfg, "gateway", "m-20250901"), 32000);
+  assert.equal(targetModelWindow(cfg, "gateway", "wide"), 128000, "the bare picker entry routes to `small`, so it does not speak for `wide`");
+});

@@ -1615,3 +1615,144 @@ test("no capacity on the fallback too: one fallback only, then the clear 529", a
     assert.deepEqual(r.states(), ["ready"]);
   } finally { restore(); await r.stop(); }
 });
+
+// ---- Issue #207: a count_tokens request is not a turn, and a fallback must hold the request ---------
+//
+// Measured 2026-12-18: one /v1/messages/count_tokens of a burst failed to connect (ETIMEDOUT), the
+// passthrough charged it to the pool's only account (a 10 s transient rest), the next real turn found
+// no usable account and failed over to a gateway model whose window is 65536 tokens, and the session —
+// far larger — came back "Request too large".
+
+/** An upstream that drops the connection of every request `drop` names, and answers the rest. */
+async function dropping(drop: (url: string) => boolean): Promise<Upstream & { urls: string[] }> {
+  const urls: string[] = [];
+  const seen: Seen[] = [];
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      urls.push(req.url ?? "");
+      seen.push({ key: req.headers["x-api-key"] as string | undefined, auth: req.headers.authorization as string | undefined });
+      if (drop(req.url ?? "")) { req.socket.destroy(); return; }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "m", type: "message", role: "assistant", model: "x", content: [], usage: {} }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  return { port: (server.address() as net.AddressInfo).port, seen, urls, close: () => new Promise<void>((r) => { server.close(() => r()); server.closeAllConnections(); }) };
+}
+
+/** One request the way Claude Code makes it: through the CONNECT tunnel, on `pathname`. The status, 0 when nothing came back. */
+async function viaProxy(r: Rig, pathname: string, payload: Record<string, unknown>): Promise<number> {
+  const sock = net.connect(r.config.listen.port, "127.0.0.1");
+  await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
+  sock.write("CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n");
+  await new Promise<void>((resolve) => sock.once("data", () => resolve()));
+  const secure = tls.connect({ socket: sock, servername: "api.anthropic.com", ca: fs.readFileSync(path.join(r.home, "ca.pem")) });
+  await new Promise<void>((resolve) => secure.once("secureConnect", () => resolve()));
+  const body = JSON.stringify(payload);
+  secure.write(`POST ${pathname} HTTP/1.1\r\nHost: api.anthropic.com\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  const head = await wholeResponse(secure);
+  secure.destroy();
+  return Number(/^HTTP\/1\.1 (\d{3})/.exec(head.toString("latin1"))?.[1] ?? 0);
+}
+
+const countBody = { model: "claude-opus-4-8", messages: [{ role: "user", content: "hi" }] };
+const gateway = (port: number, models: { id: string; contextWindow?: number }[]): Provider =>
+  ({ type: "openai-compatible", url: `http://127.0.0.1:${port}/v1`, headers: { authorization: "Bearer gateway-key" }, models }) as Provider;
+const oneAccount = (port: number): Provider => ({ type: "anthropic-compatible", url: `http://127.0.0.1:${port}`, headers: { "x-api-key": "only-key" } }) as Provider;
+
+test("#207: a count_tokens request whose connection fails does not rest the only account, so the next turn stays on the primary", async () => {
+  const primary = await dropping((url) => url.startsWith("/v1/messages/count_tokens"));
+  const backup = await upstream(() => chatAnswer);
+  const r = await rig(
+    { claude: oneAccount(primary.port), gateway: gateway(backup.port, [{ id: "code-model", contextWindow: 65536 }]) },
+    { "claude-opus-4-8": { provider: "claude", model: "m", fallbacks: [{ provider: "gateway", model: "code-model" }] } },
+  );
+  try {
+    for (let i = 0; i < 3; i++) assert.equal(await viaProxy(r, "/v1/messages/count_tokens", countBody), 502, "the counting request itself fails as before");
+    assert.equal(await r.send(), 200);
+    assert.equal(backup.seen.length, 0, "the turn did not fail over");
+    assert.deepEqual(primary.urls.filter((u) => !u.startsWith("/v1/messages/count_tokens")).length, 1, "the turn reached the primary");
+    assert.doesNotMatch(await r.logs(), /FAILOVER/);
+  } finally { await r.stop(); await primary.close(); await backup.close(); }
+});
+
+test("#207: a /v1/messages connection failure still rests the account and the next turn fails over", async () => {
+  const primary = await dropping((url) => !url.startsWith("/v1/messages/count_tokens"));
+  const backup = await upstream(() => chatAnswer);
+  const r = await rig(
+    { claude: oneAccount(primary.port), gateway: gateway(backup.port, [{ id: "code-model", contextWindow: 65536 }]) },
+    { "claude-opus-4-8": { provider: "claude", model: "m", fallbacks: [{ provider: "gateway", model: "code-model" }] } },
+  );
+  try {
+    assert.equal(await r.send(), 502, "the turn that meets the failure fails as before");
+    assert.equal(await r.send(), 200, "the next one is served by the fallback");
+    assert.equal(backup.seen.length, 1);
+    assert.match(await r.logs(), /FAILOVER claude\/m → gateway\/code-model reason=provider_unusable/);
+  } finally { await r.stop(); await primary.close(); await backup.close(); }
+});
+
+/** A primary that is rate limited for minutes, so every turn has to look at the fallbacks. */
+async function limitedPrimary(): Promise<Upstream> {
+  return upstream(() => ({ status: 429, headers: { "retry-after": "300" }, body: "{}" }));
+}
+const bigPrompt = "context ".repeat(2500); // about 5000 estimated tokens
+
+test("#207: a fallback whose known window is smaller than the request is skipped and the primary is kept", async () => {
+  const primary = await limitedPrimary();
+  const backup = await upstream(() => chatAnswer);
+  const r = await rig(
+    { claude: oneAccount(primary.port), gateway: gateway(backup.port, [{ id: "code-model", contextWindow: 2000 }]) },
+    { "claude-opus-4-8": { provider: "claude", model: "m", fallbacks: [{ provider: "gateway", model: "code-model" }] } },
+  );
+  try {
+    assert.equal(await r.send({ prompt: "hi" }), 429, "the first turn finds the limit");
+    assert.equal(await r.send({ prompt: bigPrompt }), 429, "kept on the primary, which answers for itself");
+    assert.equal(primary.seen.length, 2);
+    assert.equal(backup.seen.length, 0, "the gateway was never asked");
+    const logs = await r.logs();
+    assert.match(logs, /FAILOVER skip gateway\/code-model: request ~\d+ tokens > window 2000/);
+    assert.doesNotMatch(logs, /FAILOVER claude\/m → gateway/);
+    assert.equal(await r.send({ prompt: "hi" }), 200, "a request that fits still takes the fallback");
+    assert.equal(backup.seen.length, 1);
+    assert.match(await r.logs(), /FAILOVER claude\/m → gateway\/code-model/);
+  } finally { await r.stop(); await primary.close(); await backup.close(); }
+});
+
+test("#207: of two fallbacks the first too small and the second large enough, the second takes the turn", async () => {
+  const primary = await limitedPrimary();
+  const small = await upstream(() => chatAnswer);
+  const large = await upstream(() => chatAnswer);
+  // Both declare the same model id: each fallback is judged by its own provider's window.
+  const r = await rig(
+    {
+      claude: oneAccount(primary.port),
+      small: gateway(small.port, [{ id: "shared-model", contextWindow: 2000 }]),
+      large: gateway(large.port, [{ id: "shared-model", contextWindow: 200000 }]),
+    },
+    { "claude-opus-4-8": { provider: "claude", model: "m", fallbacks: [{ provider: "small", model: "shared-model" }, { provider: "large", model: "shared-model" }] } },
+  );
+  try {
+    assert.equal(await r.send({ prompt: "hi" }), 429);
+    assert.equal(await r.send({ prompt: bigPrompt }), 200);
+    assert.equal(small.seen.length, 0);
+    assert.equal(large.seen.length, 1);
+    const logs = await r.logs();
+    assert.match(logs, /FAILOVER skip small\/shared-model: request ~\d+ tokens > window 2000/);
+    assert.match(logs, /FAILOVER claude\/m → large\/shared-model/);
+  } finally { await r.stop(); await primary.close(); await small.close(); await large.close(); }
+});
+
+test("#207: a fallback with no known window is never skipped", async () => {
+  const primary = await limitedPrimary();
+  const backup = await upstream(() => chatAnswer);
+  const r = await rig(
+    { claude: oneAccount(primary.port), gateway: gateway(backup.port, [{ id: "code-model" }]) },
+    { "claude-opus-4-8": { provider: "claude", model: "m", fallbacks: [{ provider: "gateway", model: "code-model" }] } },
+  );
+  try {
+    assert.equal(await r.send({ prompt: "hi" }), 429);
+    assert.equal(await r.send({ prompt: bigPrompt }), 200);
+    assert.doesNotMatch(await r.logs(), /FAILOVER skip/);
+  } finally { await r.stop(); await primary.close(); await backup.close(); }
+});
