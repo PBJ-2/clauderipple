@@ -22,7 +22,7 @@ import { APP_VIEW, LEGACY_LAST_SEQ, ATTACHMENT_CAP, ATTACHMENT_COUNT, INLINE_CAP
 import { artifactOf } from "./artifact.ts";
 import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
-import { appRowSummary, DesktopSidebar, PHONE_GROUP, type SidebarOptions } from "./sidebar.ts";
+import { appRowSummary, awaitsAppRow, DesktopSidebar, PHONE_GROUP, type SidebarOptions } from "./sidebar.ts";
 import type { AppAuthority, AppSessionDirectory } from "./app-session-directory.ts";
 import { BridgeAuthError, BridgeClient, bridgeCreateNotCreated, bridgeWriteUnknown, CLI_NOT_LOGGED_IN, CodedError, DESKTOP_HANDOFF_LOGIN, DESKTOP_BLOCKED, DESKTOP_BUSY, DESKTOP_BUSY_NOW, DESKTOP_MOD_OFFLINE, DESKTOP_MOD_OFFLINE_SEND, DESKTOP_WAITING, DesktopBlockedError, DesktopBusyError, isLoginRefusal, object, permissionSuppression, SettingsBlockedError, slashCommands, type BridgeFrame } from "./bridge-client.ts";
 import { APPROVAL_LOCAL_REASON, APPROVAL_WAIT_MS, Approvals, type ApprovalAnswer, type ApprovalState } from "./mod-approval.ts";
@@ -1084,7 +1084,7 @@ export class Sessions {
     // Each session as it was before the app's files were joined in: an app view takes its title and the host's own
     // archive flag from here, not from the files (APP_VIEW below).
     const unjoined = new Map(sessions.map(s => [s.id, s]));
-    const listed = this.sidebar?.join(sessions, id => this.sidebarCliId(this.records.get(id)?.sdkSessionId ?? id, movedFrom), id => !!this.records.get(id)?.environmentBridgeId || !!this.records.get(id)?.desktopLaunch, new Set(this.moved.keys()),
+    const listed = this.sidebar?.join(sessions, id => this.sidebarCliId(this.records.get(id)?.sdkSessionId ?? id, movedFrom), id => this.awaitsAppRow(id), new Set(this.moved.keys()),
       id => { const r = this.records.get(id); return !!r && this.followsApp(r); }) ?? sessions;
     // A session the list no longer holds keeps no read record (this map must not outgrow the list).
     const present = new Set(listed.map(s => s.id));
@@ -1149,7 +1149,8 @@ export class Sessions {
       const fromRow = waiting(appRowSummary({ ...joined, title: unjoinedRow?.title ?? s.title, ...(unjoinedRow?.archived ? { archived: true } : {}) }, app));
       // A routine's run has no group in list_sessions (null, measured live 2026-12-08: 48 sessions the app shows under
       // Routines), so the files' Routines placement stands where the row says ungrouped.
-      const shown = s.group === "sidebar:routines" && fromRow.group === "sidebar:ungrouped" ? { ...fromRow, group: s.group } : fromRow;
+      // The Routines section names its one row by the scheduled task, not the run (sidebar.ts routine_run): the files' title stands.
+      const shown = s.group === "sidebar:routines" ? { ...fromRow, group: s.group, title: s.title } : fromRow;
       // The phone's read is weighed against the row's own last activity: the files' date can trail it, and a dot for
       // activity after the read must show.
       const view = follow(shown.unread && readAt >= (app.row.activityAt ?? shown.updatedAt) ? { ...shown, unread: false } : shown);
@@ -1185,6 +1186,17 @@ export class Sessions {
       for (const id of this.retired) if (entry.host.has(this.followed(id))) entry.host.add(id);
     }
     return [...entries].map(([app, entry]) => ({ app, cli: [...entry.cli], host: [...entry.host] }));
+  }
+
+  /**
+   * Whether a record the Claude app is starting (an environment start, a desktop-first create) may be listed before any
+   * row of the app's names it: until the app names its conversation, and for APP_ROW_WAIT_MS after it began. A record
+   * whose app session was deleted later is no longer listed as one the app is about to show (S3 list parity: one had
+   * stood in the list for 52 days).
+   */
+  private awaitsAppRow(id: string): boolean {
+    const r = this.records.get(id);
+    return !!r && awaitsAppRow({ starting: !!r.environmentBridgeId || !!r.desktopLaunch, named: !!r.sdkSessionId, createdAt: r.createdAt }, this.now());
   }
 
   groups(): string[] | undefined {

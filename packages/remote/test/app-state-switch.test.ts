@@ -368,7 +368,7 @@ test("both projections come from one list pass: the app's unread set is read onc
   let reads = 0;
   const read = SidebarStorage.prototype.read;
   t.after(() => { SidebarStorage.prototype.read = read; });
-  SidebarStorage.prototype.read = function (this: SidebarStorage, ...args: Parameters<SidebarStorage["read"]>) { reads++; return read.apply(this, args); };
+  SidebarStorage.prototype.read = function (this: SidebarStorage, ...args: Parameters<SidebarStorage["read"]>) { if (args[0] === "epitaxy-unread-v1") reads++; return read.apply(this, args); };
   r.clock.now += 3_001;
   const list = f.sessions.list();
   assert.equal(reads, 1);
