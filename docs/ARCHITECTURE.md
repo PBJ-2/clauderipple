@@ -47,13 +47,23 @@ supported ladder. A saved effort level overrides the app's choice.
 (measured: `403 Request not allowed` direct, `401 x-api-key header is required` through the
 local proxy, same machine) the router's own connection has to leave through a proxy. `upstream-proxy.ts`
 decides it: the saved `upstreamProxy`, else (only with `CLAUDERIPPLE_PROXY_FROM_ENV=1`) the process's
-`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`, else direct; a failure to reach the proxy itself
-(`isProxyConnectError`) is not counted by `UpstreamHealth`, whose connectivity check goes round the
-proxy and would otherwise exit a router whose network is fine; only `http://` and `https://` proxies (Node's `proxyEnv` agent option, Node ≥ 24.5; `validate()` refuses an `upstreamProxy` on an older Node, which would ignore it); a
+`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`, else direct, handed to Node normalised (`proxyHref`: Node
+silently ignores a value not starting with a lower-case `http://`/`https://`). A failed attempt that went
+through the proxy is never counted by `UpstreamHealth`, whose connectivity check goes round the proxy and
+would otherwise exit a router whose network is fine: whether it did is asked of the agent the attempt was
+made on, with Node's NO_PROXY rule (`dialedProxy`), not inferred from the error (an unresolvable proxy
+host, an AggregateError, a refused tunnel carry no proxy port) nor from the setting as it reads later. A
+direct attempt counts as before. Tunnel setup through the proxy is bounded (20 s, Node's request
+`timeout`, which past the tunnel is only an unhandled idle event). Proxy URLs are stripped of
+user:password (`redactUrlCredentials`) wherever an error or a CLI answer is logged or returned, since
+Node's `ERR_PROXY_TUNNEL` message quotes the proxy URL whole; only `http://` and `https://` proxies (Node's `proxyEnv` agent option, Node ≥ 24.5; `validate()` refuses an `upstreamProxy` on an older Node, which would ignore it); a
 proxy that is one of the router's own listeners is ignored so upstream traffic cannot loop;
 loopback and `NO_PROXY` always bypass. It applies to the upstream agent and `Proxy.agentFor`
-only. Providers that call the global `fetch` (ChatGPT) and the OpenAI ingress's own agents do
-not use it. A launchd/systemd router has no shell environment, so the saved setting is the
+only: native Anthropic turns and Anthropic-compatible providers. Providers that call the global
+`fetch` (OpenAI-compatible, Google API key, Grok, ChatGPT) and the OpenAI ingress's own agents do
+not use it. The dashboard's provider test and model measurement use the transport of the provider's
+live turns (`fetchVia` only for Anthropic-shaped ones), so a test cannot pass on a path the turns
+do not take. A launchd/systemd router has no shell environment, so the saved setting is the
 reliable route. Tests: `upstream-proxy.test.ts`.
 
 A 403 on the CLI bootstrap is read ahead of the forward (its meaning is in its body); the

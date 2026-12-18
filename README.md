@@ -171,7 +171,7 @@ Say so in `config.json` (`clauderipple config` prints its path) and restart:
 { "upstreamProxy": "http://127.0.0.1:7890" }
 ```
 
-The router then reaches `api.anthropic.com`, and the providers it connects to itself, through
+The router then reaches `api.anthropic.com` and Anthropic-compatible providers through
 that `http://` or `https://` proxy; loopback and your `NO_PROXY` entries are never proxied. Without
 the setting the connection is direct: the `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` of the router's
 process are read only when it is started with `CLAUDERIPPLE_PROXY_FROM_ENV=1` (a closed proxy program
@@ -179,7 +179,8 @@ would otherwise take every upstream connection down with it). A router started b
 does not inherit your shell's variables anyway, so write the setting in the file.
 A proxy that points at the router itself is ignored, and a `socks5://` one is not supported.
 `upstreamProxy` needs Node 24.5 or newer: on an older Node the config is refused, since that Node would ignore the proxy and connect directly.
-Providers that call `fetch` directly (ChatGPT, for one) and the OpenAI ingress do not use it.
+OpenAI-compatible, Google, Grok and ChatGPT providers and the OpenAI ingress connect directly and do not use it.
+A provider's connection test and model measurement go the same way its turns do, so a passing test means the real path works.
 A network that answers `403 Request not allowed` to a direct connection is the usual reason.
 
 ### Will my Claude account get banned? Is this against Anthropic's terms?
