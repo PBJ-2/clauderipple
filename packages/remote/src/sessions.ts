@@ -1938,7 +1938,7 @@ export class Sessions {
     const s = this.list().find(x => x.id === id);
     if (!s) throw new Error("no such session");
     if (s.pending > 0 || this.approvals.active(id).length > 0 || this.opts.permissions.pending(id).length > 0 || s.state === "waiting" && s.attention?.reason === "permission") {
-      throw new CodedError("live_request", "답을 기다리는 요청이 있어 완료로 표시할 수 없습니다. 먼저 요청에 답해 주세요.");
+      throw new CodedError("live_request", "응답 대기 중인 요청이 있어 완료로 표시할 수 없습니다. 먼저 요청에 응답해 주세요.");
     }
     const view = s[APP_VIEW];
     const at = Math.max(this.now(), s.updatedAt, view?.updatedAt ?? 0);
