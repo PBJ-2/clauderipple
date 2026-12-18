@@ -1,0 +1,239 @@
+// A big Claude app transcript opened for the first time: the host's loop must stay free while it is read
+// (2026-12-18: a synchronous import held it 1.5 s for 109 MB and 4.7 s for 977 MB, stalling relay pings and
+// other phones). The phone gets a preview of the end at once and the whole conversation once it is read.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DesktopSessions, SYNC_IMPORT_MAX } from "../src/desktop.ts";
+import { summarize } from "../src/sessions.ts";
+import { EventLog } from "../src/eventlog.ts";
+import type { SessionEvent } from "../src/protocol.ts";
+
+const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+const filler = "lorem ipsum dolor sit amet ".repeat(40);
+
+/** A transcript of about `mb` MB: prompts, answers with a tool call, and the call's result, one round per second. */
+function transcript(file: string, mb: number, from = 0): number {
+  const fd = fs.openSync(file, from ? "a" : "w");
+  let bytes = 0, i = from;
+  const t0 = Date.parse("2026-12-01T00:00:00Z");
+  while (bytes < mb * 1024 * 1024) {
+    const timestamp = new Date(t0 + i * 1000).toISOString();
+    const lines = [];
+    if (i % 10 === 0) lines.push({ type: "user", uuid: `u-${i}`, cwd: "/synthetic/project", timestamp, message: { role: "user", content: `prompt ${i}` } });
+    lines.push({ type: "assistant", uuid: `a-${i}`, timestamp, message: { id: `m-${i}`, model: "test-model", role: "assistant", content: [{ type: "text", text: `answer ${i} ${filler}` }, { type: "tool_use", id: `t-${i}`, name: "Read", input: { file_path: `/synthetic/project/f${i}.ts` } }], stop_reason: "tool_use" } });
+    lines.push({ type: "user", uuid: `r-${i}`, timestamp, message: { role: "user", content: [{ type: "tool_result", tool_use_id: `t-${i}`, content: filler.repeat(3) }] } });
+    const text = lines.map(line => JSON.stringify(line)).join("\n") + "\n";
+    fs.writeSync(fd, text);
+    bytes += Buffer.byteLength(text);
+    i++;
+  }
+  fs.closeSync(fd);
+  return i;
+}
+
+function fixture(t: import("node:test").TestContext, mb: number) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cold-import-"));
+  const projects = path.join(root, "projects");
+  const project = path.join(projects, "project");
+  fs.mkdirSync(project, { recursive: true });
+  const file = path.join(project, `${id}.jsonl`);
+  const rounds = transcript(file, mb);
+  const imported: string[] = [];
+  const desktop = new DesktopSessions({ projects, summarize, excluded: () => new Set(), processes: () => "", onImported: session => imported.push(session) });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  return { root, projects, file, rounds, desktop, imported };
+}
+
+/** The longest gap between ticks of a 5 ms timer while `run` goes on. */
+async function loopGaps<T>(run: () => Promise<T>): Promise<{ worst: number; ticks: number; value: T }> {
+  let last = performance.now(), worst = 0, ticks = 0;
+  const timer = setInterval(() => { const now = performance.now(); worst = Math.max(worst, now - last); last = now; ticks++; }, 5);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    last = performance.now();
+    const value = await run();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return { worst, ticks, value };
+  } finally { clearInterval(timer); }
+}
+
+/** How long a synchronous import of the same transcript holds the loop (another reader): the bound a gap is judged by,
+ * so a loaded machine, which slows both, does not fail the comparison. */
+function syncImportMs(projects: string, root: string): number {
+  const reference = new DesktopSessions({ projects, summarize, excluded: () => new Set(), processes: () => "" });
+  try {
+    const started = performance.now();
+    reference.importInto(id, path.join(root, `reference-${Math.random().toString(36).slice(2)}`), Date.now).close();
+    return performance.now() - started;
+  } finally { reference.close(); }
+}
+
+function all(log: EventLog): SessionEvent[] {
+  const events: SessionEvent[] = [];
+  for (let cursor = 0; ;) {
+    const page = log.readAfter(cursor);
+    events.push(...page.events);
+    if (!page.events.length) return events;
+    cursor = page.events.at(-1)!.seq;
+    if (!page.more) return events;
+  }
+}
+
+/** What a phone compares: the events without the epoch-bound parts (times are the transcript's, so they agree). */
+const shape = (events: SessionEvent[]) => events.map(event => JSON.stringify(event));
+
+test("a big transcript opens with a preview of its end and is read whole in the background, the loop never held long", { timeout: 60_000 }, async t => {
+  const f = fixture(t, 30);
+  assert.ok(fs.statSync(f.file).size > SYNC_IMPORT_MAX);
+  // What a synchronous import of the same transcript gives (another reader, same file).
+  const reference = new DesktopSessions({ projects: f.projects, summarize, excluded: () => new Set(), processes: () => "" });
+  t.after(() => reference.close());
+  const syncStarted = performance.now();
+  const expected = all(reference.importInto(id, path.join(f.root, "reference-log"), Date.now));
+  const syncMs = performance.now() - syncStarted;
+
+  const { worst, value: { preview, openMs, full } } = await loopGaps(async () => {
+    const started = performance.now();
+    const preview = f.desktop.log(id);
+    const openMs = performance.now() - started;
+    const previewEvents = all(preview);
+    assert.equal(f.desktop.previewing(id), true);
+    assert.equal(f.desktop.importReady(id), false);
+    // The list reads the session's background tasks: a first scan of a big transcript runs in slices too.
+    f.desktop.list();
+    await f.desktop.whenImported(id);
+    return { preview: { epoch: preview.epoch, events: previewEvents, log: preview }, openMs, full: f.desktop.log(id) };
+  });
+  t.diagnostic(`sync import ${Math.round(syncMs)} ms; preview open ${Math.round(openMs)} ms; worst loop gap ${Math.round(worst)} ms`);
+  assert.ok(worst < Math.max(150, syncMs / 3), `the loop was held ${Math.round(worst)} ms (a sync import takes ${Math.round(syncMs)} ms)`);
+  assert.ok(openMs < syncMs / 3, `the preview took ${Math.round(openMs)} ms`);
+
+  // The preview is the end of the conversation; the whole log replaces it under a new epoch.
+  assert.notEqual(full, preview.log);
+  assert.notEqual(full.epoch, preview.epoch);
+  assert.equal(f.desktop.previewing(id), false);
+  assert.equal(f.desktop.importReady(id), true);
+  assert.deepEqual(f.imported, [id]);
+  assert.ok(preview.events.length < full.lastSeq);
+  const strip = (event: SessionEvent) => { const { seq: _seq, ...rest } = event; return JSON.stringify(rest); };
+  assert.equal(strip(preview.events.at(-1)!), strip(expected.at(-1)!), "the preview ends where the conversation does");
+  assert.deepEqual(shape(all(full)), shape(expected), "the background import is the synchronous one, event for event");
+  assert.deepEqual(f.desktop.list()[0]?.epoch, full.epoch);
+});
+
+test("lines appended while the background import runs are in the whole log, under the epoch it keeps", { timeout: 60_000 }, async t => {
+  const f = fixture(t, 12);
+  const preview = f.desktop.log(id);
+  const previewEpoch = preview.epoch;
+  const grownTo = transcript(f.file, 0.004, f.rounds);
+  const grown = f.desktop.log(id);
+  assert.equal(grown, preview, "the preview grows in place while the whole is read");
+  assert.ok(all(grown).some(event => event.kind === "assistant" && event.text === `answer ${f.rounds} ${filler}`));
+  await f.desktop.whenImported(id);
+  const full = f.desktop.log(id);
+  assert.notEqual(full.epoch, previewEpoch);
+  const answers = all(full).filter(event => event.kind === "assistant");
+  assert.equal(answers.length, grownTo, "every round once: the appended ones were read after the import's own end");
+  const laterTo = transcript(f.file, 0.004, grownTo);
+  const later = f.desktop.log(id);
+  assert.equal(later.epoch, full.epoch, "it goes on growing under its epoch");
+  assert.equal(all(later).filter(event => event.kind === "assistant").length, laterTo);
+});
+
+test("a host record taken while the import runs finishes it once and keeps its log: same epoch, moved in place", { timeout: 60_000 }, async t => {
+  const f = fixture(t, 12);
+  const preview = f.desktop.log(id);
+  const dir = path.join(f.root, "host", "sessions", id);
+  const log = f.desktop.importInto(id, dir, Date.now);
+  assert.notEqual(log.epoch, preview.epoch);
+  assert.equal(f.desktop.previewing(id), false);
+  assert.equal(all(log).filter(event => event.kind === "assistant").length, f.rounds);
+  assert.ok(fs.existsSync(path.join(dir, "meta.json")));
+  await f.desktop.whenImported(id);
+  assert.deepEqual(f.imported, [], "the record path announces itself; the import does not again");
+
+  // A whole, current snapshot is moved rather than read again: the phone on it keeps its epoch and seqs.
+  const g = fixture(t, 1);
+  const snapshot = g.desktop.log(id);
+  const seq = snapshot.lastSeq;
+  const movedDir = path.join(g.root, "host", "sessions", id);
+  const moved = g.desktop.importInto(id, movedDir, Date.now);
+  assert.equal(moved.epoch, snapshot.epoch);
+  assert.equal(moved.lastSeq, seq);
+  moved.append({ kind: "notice", code: "desktop_bridge" });
+  moved.close();
+  const reopened = EventLog.open({ dir: movedDir });
+  assert.equal(reopened.epoch, snapshot.epoch);
+  assert.equal(reopened.lastSeq, seq + 1, "it goes on where it was moved to, and reopens there");
+  reopened.close();
+  log.close();
+});
+
+test("closing the reader stops a background import: it never takes a place afterwards", { timeout: 60_000 }, async t => {
+  const f = fixture(t, 12);
+  f.desktop.log(id);
+  const done = f.desktop.whenImported(id)!;
+  f.desktop.close();
+  await done;
+  assert.deepEqual(f.imported, []);
+  assert.equal(f.desktop.previewing(id), false);
+});
+
+test("a live Remote Control session with a big transcript becomes its record only once the background import is in place", { timeout: 60_000 }, async t => {
+  const { bridgeFixture, bridgeId } = await import("./bridge-fixture.ts");
+  const announced: SessionEvent[] = [];
+  const f = bridgeFixture(t, { onEvent: (session, event) => { if (session === bridgeId) announced.push(event); } });
+  transcript(f.file, 8, 1);
+  const { worst, value: preview } = await loopGaps(async () => {
+    const preview = f.sessions.log(bridgeId);
+    const epoch = preview.epoch;
+    assert.equal(f.sessions.previewing(bridgeId), true, "served from the transcript's end, no record yet");
+    assert.equal(f.sessions.summaryOf(bridgeId)?.origin, "desktop");
+    const deadline = performance.now() + 20_000;
+    while (f.sessions.summaryOf(bridgeId)?.origin !== "host") {
+      assert.ok(performance.now() < deadline, "the record follows the import");
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return { epoch };
+  });
+  const syncMs = syncImportMs(path.join(f.root, "projects"), f.root);
+  t.diagnostic(`worst loop gap ${Math.round(worst)} ms; a sync import takes ${Math.round(syncMs)} ms`);
+  assert.ok(worst < Math.max(150, syncMs / 3), `the loop was held ${Math.round(worst)} ms`);
+  const log = f.sessions.log(bridgeId);
+  assert.notEqual(log.epoch, preview.epoch);
+  assert.equal(f.sessions.previewing(bridgeId), false);
+  const events = all(log);
+  assert.ok(events[0]?.kind === "user" && events[0].text === "old prompt", "the whole conversation, from its first line");
+  const last = events.at(-1);
+  assert.ok(last?.kind === "notice" && last.code === "desktop_bridge");
+  assert.ok(announced.some(event => event.kind === "notice" && event.code === "desktop_bridge"), "the phones are told (a new epoch: they get its tail)");
+  assert.ok(fs.existsSync(path.join(f.root, "host", "sessions", bridgeId, "meta.json")), "the snapshot moved in as the record's log");
+});
+
+test("a tail restarted under a big transcript seeds its state in the background and then goes on from its offset", { timeout: 60_000 }, async t => {
+  const f = fixture(t, 12);
+  const size = fs.statSync(f.file).size;
+  const seen: string[] = [];
+  const visit = (body: { kind: string; text?: unknown }) => { if (body.kind === "assistant" && typeof body.text === "string") seen.push(body.text); };
+  const { worst, value: offset } = await loopGaps(async () => {
+    assert.ok(f.desktop.has(id));
+    assert.equal(f.desktop.tail(id, size, visit), size, "nothing is tailed while the span before the offset is seeded");
+    transcript(f.file, 0.004, f.rounds);
+    let offset = size;
+    const deadline = performance.now() + 20_000;
+    while (offset === size) {
+      assert.ok(performance.now() < deadline, "the tail goes on once seeded");
+      await new Promise(resolve => setTimeout(resolve, 10));
+      offset = f.desktop.tail(id, size, visit);
+    }
+    return offset;
+  });
+  const syncMs = syncImportMs(f.projects, f.root);
+  t.diagnostic(`worst loop gap ${Math.round(worst)} ms; a sync import takes ${Math.round(syncMs)} ms`);
+  assert.ok(worst < Math.max(150, syncMs / 3), `the loop was held ${Math.round(worst)} ms`);
+  assert.equal(offset, fs.statSync(f.file).size);
+  assert.equal(seen[0], `answer ${f.rounds} ${filler}`, "only what came after the offset");
+});

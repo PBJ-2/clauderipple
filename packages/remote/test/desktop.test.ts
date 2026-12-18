@@ -371,11 +371,14 @@ test("recent listing is sorted and capped at 50", t => {
   assert.ok(list[0]!.updatedAt > list[49]!.updatedAt);
 });
 
-test("large timeline outputs are blobs and paged below the frame cap", t => {
+test("large timeline outputs are blobs and paged below the frame cap", async t => {
   const f = fixture(t);
   let data = line(user);
   for (let i = 0; i < 20; i++) data += line({ ...assistant, uuid: `a${i}`, message: { ...assistant.message, content: [{ type: "text", text: "한".repeat(100_000) }, ...assistant.message.content.slice(1)] } });
   fs.writeFileSync(path.join(f.project, `${id}.jsonl`), data + line({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "x".repeat(100_000) }] } }) + "{unfinished");
+  // Over SYNC_IMPORT_MAX: a preview of the end first, the whole conversation once the background import is in place.
+  f.desktop.log(id);
+  await f.desktop.whenImported(id);
   const log = f.desktop.log(id);
   let count = 0;
   let before = log.lastSeq + 1;

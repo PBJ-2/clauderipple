@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, truncateSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, closeSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { readJson, writeFileAtomic, writeFileAtomicAsync } from "./fsutil.ts";
 import { FRAME_CAP, INLINE_CAP } from "./protocol.ts";
 import { changeCount, toolInput } from "./tool-details.ts";
@@ -688,5 +688,20 @@ export class EventLog {
     if (this.closed) return;
     this.closed = true;
     for (const segment of this.segments) releaseSegment(segment);
+  }
+
+  /** The clock appended events are stamped with from now on (a snapshot taken over by a host record takes the host's). */
+  setClock(now: () => number): void { this.now = now; }
+
+  /**
+   * Moves the log's directory to `dir` (which must not exist) and goes on there, open: same epoch, same seqs, nothing
+   * read again. Reopening a big log rebuilds its index from every segment (about 0.6 s for 90k events), which is what
+   * a snapshot taken over as a host record's log must not cost the loop. Open handles follow the files they name.
+   */
+  moveTo(dir: string): void {
+    this.assertOpen();
+    renameSync(this.dir, dir);
+    this.dir = dir;
+    for (const segment of this.segments) segment.file = join(dir, basename(segment.file));
   }
 }
