@@ -4118,6 +4118,9 @@ export class Sessions {
   }
 
   private async createSideChat(parent: string, clientMsgId: string, text: string): Promise<string> {
+    // These act on the session they are sent to (a new conversation, an archive): there is no question to answer here,
+    // and the first send would refuse them after the record was made. Refused before anything is.
+    if (CLEAR_TEXT.test(text) || /^\/exit\s*$/.test(text)) throw new CodedError("side_chat_command", "이 명령은 사이드 채팅으로 보낼 수 없습니다. 질문을 입력해 주세요.");
     if (!this.has(parent)) throw new Error("no such session");
     const record = this.records.get(parent);
     if (record?.sideChat) throw new CodedError("side_chat_nested", "사이드 채팅 안에서는 새 사이드 채팅을 열 수 없습니다.");
@@ -4133,8 +4136,25 @@ export class Sessions {
     this.records.set(r.id, r);
     this.save();
     this.append(r.id, { kind: "state", state: "starting" });
-    await this.send(r.id, clientMsgId, text);
+    try { await this.send(r.id, clientMsgId, text); }
+    catch (error) {
+      // A first send that was refused (or failed before the SDK took it) leaves no side chat: a record nothing was ever
+      // sent to would answer the retry as if it had run, and would count as work. An unknown outcome keeps the record,
+      // as its receipt does, so the retry finds the one send.
+      if (!(error instanceof OutcomeUnknownError) && !this.live.has(r.id) && !this.seen(r.id, clientMsgId)) this.discardSideChat(r);
+      throw error;
+    }
     return r.id;
+  }
+
+  private discardSideChat(r: SessionRecord): void {
+    this.logs.get(r.id)?.close();
+    this.logs.delete(r.id);
+    this.seenIds.delete(r.id);
+    this.records.delete(r.id);
+    fs.rmSync(path.join(this.opts.dir, "sessions", r.id), { recursive: true, force: true });
+    this.save();
+    this.opts.onSessions();
   }
 
   /** Match both the bridge organization and the app's current account, never guess between identities. */

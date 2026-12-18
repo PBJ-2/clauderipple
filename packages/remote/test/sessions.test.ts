@@ -5296,3 +5296,32 @@ test("concurrent retries of one side chat request make one fork, and a retry wit
   assert.equal(calls, 2, "the parent and one side chat, no more");
   await assert.rejects(f.sessions.sideChat(parent, "dup-1", "something else?"), /다른 내용이 이미 접수/);
 });
+
+test("a side chat whose first send fails leaves no record: the retry fails the same way and nothing counts as busy", async t => {
+  const PARENT = "77777777-7777-4777-8777-777777777777";
+  const parentQuery = scriptedQuery({}, PARENT);
+  const f = fixture(t, {}, { queryFn: params => parentQuery.queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  await assert.rejects(f.sessions.sideChat(parent, "clr-1", "/clear"));
+  assert.equal(f.sessions.busy(), false, "an unsent side chat is not work");
+  await assert.rejects(f.sessions.sideChat(parent, "clr-1", "/clear"), "the retry is not answered with a record nothing ever sent");
+  assert.equal(f.sessions.busy(), false);
+});
+
+test("a side chat whose first send is refused for another reason is rolled back too", async t => {
+  const PARENT = "88888888-8888-4888-8888-888888888888";
+  const parentQuery = scriptedQuery({}, PARENT);
+  const f = fixture(t, {}, { queryFn: params => parentQuery.queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  const sessions = f.sessions as unknown as { send: Sessions["send"] };
+  const realSend = sessions.send.bind(f.sessions);
+  sessions.send = () => { throw new Error("refused"); };
+  await assert.rejects(f.sessions.sideChat(parent, "refused-1", "question"), /refused/);
+  assert.equal(f.sessions.busy(), false);
+  sessions.send = realSend;
+  const side = await f.sessions.sideChat(parent, "refused-1", "question");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  assert.equal(parentQuery.options.length, 2, "the parent and exactly one fork: the refused attempt started nothing");
+});
