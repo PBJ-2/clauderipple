@@ -157,6 +157,20 @@ No. El proxy se ejecuta en tu propio equipo. Las solicitudes van al proveedor qu
 configuraste y a ningún otro sitio, y las credenciales se quedan en tu directorio
 personal. Consulta [Privacidad](#privacidad).
 
+### ¿Cómo vuelvo a la conexión propia de Claude sin desinstalar?
+
+Ejecuta `clauderipple direct on` (desde un checkout: `npm run cli -- direct on`), o pulsa **Usar la conexión predeterminada de Claude** (el botón de la parte superior de la página **Clientes** del panel). Claude Desktop y Claude Code dejan entonces de pasar por ClaudeRipple; el router, su certificado y tus ajustes se quedan donde están. Cierra Claude Desktop por completo y vuelve a abrirlo, e inicia sesiones nuevas de Claude Code: ambos leen la conexión solo al arrancar. ClaudeRipple nunca los cierra, abre ni reinicia por ti; tú decides cuándo. `clauderipple direct off`, o el mismo botón, lo revierte. Mientras está activado, los demás modelos no están disponibles. El panel separa dos cosas: lo que dicen los ajustes y lo que está en efecto (una comprobación en vivo del camino por ClaudeRipple y cuándo pasó por él la última solicitud).
+
+### ¿Y si api.anthropic.com solo es accesible a través de un proxy (Clash, una pasarela corporativa)?
+
+Indícalo en `config.json` (`clauderipple config` imprime su ruta) y reinicia:
+
+```json
+{ "upstreamProxy": "http://127.0.0.1:7890" }
+```
+
+Entonces el router llega a `api.anthropic.com`, y a los proveedores a los que se conecta él mismo, a través de ese proxy `http://` o `https://`; el loopback y tus entradas de `NO_PROXY` nunca pasan por el proxy. Sin el ajuste usa el `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` de su propio proceso, que un router iniciado por launchd o systemd no hereda de tu shell, así que escríbelo en el archivo. Un proxy que apunta al propio router se ignora, y `socks5://` no está soportado. Los proveedores que llaman a `fetch` directamente (ChatGPT, por ejemplo) y la entrada OpenAI no lo usan. Una red que responde `403 Request not allowed` a una conexión directa es el motivo habitual.
+
 ### ¿Me suspenderán la cuenta de Claude? ¿Va en contra de los términos de Anthropic?
 
 Lo que ClaudeRipple hace con Claude es poco y verificable: una solicitud que se queda en

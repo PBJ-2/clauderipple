@@ -51,7 +51,8 @@ async function withAdmin(
     restartState?: NonNullable<AdminDeps["restartState"]>;
     notePermissionMode?: NonNullable<AdminDeps["notePermissionMode"]>;
     instance?: NonNullable<AdminDeps["instance"]>;
-    runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string }>;
+    runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string; stdout?: string }>;
+    chainProbe?: (opts: unknown) => Promise<{ ok: boolean; detail: string; ms: number }>;
     startCliDetached?: (args: string[], log: string) => void;
     claudeOAuthFetch?: (url: string, init: RequestInit) => Promise<Response>;
     openBrowser?: (url: string) => boolean;
@@ -5085,4 +5086,179 @@ test("a Claude login without an account pool reports the app login's limits, wha
     const pausedLimits = await (await fetch(`${base()}:${port}/api/limits`)).json() as typeof limits;
     assert.deepEqual(pausedLimits.providers[0]!.accounts.map((a) => [a.account, a.inUse]), [[0, undefined]]);
   }, { claudeUsage: async () => usage, observedClaudeCodeAuth: observed });
+});
+
+test("/api/direct reads the connection state and switches it through the CLI", async () => {
+  const calls: string[][] = [];
+  const doctor = `{"mode":"direct","desktop":{"proxy":"none"},"cli":{"proxy":"none"},"problems":[]}`;
+  const switched = JSON.stringify({ ok: true, mode: "direct", restartClaude: true, detail: "switched" });
+  const runCli = async (args: string[]) => {
+    calls.push(args);
+    return args[0] === "doctor" ? { ok: true, output: `a note first\n${doctor}` } : { ok: true, output: switched };
+  };
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const read = await fetch(`${base()}:${port}/api/direct`);
+    assert.equal(read.status, 200);
+    assert.deepEqual(await read.json(), { mode: "direct", desktop: "none", cli: "none" }, "no snapshot in the test home: no switch time");
+    assert.deepEqual(calls.at(-1), ["doctor", "--json"]);
+    for (const [direct, word] of [[true, "on"], [false, "off"]] as const) {
+      const res = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct }) });
+      assert.equal(res.status, 200, word);
+      assert.deepEqual(await res.json(), { ok: true, output: switched });
+      assert.deepEqual(calls.at(-1), ["direct", word, "--json"]);
+    }
+  }, { runCli });
+});
+
+test("/api/direct tells when Claude was taken off the router, from the snapshot `direct on` keeps", async () => {
+  const doctor = `{"mode":"direct","desktop":{"proxy":"none"},"cli":{"proxy":"none"},"problems":[]}`;
+  await withAdmin(makeCfg(), async ({ port }) => {
+    fs.writeFileSync(path.join(process.env.CLAUDERIPPLE_HOME!, "direct.json"), "{}");
+    const state = await (await fetch(`${base()}:${port}/api/direct`)).json() as { switchedAt?: number };
+    assert.ok(typeof state.switchedAt === "number" && Math.abs(state.switchedAt - Date.now()) < 60_000);
+  }, { runCli: async () => ({ ok: true, output: doctor }) });
+});
+
+test("/api/direct refuses a body that is not {direct: boolean}, and reports a failed switch", async () => {
+  const calls: string[][] = [];
+  const runCli = async (args: string[]) => { calls.push(args); return { ok: false, output: "error: no router answered" }; };
+  await withAdmin(makeCfg(), async ({ port }) => {
+    for (const body of ['{"direct":"on"}', "{}", "not json"]) {
+      const res = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body });
+      assert.equal(res.status, 400, body);
+    }
+    assert.equal(calls.length, 0, "a refused body never reaches the CLI");
+    const failed = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct: true }) });
+    assert.equal(failed.status, 500);
+    const answer = await failed.json() as { ok: boolean; error?: string };
+    assert.equal(answer.ok, false);
+    assert.equal(answer.error, "error: no router answered");
+    // A doctor answer that is not the expected JSON is a bad gateway, not an empty state.
+    const unreadable = await fetch(`${base()}:${port}/api/direct`);
+    assert.equal(unreadable.status, 502);
+  }, { runCli });
+});
+
+test("/api/direct goes by the CLI's own verdict, since it exits 0 when it declines or has nothing to do", async () => {
+  const answers: string[] = [];
+  const runCli = async () => ({ ok: true, output: `note\n${answers.shift()}` });
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const post = () => fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct: false }) });
+    answers.push(JSON.stringify({ ok: false, mode: "direct", restartClaude: true, detail: "settings.json now sets another proxy" }));
+    const refused = await post();
+    assert.equal(refused.status, 409);
+    assert.match(((await refused.json()) as { error: string }).error, /another proxy/);
+    answers.push(JSON.stringify({ ok: true, mode: "direct", restartClaude: true, detail: "No direct snapshot; settings left untouched.", changed: false }));
+    const idle = await (await post()).json() as { ok: boolean; changed?: boolean; detail?: string };
+    assert.deepEqual([idle.ok, idle.changed, idle.detail], [true, false, "No direct snapshot; settings left untouched."]);
+    answers.push(JSON.stringify({ ok: true, mode: "ripple", restartClaude: true, detail: "Restored" }));
+    const done = await (await post()).json() as { ok: boolean; changed?: boolean };
+    assert.deepEqual([done.ok, done.changed], [true, undefined]);
+  }, { runCli });
+});
+
+test("a provider test goes through the outbound proxy only where that provider's turns do", async () => {
+  // A CONNECT proxy that only notes what it was asked for and refuses it.
+  const asked: string[] = [];
+  const proxy = http.createServer();
+  proxy.on("connect", (req, socket) => { asked.push(req.url ?? ""); socket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const saved = process.env.CLAUDERIPPLE_PROXY_FROM_ENV;
+  delete process.env.CLAUDERIPPLE_PROXY_FROM_ENV;
+  try {
+    await withAdmin(makeCfg({ upstreamProxy: `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}` }), async ({ port }) => {
+      const probe = async (body: object) => {
+        const res = await fetch(`${base()}:${port}/api/providers/probe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        assert.equal(res.status, 200);
+        return await res.json() as { ok: boolean };
+      };
+      // Live OpenAI-compatible and Google API-key turns call the global fetch, directly.
+      assert.equal((await probe({ type: "openai-compatible", url: "https://openai.invalid/v1", headers: { authorization: "Bearer k" } })).ok, false);
+      assert.equal((await probe({ type: "google", url: "https://google.invalid", apiKey: "k" })).ok, false);
+      assert.deepEqual(asked, [], "a direct provider's test does not use the proxy");
+      // Anthropic-compatible turns leave on the router's agents, through the proxy.
+      assert.equal((await probe({ type: "anthropic-compatible", url: "https://relay.invalid/anthropic", headers: { "x-api-key": "k" } })).ok, false);
+      assert.deepEqual(asked, ["relay.invalid:443"]);
+    });
+  } finally {
+    if (saved !== undefined) process.env.CLAUDERIPPLE_PROXY_FROM_ENV = saved;
+    proxy.closeAllConnections();
+    proxy.close();
+  }
+});
+
+test("/api/direct reads the CLI's verdict from stdout, and an unreadable one is never a success", async () => {
+  const answers: { ok: boolean; output: string; stdout?: string }[] = [];
+  const runCli = async () => answers.shift()!;
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const post = () => fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct: true }) });
+    // runCli appends stderr after stdout: a Node warning there once hid a refusal, which then read as done.
+    const refusal = JSON.stringify({ ok: false, mode: "ripple", restartClaude: true, detail: "left HTTPS_PROXY (not ClaudeRipple's)" });
+    const warning = "(node:4242) ExperimentalWarning: something\n(Use `node --trace-warnings ...` to show where the warning was created)";
+    answers.push({ ok: true, output: `${refusal}\n${warning}`, stdout: `${refusal}\n` });
+    const refused = await post();
+    assert.equal(refused.status, 409);
+    assert.match(((await refused.json()) as { error: string }).error, /left HTTPS_PROXY/);
+    // Without a separate stdout (a test seam, an older caller) the last verdict line still decides.
+    answers.push({ ok: true, output: `${refusal}\n${warning}` });
+    assert.equal((await post()).status, 409);
+    // No verdict at all: the switch may not have happened, so it is not reported as one.
+    answers.push({ ok: true, output: "switched", stdout: "switched" });
+    const unreadable = await post();
+    assert.equal(unreadable.status, 502);
+    assert.equal(((await unreadable.json()) as { ok: boolean }).ok, false);
+  }, { runCli });
+});
+
+test("/api/direct and /api/connection-probe never pass on a proxy's password", async () => {
+  const foreign = "http://corp:s3cret@proxy.corp:3128";
+  const runCli = async (args: string[]) => args[0] === "doctor"
+    ? { ok: true, output: JSON.stringify({ mode: "mixed", desktop: { proxy: "none" }, cli: { proxy: foreign }, problems: [] }) }
+    : { ok: true, output: JSON.stringify({ ok: false, mode: "ripple", restartClaude: true, detail: `left HTTPS_PROXY=${foreign} (not ClaudeRipple's)` }) };
+  const chainProbe = async () => ({ ok: false, detail: `router answered 502: Failed to establish tunnel to api.anthropic.com:443 via ${foreign}: HTTP/1.1 407`, ms: 3 });
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const state = await (await fetch(`${base()}:${port}/api/direct`)).text();
+    assert.match(state, /proxy\.corp:3128/);
+    assert.doesNotMatch(state, /s3cret/);
+    const refused = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct: true }) });
+    assert.equal(refused.status, 409);
+    const text = await refused.text();
+    assert.match(text, /left HTTPS_PROXY=http:\/\/proxy\.corp:3128/);
+    assert.doesNotMatch(text, /s3cret/);
+    const probe = await (await fetch(`${base()}:${port}/api/connection-probe`)).text();
+    assert.match(probe, /407/);
+    assert.doesNotMatch(probe, /s3cret/);
+  }, { runCli, chainProbe });
+});
+
+test("/api/connection-probe runs the chain probe once per window and reports the last model request apart from it", async () => {
+  let calls = 0;
+  const chainProbe = async () => { calls++; return { ok: calls > 1, detail: calls > 1 ? "upstream answered HTTP/1.1 401 Unauthorized" : "timeout", ms: 12 }; };
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const first = await (await fetch(`${base()}:${port}/api/connection-probe`)).json() as Record<string, unknown>;
+    assert.equal(first.ok, false);
+    assert.equal(first.detail, "timeout", "a path that does not work is reported as it is");
+    const second = await (await fetch(`${base()}:${port}/api/connection-probe`)).json() as Record<string, unknown>;
+    assert.equal(second.detail, "timeout", "the answer is reused inside the cache window");
+    assert.equal(calls, 1);
+    assert.ok("lastRequestAt" in first, "the router's own counter travels with it");
+    const skipped = await (await fetch(`${base()}:${port}/api/connection-probe?chain=0`)).json() as Record<string, unknown>;
+    assert.equal(skipped.skipped, true);
+    assert.equal(calls, 1, "?chain=0 never touches the upstream");
+  }, { chainProbe });
+});
+
+test("/api/connection-probe: requests that arrive while a probe is running join it", async () => {
+  let calls = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const chainProbe = async () => { calls++; await gate; return { ok: true, detail: "upstream answered HTTP/1.1 401 Unauthorized", ms: 5 }; };
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const asks = [1, 2, 3].map(() => fetch(`${base()}:${port}/api/connection-probe`).then((r) => r.json() as Promise<Record<string, unknown>>));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    release();
+    const answers = await Promise.all(asks);
+    assert.equal(calls, 1, "one upstream request for three asks");
+    assert.ok(answers.every((a) => a.ok === true));
+  }, { chainProbe });
 });

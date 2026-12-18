@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseJsonOutput, repairDetails, restartStillOwed, routeRequest, shouldNotifyDown, tailLines, trayState, type Doctor } from "../src/status-model.ts";
+import { directMovedNothing, parseJsonOutput, repairDetails, restartStillOwed, routeRequest, shouldNotifyDown, tailLines, trayState, type Doctor } from "../src/status-model.ts";
 
 const direct: Doctor = { mode: "direct", router: { responding: false }, desktop: { proxy: "none" }, cli: { proxy: "none" }, problems: [] };
 const down: Doctor = { mode: "ripple", router: { responding: false }, problems: [{ code: "router-down", message: "x" }] };
@@ -61,4 +61,11 @@ test("reopen Claude: owed only while the Claude that ran before the change is st
   assert.equal(restartStillOwed(1000, 1500), false, "reopened by hand after the change");
   assert.equal(restartStillOwed(1000, null), false, "quit: the next start picks the change up");
   assert.equal(restartStillOwed(1000, undefined), true, "unknown keeps the step");
+});
+
+test("a direct switch that moved nothing owes no reopening of Claude", () => {
+  assert.equal(directMovedNothing({ ok: true, changed: false, restartClaude: true, detail: "No direct snapshot; settings left untouched." }), true);
+  assert.equal(directMovedNothing({ ok: true, restartClaude: true, detail: "Claude goes through ClaudeRipple again." }), false, "a real switch");
+  assert.equal(directMovedNothing({ ok: false, changed: false }), false, "a refusal is a failure, not a no-op");
+  assert.equal(directMovedNothing(null), false);
 });

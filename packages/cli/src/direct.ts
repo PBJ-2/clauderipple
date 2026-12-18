@@ -20,7 +20,7 @@ import type { DesktopServiceDeps } from "./desktop-service.ts";
 import { applyAppProxy, appProxyOwner, currentAppProxy, migrateLegacyAppProxy, removeAppProxy } from "./picker.ts";
 import { MODEL_SLOT_ENV, editSettingsEnv, isNativeClaudeModel, settingsEnv, settingsPath } from "./settings.ts";
 
-export type DirectResult = { ok: boolean; mode: Mode; restartClaude: true; detail: string };
+export type DirectResult = { ok: boolean; mode: Mode; restartClaude: true; detail: string; /** false: ran fine but there was nothing to switch, so Claude was not touched. */ changed?: false };
 
 /** What `direct on` removed, so `direct off` can put back exactly that. */
 export type DirectState = {
@@ -157,7 +157,8 @@ export function directOn(home: string, desktopService: DesktopServiceDeps = {}):
   const after = currentAppProxy();
   const desktopLeft = after.egressProxyUrl === proxyUrl || (after.ours && appProxyOwner(after, home, proxyUrl) !== "other");
   const complete = mode === "direct" && settingsEnv().HTTPS_PROXY !== proxyUrl && !desktopLeft;
-  return { ok: complete, mode, restartClaude: true, detail: complete ? [detail, ...notes].join(" ") : "일부 프록시 설정이 남아 직접 연결로 전환하지 못했습니다. 저장된 복구 정보와 클라이언트 설정을 확인해 주세요." };
+  // A repeated `direct on` moved nothing: say so, as `direct off` does, so nobody is asked to reopen Claude for it.
+  return { ok: complete, mode, restartClaude: true, detail: complete ? [detail, ...notes].join(" ") : "일부 프록시 설정이 남아 직접 연결로 전환하지 못했습니다. 저장된 복구 정보와 클라이언트 설정을 확인해 주세요.", ...(complete && !changed ? { changed: false as const } : {}) };
 }
 
 export async function directOff(deps: RecoveryDeps, opts: { force?: boolean } = {}): Promise<DirectResult> {
@@ -165,7 +166,7 @@ export async function directOff(deps: RecoveryDeps, opts: { force?: boolean } = 
   const cfg = config(home);
   const proxyUrl = proxyUrlFor(cfg.listen.port);
   const saved = readState(home);
-  if (!saved) return { ok: true, mode: currentMode(home), restartClaude: true, detail: "No direct snapshot; settings left untouched." };
+  if (!saved) return { ok: true, mode: currentMode(home), restartClaude: true, detail: "No direct snapshot; settings left untouched.", changed: false };
   const cli: Record<string, string> = { ...saved.cli, ...(saved.cli.HTTPS_PROXY ? { HTTPS_PROXY: proxyUrl } : {}) };
   const desktopUrl = saved.desktop ? proxyUrl : null;
   const fail = (detail: string): DirectResult => ({ ok: false, mode: currentMode(home), restartClaude: true, detail });
@@ -220,5 +221,5 @@ export async function directOff(deps: RecoveryDeps, opts: { force?: boolean } = 
   }, () => fs.rmSync(directStatePath(home), { force: true }));
   const restored = [...restoredKeys.map((k) => `settings.json env.${k}`), ...(desktopApplied ? ["Claude Desktop's proxy entry"] : [])];
   const detail = restored.length > 0 ? `Claude goes through ClaudeRipple again. Restored: ${restored.join(", ")}.${edit.backup ? ` settings.json backup: ${edit.backup}.` : ""}` : "Claude already went through ClaudeRipple; nothing to restore.";
-  return { ok: true, mode: currentMode(home), restartClaude: true, detail: [...notes, detail].join(" ") };
+  return { ok: true, mode: currentMode(home), restartClaude: true, detail: [...notes, detail].join(" "), ...(restoredKeys.length === 0 && !desktopApplied ? { changed: false as const } : {}) };
 }

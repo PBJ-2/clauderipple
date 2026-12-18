@@ -154,6 +154,35 @@ in the Code-tab picker next to Claude's own.
 No. The proxy runs on your own machine. Requests go to the provider you configured and
 nowhere else, and credentials stay in your home directory. See [Privacy](#privacy).
 
+### How do I go back to Claude's own connection without uninstalling?
+
+Run `clauderipple direct on` (from a checkout: `npm run cli -- direct on`), or press **Use Claude's
+default connection** at the top of the dashboard's **Clients** page. Claude Desktop and Claude Code
+then skip ClaudeRipple; the router, its certificate and your settings stay where they are. Quit
+Claude Desktop fully and reopen it, and start new Claude Code sessions: both read the connection
+only at start. ClaudeRipple never closes, opens or restarts them for you; when to do it is your call. `clauderipple direct off`, or the same button, switches back. Other models are
+unavailable while it is on. The dashboard keeps two things apart there: what the settings say, and what is in effect (a live check of the path through ClaudeRipple, plus when the last request went through it).
+
+### What if api.anthropic.com is only reachable through a proxy (Clash, a corporate gateway)?
+
+Say so in `config.json` (`clauderipple config` prints its path) and restart:
+
+```json
+{ "upstreamProxy": "http://127.0.0.1:7890" }
+```
+
+The router then reaches `api.anthropic.com` and Anthropic-compatible providers through
+that `http://` or `https://` proxy; loopback and your `NO_PROXY` entries are never proxied. Without
+the setting the connection is direct: the `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` of the router's
+process are read only when it is started with `CLAUDERIPPLE_PROXY_FROM_ENV=1` (a closed proxy program
+would otherwise take every upstream connection down with it). A router started by launchd or systemd
+does not inherit your shell's variables anyway, so write the setting in the file.
+A proxy that points at the router itself is ignored, and a `socks5://` one is not supported.
+`upstreamProxy` needs Node 24.5 or newer: on an older Node the config is refused, since that Node would ignore the proxy and connect directly.
+OpenAI-compatible, Google, Grok and ChatGPT providers and the OpenAI ingress connect directly and do not use it.
+A provider's connection test and model measurement go the same way its turns do, so a passing test means the real path works.
+A network that answers `403 Request not allowed` to a direct connection is the usual reason.
+
 ### Will my Claude account get banned? Is this against Anthropic's terms?
 
 What ClaudeRipple does with Claude is small and checkable: a request that stays on Claude

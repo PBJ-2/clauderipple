@@ -137,6 +137,20 @@ Code 탭 요청, 스트리밍 응답 도중의 재시작, 제거를 Ubuntu 24.04
 가지 않습니다. 프록시는 내 컴퓨터에서 돕니다. 요청은 설정한 프로바이더로만 가고, 자격증명은
 홈 디렉터리에만 저장됩니다. [개인정보](#개인정보) 절을 보세요.
 
+### 제거하지 않고 Claude 자체 연결로 돌아가려면요?
+
+`clauderipple direct on`(소스 체크아웃에서는 `npm run cli -- direct on`)을 실행하거나, 대시보드 **클라이언트** 페이지 맨 위의 **Claude 기본 연결로 전환**을 누르세요. 그러면 Claude Desktop과 Claude Code가 ClaudeRipple을 거치지 않으며, 라우터·인증서·설정은 그대로 남습니다. Claude Desktop은 완전히 종료한 뒤 다시 열고 Claude Code는 새 세션을 시작하세요. 둘 다 시작할 때만 연결 설정을 읽습니다. ClaudeRipple은 대신 닫거나 다시 열지 않으며, 언제 할지는 직접 결정합니다. `clauderipple direct off` 또는 같은 버튼으로 되돌립니다. 켜 두는 동안에는 다른 모델을 쓸 수 없습니다. 대시보드는 설정에 적힌 내용과 실제 적용 상태(ClaudeRipple을 거치는 경로를 실시간으로 점검한 결과와 마지막 요청이 거친 시각)를 따로 보여 줍니다.
+
+### api.anthropic.com이 프록시(Clash, 회사 게이트웨이)로만 닿는다면요?
+
+`config.json`에 적고(`clauderipple config`가 경로를 출력합니다) 다시 시작하세요.
+
+```json
+{ "upstreamProxy": "http://127.0.0.1:7890" }
+```
+
+그러면 라우터는 `api.anthropic.com`과 라우터가 직접 연결하는 공급자에 이 `http://` 또는 `https://` 프록시로 접속합니다. 루프백과 `NO_PROXY` 항목은 프록시를 거치지 않습니다. 설정이 없으면 라우터 프로세스 자신의 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`를 씁니다. launchd나 systemd가 띄운 라우터는 셸의 값을 물려받지 않으므로 파일에 적어 주세요. 라우터 자신을 가리키는 프록시는 무시되고, `socks5://`는 지원하지 않습니다. `fetch`를 직접 호출하는 공급자(예: ChatGPT)와 OpenAI 인그레스는 이 설정을 쓰지 않습니다. 직접 연결에 `403 Request not allowed`로 답하는 네트워크가 흔한 이유입니다.
+
 ### Claude 계정이 정지(밴)되지 않나요? 약관 위반 아닌가요?
 
 ClaudeRipple이 Claude에 하는 일은 작고 확인할 수 있습니다. Claude로 가는 요청은 Claude Code가 보낸 그대로

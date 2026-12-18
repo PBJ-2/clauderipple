@@ -77,7 +77,7 @@ function limitsUi(api: (path: string) => Promise<unknown>, status: Record<string
     let currentConfig = config;
     const stateFor = () => null, chevronIcon = () => null, openProvider = () => {}, refreshProviderUsage = () => {}, chatgptLoginButton = () => el("button", { text: "Sign in" }), chatgptLoginMessage = "", providerLabel = (name) => name, providerTitle = (name) => name, providerDisplayName = (name) => name, offline = () => false, providerHue = () => "#000";
     const svgIcon = () => el("svg", { "aria-hidden": "true" });
-    const APP = null, clientsLoaded = false, modState = {}, updateState = {}, renderDiagnostics = () => {}, modRedraw = () => {}, versionRow = () => null, autoUpdateRow = () => null, priorityRow = () => null;
+    const APP = null, clientsLoaded = false, modState = {}, updateState = {}, renderDiagnostics = () => {}, renderConnTile = () => {}, modRedraw = () => {}, versionRow = () => null, autoUpdateRow = () => null, priorityRow = () => null;
     let loadedUiRevision = null;
     let selectedProviderName = null, providerDetailRenders = 0, providerDetailTab = "overview";
     const renderProviderDetail = () => { providerDetailRenders += 1; };

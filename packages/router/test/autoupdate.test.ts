@@ -290,3 +290,13 @@ test("autoUpdate validates booleans and hot-reloads with default-on omission", (
   fs.writeFileSync(file, '{}'); fs.utimesSync(file, 6000, 6000);
   assert.notEqual(store.get().autoUpdate, false);
 });
+test("a successful check retires a failed-check error but keeps an installer error", async (t) => {
+  const { updater, f } = fixture(t);
+  const saved = (updater as unknown as { saved: { lastError?: string } }).saved;
+  saved.lastError = "Error: update check failed: error: fetch failed";
+  updater.observe({ ...f.check, newer: false });
+  assert.equal(updater.status().lastError, undefined);
+  saved.lastError = "Error: installer failed";
+  updater.observe({ ...f.check, newer: false });
+  assert.match(updater.status().lastError!, /installer failed/);
+});

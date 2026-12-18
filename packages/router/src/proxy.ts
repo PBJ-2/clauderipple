@@ -64,7 +64,8 @@ import { guardDir } from "./providers/antigravity-cli/guard.ts";
 import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usage.ts";
 import { cardReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, estimateInputTokens, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
-import { adminPort, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
+import { adminPort, outboundProxy, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
+import { agentOptions, dialedProxy, isLoopbackHost, proxiedAgent, proxyAuthorization, proxyKey, redactUrlCredentials, type UpstreamProxyEnv } from "./upstream-proxy.ts";
 import type { CertStore } from "./certs.ts";
 import { chatPickerModels, injectPickerModels, isBootstrapPath, targetModelWindow } from "./picker.ts";
 import { effortLevelsForModel } from "./admin.ts";
@@ -104,6 +105,15 @@ const CLIENT_AUTH = new Set(["authorization", "x-api-key"]);
 const ERROR_HEAD_MAX = 4096;
 /** Methods safe to send twice (RFC 9110 §9.2.2), and so the only ones resent after a stale socket. */
 const IDEMPOTENT = new Set(["GET", "HEAD", "OPTIONS"]);
+/**
+ * How long an attempt through the outbound proxy may take to have its tunnel: the connection to the
+ * proxy and its answer to CONNECT. A proxy that takes the connection and never answers held a real
+ * turn until the client gave up. Past this Node fails the attempt with ERR_PROXY_TUNNEL, a failure
+ * of the proxy's that never counts toward the upstream's health (`dialedProxy`). After the tunnel
+ * stands the same value is only Node's idle event on the request, which nothing here acts on, so a
+ * long silence from the model is not cut.
+ */
+const PROXY_TUNNEL_TIMEOUT_MS = 20_000;
 
 /**
  * What an adapter is keyed by: a fingerprint of the provider's settings. It used to be the settings'
@@ -344,6 +354,8 @@ export type ProxyDeps = {
   /** Native Anthropic upstream seams for integration tests; production always uses port 443 and the default agent. */
   upstreamAgent?: https.Agent;
   upstreamPort?: number;
+  /** Test seam for PROXY_TUNNEL_TIMEOUT_MS. */
+  proxyTunnelTimeoutMs?: number;
   /** While engaged (a network switch, tether.ts), new model calls wait here instead of starting. */
   hold?: HoldGate;
   /** The folder the remote host keeps phone photos for app sessions in (`<host dir>/mod-photos`); tests inject a tmp dir. */
@@ -381,7 +393,18 @@ export class Proxy {
   private imagesInFlight = 0;
   private readonly server: net.Server;
   private readonly httpServer: http.Server;
-  private readonly upstreamAgent = new https.Agent({ keepAlive: true, maxSockets: 64 });
+  private upstreamAgentFor?: { key: string; agent: https.Agent };
+  /** The agent for the upstream; rebuilt when the proxy settings it was made under change. */
+  private get upstreamAgent(): https.Agent {
+    const proxy = this.outboundProxy();
+    const key = proxyKey(proxy);
+    if (!this.upstreamAgentFor || this.upstreamAgentFor.key !== key) this.upstreamAgentFor = { key, agent: proxiedAgent(new https.Agent(agentOptions(proxy)), proxy) };
+    return this.upstreamAgentFor.agent;
+  }
+  /** The proxy this router's own outbound connections go through now (see upstream-proxy.ts). */
+  private outboundProxy(): UpstreamProxyEnv | undefined {
+    return outboundProxy(this.deps.config());
+  }
   private readonly providerAgents = new Map<string, http.Agent | https.Agent>();
   private readonly chatgptAdapters = new Map<string, { key: string; adapter: ChatGptAdapter }>();
   private readonly openaiAdapters = new Map<string, { key: string; adapter: OpenAiCompatibleAdapter }>();
@@ -2494,7 +2517,7 @@ export class Proxy {
             protocol,
             host: u.hostname,
             port: Number(u.port) || (protocol === "https:" ? 443 : 80),
-            agent: this.agentFor(route.provider, protocol),
+            agent: this.agentFor(route.provider, protocol, u.hostname),
             // The caller's own User-Agent is forwarded as it is. Only a caller that sends none gets the
             // preset's default (issue #132); a User-Agent the provider's headers set wins over both.
             extraHeaders: req.headers["user-agent"] === undefined ? withDefaultUserAgent(keyedHeaders, presetUserAgent(provider.preset)) : keyedHeaders,
@@ -2612,6 +2635,23 @@ export class Proxy {
       let usedCredentialHeaders = { ...(chosen?.headers ?? {}) };
 
       const lib = target.protocol === "https:" ? https : http;
+      /** The proxy this turn's attempts go through, from the agent they are made on; undefined when direct. */
+      const viaProxy = dialedProxy(target.agent, target.protocol, target.host, target.port);
+      const tunnelTimeout = viaProxy && target.protocol === "https:" ? this.deps.proxyTunnelTimeoutMs ?? PROXY_TUNNEL_TIMEOUT_MS : undefined;
+      // A plain-http request through the proxy names its target in the request line. Node writes that
+      // line from the Host it reads off object headers; given the raw header list used here it read
+      // none and named "localhost", and the Proxy-Authorization it adds never reached the wire either
+      // (measured, Node 24.15). Both are spelled out for it.
+      const plainProxied = viaProxy !== undefined && target.protocol === "http:";
+      const proxyAuth = plainProxied ? proxyAuthorization(viaProxy) : undefined;
+      const targetPath = target.basePath ? target.basePath + path : path;
+      /** The attempt's headers with the proxy's credentials, where the proxy wants them, in place of any other. */
+      const withProxyAuth = (list: string[]): string[] => {
+        if (!proxyAuth) return list;
+        const out: string[] = [];
+        for (let i = 0; i < list.length; i += 2) if (list[i]!.toLowerCase() !== "proxy-authorization") out.push(list[i]!, list[i + 1]!);
+        return [...out, "proxy-authorization", proxyAuth];
+      };
       /**
        * The attempt in flight. A routed turn may make more than one: when a credential is refused and
        * nothing has reached the client yet, the next credential takes over inside the same turn, so
@@ -2637,10 +2677,11 @@ export class Proxy {
           host: target.host,
           port: target.port,
           method,
-          path: target.basePath ? target.basePath + path : path,
-          headers: attemptHeaders,
+          path: plainProxied ? `http://${target.port === 80 ? target.host : `${target.host}:${target.port}`}${targetPath}` : targetPath,
+          headers: withProxyAuth(attemptHeaders),
           agent: target.agent,
           ...(target.protocol === "https:" ? { servername: target.host } : {}),
+          ...(tunnelTimeout ? { timeout: tunnelTimeout } : {}),
         });
         upReq.on("error", onUpstreamError);
         upReq.on("response", onUpstreamResponse);
@@ -2740,14 +2781,19 @@ export class Proxy {
         // Our own abort is neither a stuck router nor a failed credential. The close
         // handler records it; do not count the ECONNRESET that destroy() caused.
         if (clientAborted) return;
-        if (target.host === cfg.upstream) this.deps.health.failure(e);
+        // A dead proxy is not a stuck upstream: the connectivity check goes round the proxy, finds the
+        // network fine, and would take the whole router down for it. Whether this attempt went through
+        // one is the agent's own answer for this host, not the proxy setting as it reads now.
+        if (target.host === cfg.upstream && !viaProxy) this.deps.health.failure(e);
         // Nothing reached the provider, so this says nothing about the credential — but it does say
         // the route is unusable for a moment, and a pool with somewhere else to go should use it.
         if (penalised) chargeCredential(penalised.provider, penalised.id, 0);
-        finish("-", 0, `upstream error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
+        // A tunnel failure names the proxy by its whole URL, password included.
+        const message = redactUrlCredentials((e as Error).message);
+        finish("-", 0, `upstream error ${(e as NodeJS.ErrnoException).code ?? ""} ${message}`);
         if (!res.headersSent) {
           res.writeHead(502, { "content-type": "application/json", connection: "close" });
-          res.end(JSON.stringify({ error: { type: "clauderipple_upstream", message: `${target.host}: ${(e as Error).message}` } }));
+          res.end(JSON.stringify({ error: { type: "clauderipple_upstream", message: `${target.host}: ${message}` } }));
         } else {
           res.destroy();
         }
@@ -2933,8 +2979,7 @@ export class Proxy {
         let bytes = 0;
         if (isBootstrap) {
           const chunks: Buffer[] = [];
-          upRes.on("data", (c: Buffer) => chunks.push(c));
-          upRes.on("end", () => {
+          const onBootstrapEnd = (): void => {
             let out: Buffer = Buffer.concat(chunks);
             const enc = String(upRes.headers["content-encoding"] ?? "").toLowerCase();
             try {
@@ -2973,7 +3018,16 @@ export class Proxy {
             res.writeHead(status, outHeaders);
             res.end(out);
             finish(String(status), out.length);
-          });
+          };
+          if (headFilled) {
+            // A 403 was read ahead of the forward: its stream has already ended, so waiting for "end"
+            // would never answer the client (the probe and the picker switch timed out on it).
+            chunks.push(errRaw);
+            onBootstrapEnd();
+            return;
+          }
+          upRes.on("data", (c: Buffer) => chunks.push(c));
+          upRes.on("end", onBootstrapEnd);
           upRes.on("error", (e) => {
             finish(String(status), bytes, `upstream stream error ${(e as Error).message}`);
             res.destroy();
@@ -3619,11 +3673,13 @@ export class Proxy {
     return out;
   }
 
-  private agentFor(provider: string, protocol: "http:" | "https:"): http.Agent | https.Agent {
-    const key = `${provider}|${protocol}`;
+  private agentFor(provider: string, protocol: "http:" | "https:", host?: string): http.Agent | https.Agent {
+    // This machine is never reached through a proxy; NO_PROXY cannot spell out all of 127/8.
+    const proxy = host && isLoopbackHost(host) ? undefined : this.outboundProxy();
+    const key = `${provider}|${protocol}|${proxyKey(proxy)}`;
     let a = this.providerAgents.get(key);
     if (!a) {
-      a = protocol === "https:" ? new https.Agent({ keepAlive: true, maxSockets: 64 }) : new http.Agent({ keepAlive: true, maxSockets: 64 });
+      a = proxiedAgent(protocol === "https:" ? new https.Agent(agentOptions(proxy)) : new http.Agent(agentOptions(proxy)), proxy);
       this.providerAgents.set(key, a);
     }
     return a;

@@ -99,7 +99,7 @@ function harness() {
     const openProvider = () => {};
     const refreshLimits = () => {};
     const setRouterDown = () => {};
-    const renderDiagnostics = () => {};
+    const renderDiagnostics = () => {}, renderConnTile = () => {};
     const renderClients = () => {};
     const renderModNotice = () => {};
     const modRedraw = () => {};

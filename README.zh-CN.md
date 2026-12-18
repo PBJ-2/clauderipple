@@ -110,6 +110,20 @@ Claude Desktop 已经提供了使用其他模型的官方方式——**推理网
 
 不会。代理运行在你自己的电脑上。请求只发往你配置的供应商，不会发往其他任何地方，凭据也只保存在你的主目录中。见[隐私](#隐私)。
 
+### 不卸载的情况下，怎样回到 Claude 自己的连接？
+
+运行 `clauderipple direct on`（在源码检出里用 `npm run cli -- direct on`），或者点击管理页**客户端**页面顶部的**切换到 Claude 默认连接**。之后 Claude Desktop 和 Claude Code 都不再经过 ClaudeRipple；路由器、证书和你的设置原样保留。请完全退出 Claude Desktop 再重新打开，并新开 Claude Code 会话：两者都只在启动时读取连接设置。ClaudeRipple 不会替你关闭、启动或重启它们，何时操作由你决定。`clauderipple direct off` 或同一个按钮可以切回。开启期间无法使用其他模型。管理页把两件事分开显示：设置里写了什么，以及实际生效的情况（实时探测经 ClaudeRipple 的链路，并显示最近一次请求经过它的时间）。
+
+### 如果 api.anthropic.com 只能通过代理访问（Clash、公司网关）怎么办？
+
+在 `config.json` 里写明（`clauderipple config` 会打印它的路径），然后重启：
+
+```json
+{ "upstreamProxy": "http://127.0.0.1:7890" }
+```
+
+之后路由器访问 `api.anthropic.com`，以及它自己连接的供应商，都会经由这个 `http://` 或 `https://` 代理；回环地址和你的 `NO_PROXY` 条目永远不走代理。没有这项设置时，它使用自己进程的 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`；由 launchd 或 systemd 启动的路由器不会继承你 shell 里的这些变量，所以请写进文件。指向路由器自身的代理会被忽略，也不支持 `socks5://`。直接调用 `fetch` 的供应商（例如 ChatGPT）和 OpenAI 入口不使用它。直连时返回 `403 Request not allowed` 的网络，通常就是这个原因。
+
 ### Claude 账号会被封吗？这违反 Anthropic 的条款吗？
 
 ClaudeRipple 对 Claude 所做的事很少，而且可以核查：留在 Claude 上的请求，离开你电脑时与 Claude Code 发出的内容逐字节一致；路由到 GPT 或其他供应商的请求则根本不会到达 Anthropic。它依靠的是 Claude Code 为企业网络提供文档说明的代理和证书设置（`HTTPS_PROXY`、`NODE_EXTRA_CA_CERTS`——[企业网络配置](https://code.claude.com/docs/en/corporate-proxy)），而不是给应用打补丁。关于账号被封的报告，说的都是相反的方向——在**另一个**程序中使用 Claude 订阅登录。ClaudeRipple 有一项这类可选功能：在 Codex 中借助你的订阅登录使用 Claude。这种用法受 Anthropic 条款约束；改用 Anthropic API 密钥则可以避开这个问题。轮换使用多个 Claude 订阅，同样需要你依据这些条款自行决定。账号会受到怎样的处理只有 Anthropic 能说了算，因此本文的任何内容都不构成承诺。

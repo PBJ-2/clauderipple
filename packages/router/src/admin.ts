@@ -35,13 +35,14 @@ import { CommandCodeCliError, commandCodeReady, listCommandCodeModels } from "./
 import { COMMAND_CODE_API, readCommandCodeKey } from "./providers/command-code/api.ts";
 import { probeCommandCodeProvider } from "./providers/command-code/provider.ts";
 import { validateCommandCodeKey } from "./providers/command-code/shared.ts";
-import { runCli, startCliDetached, parseUpdateCheck, type DetachedCli } from "./cli-control.ts";
+import { runCli, startCliDetached, parseUpdateCheck, parseConnectionState, parseDirectResult, type DetachedCli } from "./cli-control.ts";
 import { AutoUpdater } from "./autoupdate.ts";
 export { parseUpdateCheck, type UpdateCheck } from "./cli-control.ts";
 import { fileURLToPath } from "node:url";
 import type { Config, Provider, ProviderCredential, ProviderModel } from "./config.ts";
 import { withFileLock, writeJsonAtomic } from "./locked-file.ts";
-import { adminPort, headerValueProblem, homeDir, searchProviderFor, ssidProblem, validate } from "./config.ts";
+import { fetchVia, redactUrlCredentials, type UpstreamProxyEnv } from "./upstream-proxy.ts";
+import { adminPort, headerValueProblem, homeDir, outboundProxy, searchProviderFor, ssidProblem, validate } from "./config.ts";
 export { adminPort } from "./config.ts";
 import { accountDisplayName, agentRenames, generatedAgents, savedWorkerAgents } from "./agents.ts";
 import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
@@ -78,6 +79,7 @@ import { openBrowserAsync } from "../../cli/src/browser.ts";
 import { caTrustedAsync, currentAppProxy } from "../../cli/src/picker.ts";
 import { PickerTrust } from "./picker-trust.ts";
 import { certPaths } from "../../cli/src/certs.ts";
+import { probe as chainProbe, type ProbeResult } from "../../cli/src/probe.ts";
 import { desktopClaudeCodeDirs } from "../../cli/src/claude-auth.ts";
 import { statusModEnabled, syncModelSlots } from "../../cli/src/settings.ts";
 import { ClaudeOAuthSession, type ClaudeOAuthState } from "./providers/claude-oauth.ts";
@@ -220,7 +222,9 @@ export type AdminDeps = {
   /** Test seam for Claude Code's keychain and credential-file readers. */
   claudeCodeCredentialReaders?: ClaudeCodeCredentialReaders;
   /** Test seam for the local CLI side effects. Production uses the installed CLI runtime. */
-  runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string }>;
+  runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string; stdout?: string }>;
+  /** The end-to-end chain probe behind /api/connection-probe; tests pass a stub. */
+  chainProbe?: (opts: Parameters<typeof chainProbe>[0]) => Promise<ProbeResult>;
   /** Test seam for a CLI run that must outlive this router (the update). */
   startCliDetached?: (args: string[], log: string, env?: NodeJS.ProcessEnv) => DetachedCli | void;
   autoUpdater?: AutoUpdater;
@@ -1365,6 +1369,11 @@ async function buildStatus(deps: AdminDeps, opts: { refresh?: boolean } = {}): P
  * the last answer is served and a background check refreshes it once a minute (#159). The app's
  * proxy entry is two small file reads and stays on the request.
  */
+const PROBE_CACHE_MS = 15_000;
+const PROBE_TIMEOUT_MS = 6_000;
+const probeCache = new WeakMap<object, ProbeResult & { checkedAt: number }>();
+/** A probe that is still running: a dashboard that asks every 5 s must join it, not start another upstream request. */
+const probeRunning = new WeakMap<object, Promise<ProbeResult & { checkedAt: number }>>();
 const caTrust = new PickerTrust({ check: () => caTrustedAsync(certPaths(homeDir()).caPem) });
 function pickerTrust(): { caTrusted: boolean | null; appProxy: boolean } {
   let appProxy = false;
@@ -1481,6 +1490,11 @@ function cliReply(result: { ok: boolean; output: string }): { ok: boolean; outpu
   return result.ok ? { ok: true, output: result.output } : { ok: false, output: result.output, error: cliFailureReason(result.output) };
 }
 
+/** A CLI result with the credentials taken out of every URL it quotes, for routes that report proxy settings. */
+function withoutCliCredentials<T extends { ok: boolean; output: string; stdout?: string }>(result: T): T {
+  return { ...result, output: redactUrlCredentials(result.output), ...(result.stdout === undefined ? {} : { stdout: redactUrlCredentials(result.stdout) }) };
+}
+
 /** The log line for such a route, with the reason when it failed. */
 function cliLogLine(what: string, result: { ok: boolean; output: string }): string {
   return `admin: ${what} via GUI -> ${result.ok ? "ok" : `failed: ${cliFailureReason(result.output)}`}`;
@@ -1552,7 +1566,7 @@ function claudeAuthStore(deps: AdminDeps): ClaudeCodeAuthStore {
   return store;
 }
 
-async function probeAnthropicApiKey(apiKey: string, probeFetch: (url: string, init: RequestInit) => Promise<Response> = fetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
+async function probeAnthropicApiKey(apiKey: string, probeFetch: (url: string, init: RequestInit) => Promise<Response> = proxiedFetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
   // The key's own model list where it answers; a key that cannot list is still tested below.
   const listed = await fetchClaudeModels("https://api.anthropic.com", { "x-api-key": apiKey }, probeFetch).catch(() => []);
   const models: ModelEntry[] = listed.length ? listed.map(({ line: _line, createdAt: _createdAt, ...model }) => model) : CLAUDE_MODEL_FALLBACK;
@@ -1806,8 +1820,22 @@ function withPresetOverrides(models: ModelEntry[], presetId: string | undefined)
   });
 }
 
+/** The proxy the router's own outbound traffic uses now; set by startAdmin from the live config. */
+let currentProxy: () => UpstreamProxyEnv | undefined = () => undefined;
+
+/**
+ * A provider check goes out the way that provider's turns do, so a green test means the real path
+ * works and a red one that it does not. Anthropic-shaped turns (api.anthropic.com, an
+ * anthropic-compatible URL) leave on the router's own agents, through the outbound proxy; every
+ * other provider (OpenAI-compatible, Google, Grok, ChatGPT) calls the global fetch, directly.
+ */
 async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
   return fetch(url, { ...init, signal: AbortSignal.timeout(8_000) });
+}
+
+/** `fetchWithTimeout` for a provider whose turns go through the outbound proxy (see there). */
+async function proxiedFetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  return fetchVia(currentProxy(), url, { ...init, signal: AbortSignal.timeout(8_000) });
 }
 
 /**
@@ -1829,7 +1857,7 @@ function presetProbeModel(presetId: string | undefined): string | undefined {
   return preset.fallbackModels.find((model) => (model.wire ?? preset.wire ?? "chat") === "chat")?.id;
 }
 
-async function probeProvider(body: ProbeRequest, probeFetch: (url: string, init: RequestInit) => Promise<Response> = fetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
+async function probeProvider(body: ProbeRequest, probeFetch: (url: string, init: RequestInit) => Promise<Response> = body.type === "anthropic-compatible" ? proxiedFetchWithTimeout : fetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
   const source = headerValue(body.headers);
   let models: ModelEntry[] = [];
   let modelsError: string | undefined;
@@ -1926,8 +1954,11 @@ const MEASURE_TIMEOUT_MS = 20_000;
 /** Models measured at once. One job is one provider and one key, so this is also its burst. */
 const MEASURE_CONCURRENCY = 4;
 
-async function measureFetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(MEASURE_TIMEOUT_MS) });
+/** A measurement goes out the way the provider's turns do (see `fetchWithTimeout`). */
+function measureFetchFor(type: Provider["type"]): (url: string, init: RequestInit) => Promise<Response> {
+  return (url, init) => type === "anthropic-compatible"
+    ? fetchVia(currentProxy(), url, { ...init, signal: AbortSignal.timeout(MEASURE_TIMEOUT_MS) })
+    : fetch(url, { ...init, signal: AbortSignal.timeout(MEASURE_TIMEOUT_MS) });
 }
 
 /** Drop finished jobs past their TTL. Run on each measure request, so no timer keeps the process up. */
@@ -2231,7 +2262,7 @@ async function runMeasureJob(jobId: string, providerName: string, models: string
   // No ladder from the provider, its preset or the config: find out per model whether it takes
   // effort at all (`discoverLadder`), rather than leave it stripped.
   const discover = effortUndeclared(provider);
-  const fetchImpl = deps.measureFetch ?? measureFetchWithTimeout;
+  const fetchImpl = deps.measureFetch ?? measureFetchFor(provider.type);
   const headers = "headers" in provider ? provider.headers : undefined;
   const sessionHeader = "sessionHeader" in provider ? provider.sessionHeader : undefined;
   const preset = "preset" in provider ? provider.preset : undefined;
@@ -2414,6 +2445,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
     runCli: deps.runCli ?? runCli, startCliDetached: deps.startCliDetached ?? startCliDetached,
   });
   deps = { ...deps, autoUpdater: updater };
+  currentProxy = () => outboundProxy(deps.config());
   // Every dataset the catalog loads or fetches also prices the requests from then on (prices.ts).
   const scores = new ModelScoreCatalog({ home: homeDir(), warn: message => deps.log.warn(message), onDataset: setAaPriceDataset, ...(deps.modelScoresFetch ? { fetch: deps.modelScoresFetch } : {}) });
   // Set again once the socket is bound (port 0 in tests); the Origin check below compares against it.
@@ -3153,7 +3185,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           ...(typeof probe.preset === "string" && probe.preset ? { preset: probe.preset } : {}),
           ...(typeof probe.probeModel === "string" ? { probeModel: probe.probeModel } : {}),
           ...(probe.wire === "chat" || probe.wire === "responses" ? { wire: probe.wire } : {}),
-        }, deps.probeModelFetch ?? fetchWithTimeout);
+        }, deps.probeModelFetch);
         // A provider being added gets the same blank-only fill as one already saved: Hive's `/models`
         // names its models and nothing else, and the form saves what the probe returns. A window the
         // vendor did report is kept, and one the catalogue cannot match is left blank.
@@ -3780,6 +3812,96 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         const r = await (deps.runCli ?? runCli)(["picker", enabled ? "on" : "off"]);
         deps.log.info(cliLogLine(`picker ${enabled ? "on" : "off"}`, r));
         sendJson(res, r.ok ? 200 : 500, cliReply(r));
+        return;
+      }
+      if (pathname === "/api/connection-probe" && method === "GET") {
+        // Whether a client that follows the settings would really get through: CONNECT to this
+        // router, TLS against its own CA, and one cheap upstream request. The settings files say
+        // what Claude was told to do; this says whether doing it works. Cached briefly, since the
+        // dashboard asks every few seconds and each probe is a request to the upstream.
+        const cached = probeCache.get(deps);
+        const lastRequestAt = deps.stats().lastMessageStartedAt ?? null;
+        // ?chain=0: only the router's own counters, no request to the upstream (Claude is on its default connection, so the path is not in question).
+        if (new URL(url, "http://127.0.0.1").searchParams.get("chain") === "0") {
+          sendJson(res, 200, { ok: false, detail: "not probed", ms: 0, checkedAt: Date.now(), skipped: true, lastRequestAt });
+          return;
+        }
+        if (cached && Date.now() - cached.checkedAt < PROBE_CACHE_MS) {
+          sendJson(res, 200, { ...cached, lastRequestAt });
+          return;
+        }
+        let running = probeRunning.get(deps);
+        if (!running) {
+          const cfg = deps.config();
+          running = (deps.chainProbe ?? chainProbe)({ host: cfg.listen.host, port: cfg.listen.port, caPem: certPaths(homeDir()).caPem, upstream: cfg.upstream, timeoutMs: PROBE_TIMEOUT_MS })
+            .then((result) => {
+              // The probe's failure text can quote the router's 502, which names the outbound proxy.
+              const entry = { ...result, detail: redactUrlCredentials(result.detail), checkedAt: Date.now() };
+              probeCache.set(deps, entry);
+              return entry;
+            })
+            .finally(() => probeRunning.delete(deps));
+          probeRunning.set(deps, running);
+        }
+        sendJson(res, 200, { ...(await running), lastRequestAt });
+        return;
+      }
+      if (pathname === "/api/direct" && (method === "GET" || method === "POST")) {
+        // Claude's own connection and back, through the CLI that owns the settings it changes
+        // (`direct on|off`). This router keeps running either way; Claude has to be reopened.
+        if (method === "GET") {
+          // Redacted as read: the CLI reports Claude's proxy settings as they are, a foreign proxy's password included.
+          const r = withoutCliCredentials(await (deps.runCli ?? runCli)(["doctor", "--json"], 30_000));
+          const state = parseConnectionState(r.output);
+          if (!state) {
+            sendJson(res, 502, { error: "could not read the connection state", output: r.output.slice(-2000) });
+            return;
+          }
+          // When Claude was taken off the router (the snapshot `direct on` keeps is written then): a
+          // request after that instant is from a Claude that has not been reopened, one before it is not.
+          let switchedAt: number | undefined;
+          try { switchedAt = Math.round(fs.statSync(path.join(homeDir(), "direct.json")).mtimeMs); } catch { /* no snapshot: not switched here */ }
+          sendJson(res, 200, switchedAt === undefined ? state : { ...state, switchedAt });
+          return;
+        }
+        let body: Buffer;
+        try {
+          body = await readBody(req);
+        } catch (e) {
+          sendJson(res, 400, { error: (e as Error).message });
+          return;
+        }
+        let direct: unknown;
+        try {
+          direct = (JSON.parse(body.toString("utf8")) as { direct?: unknown }).direct;
+        } catch {
+          sendJson(res, 400, { error: "invalid JSON" });
+          return;
+        }
+        if (typeof direct !== "boolean") {
+          sendJson(res, 400, { error: "expected {direct: boolean}" });
+          return;
+        }
+        // A refusal quotes the HTTPS_PROXY it would not touch, as it is written in settings.json.
+        const r = withoutCliCredentials(await (deps.runCli ?? runCli)(["direct", direct ? "on" : "off", "--json"], 90_000));
+        deps.log.info(cliLogLine(`direct ${direct ? "on" : "off"}`, r));
+        // The CLI exits 0 when it declines to switch, so its own verdict decides, not the exit code. It
+        // is read from stdout alone: a Node warning on stderr comes after it in the combined output.
+        if (!r.ok) {
+          sendJson(res, 500, cliReply(r));
+          return;
+        }
+        const verdict = parseDirectResult(r.stdout ?? r.output);
+        if (!verdict) {
+          // A run whose verdict cannot be read may have declined: it is never reported as a switch.
+          sendJson(res, 502, { ok: false, output: r.output, error: "could not read the result of the switch" });
+          return;
+        }
+        if (!verdict.ok) {
+          sendJson(res, 409, { ok: false, output: r.output, error: verdict.detail || "the switch was refused" });
+          return;
+        }
+        sendJson(res, 200, { ...cliReply(r), ...(verdict.changed ? {} : { changed: false, detail: verdict.detail }) });
         return;
       }
       if (pathname === "/api/update" && (method === "GET" || method === "POST")) {
