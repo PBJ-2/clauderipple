@@ -3260,8 +3260,11 @@ export class Sessions {
     }
     const desktopId = follower?.sdkSessionId ?? id;
     const process = this.desktop?.liveProcess(desktopId);
-    // A late approval card outlives the main-loop status, including a registry-idle wake-up.
-    if (process?.modTurn === "idle" && (this.opts.permissions.pending(id).length || this.bridgeState(process) === "waiting")) return;
+    // A late approval card outlives the main-loop status, including a registry-idle wake-up, and the mod's idle marker
+    // (it expires after a minute, and an approval wait is often longer): an ordinary message is never released while
+    // Remote Control reports the wait or the host holds an open approval. Only the person's own steer goes on, into the
+    // turn that waits.
+    if ((this.opts.permissions.pending(id).length || this.approvals.active(desktopId).length || process && this.bridgeState(process) === "waiting") && (head.steer !== true || process?.modTurn === "idle")) return;
     if (this.modBound(id, desktopId, head) && this.appBusy(desktopId)) {
       // A turn runs in the app: someone typed there, which lifts a Stop's hold (or a turn this host sent, after which none stood).
       this.stoppedApps.delete(desktopId);
@@ -5643,6 +5646,9 @@ export class Sessions {
       this.opts.permissions.decide(pending.id, "deny", reason);
     }
     this.clearPermissionAttention(id);
+    // The message that superseded the prompts was queued (and its drain refused) while they stood: now they are denied
+    // nothing holds it back, and the next poll need not be waited for.
+    if (this.sendQueue.items(id).length) void this.drainQueue(id);
   }
 
   /** `pressedAt`: when the host received the Stop (the mod stops only a turn that started no later: modAbort). */

@@ -189,3 +189,36 @@ test("M8: live words of the new conversation reach the record that followed a /c
   report(bridgeId, "옛 대화", 0);
   assert.deepEqual(appended.flatMap(e => e.kind === "delta" ? [e.text] : []), ["새 대화"], "the conversation the app left is not");
 });
+
+// ---- Red team round 2 (2026-12-18) -------------------------------------------------------------------------------
+
+test("R2 H2: a queued message is not released after the mod's idle marker has expired while Remote Control still reports an approval wait", async t => {
+  const f = bridgeFixture(t);
+  const process = f.registry.get(bridgeId)!;
+  process.status = "busy"; process.statusAt = f.now() - 100;
+  f.status("running");
+  f.sessions.log(bridgeId);
+  await tick(); await tick();
+  const report = reporter(f);
+  report("requesting");
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  f.status("requires_action");
+  f.advance();
+  await f.sessions.pollDesktop();
+  f.sessions.enqueue(bridgeId, "queued", "after this turn");
+  report("idle");
+  await tick(); await tick();
+  assert.equal(f.sessions.modInbox.pending(bridgeId).length, 0, "held while the idle marker is fresh");
+  // An approval wait longer than a minute: the mod's marker is gone, the registry reads idle, Remote Control still says requires_action.
+  f.setNow(f.now() + 61_000);
+  process.status = "idle"; process.statusAt = f.now();
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  await f.sessions.pollDesktop();
+  f.sessions.pollQueued();
+  await tick(); await tick();
+  assert.equal(f.sessions.list()[0]?.state, "waiting");
+  assert.equal(f.sessions.modInbox.pending(bridgeId).length, 0, "an ordinary queued message waits for the approval, whatever the idle markers say");
+  f.status("idle"); f.advance();
+  await f.sessions.pollDesktop(); f.sessions.pollQueued(); await tick(); await tick();
+  assert.equal(f.sessions.modInbox.pending(bridgeId)[0]?.itemId, "queued", "and goes once the wait is over");
+});
