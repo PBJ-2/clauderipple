@@ -384,3 +384,27 @@ test("M5: a long unfinished answer is carried whole, in bounded fragments", { ti
   assert.equal(said.length, 80_000);
   assert.equal(said, fragment.repeat(10));
 });
+
+test("R3: an unfinished answer cut inside an emoji is carried whole and the carry always advances", { timeout: 60_000 }, async t => {
+  // The mod's 8,192-unit report cap can end a fragment on the high half of an emoji whose low half comes in the next push.
+  // The carry then reached a lone high surrogate, cut it to an empty piece and looped forever, freezing the host.
+  const f = fixture(t, 12);
+  const preview = f.desktop.log(id);
+  const head = "a".repeat(8_191) + "\ud83d"; // ends on the high half of 😀
+  preview.append({ kind: "delta", msg: "emoji-block", text: head });
+  preview.append({ kind: "delta", msg: "emoji-block", text: "a".repeat(8_192) });
+  await f.desktop.whenImported(id);
+  const full = f.desktop.log(id);
+  const said = all(full).flatMap(event => event.kind === "delta" && event.msg === "emoji-block" ? [event.text] : []).join("");
+  assert.equal(said, head + "a".repeat(8_192));
+});
+
+test("R3: a block ending on a lone high surrogate is carried in pieces that are never empty", { timeout: 60_000 }, async t => {
+  const f = fixture(t, 12);
+  const preview = f.desktop.log(id);
+  preview.append({ kind: "delta", msg: "lone-block", text: "b".repeat(16_383) + "\ud83d" });
+  await f.desktop.whenImported(id);
+  const pieces = all(f.desktop.log(id)).flatMap(event => event.kind === "delta" && event.msg === "lone-block" ? [event.text] : []);
+  assert.ok(pieces.every(piece => piece.length > 0));
+  assert.equal(pieces.join(""), "b".repeat(16_383) + "\ud83d");
+});

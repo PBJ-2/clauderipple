@@ -641,7 +641,12 @@ export class EventLog {
     const bodies: EventBody[] = [];
     for (const { event, text } of blocks.values()) {
       for (let at = 0; at < text.length;) {
-        const piece = prefix(text.slice(at, at + LIVE_CARRY_CHARS), Math.min(LIVE_CARRY_CHARS, text.length - at));
+        // Only a cut between two pieces is moved off a surrogate pair; the last piece keeps the rest as it is (a block can
+        // end on a lone high surrogate while its low half is still on the way), and every piece holds at least one unit,
+        // so the loop always advances (red team round 3: an empty piece looped forever and froze the host).
+        const rest = text.length - at;
+        let piece = rest <= LIVE_CARRY_CHARS ? text.slice(at) : prefix(text.slice(at, at + LIVE_CARRY_CHARS), LIVE_CARRY_CHARS);
+        if (!piece) piece = text.slice(at, at + 1);
         bodies.push({ ...event, text: piece });
         at += piece.length;
       }
