@@ -5280,3 +5280,19 @@ test("a later turn of a side chat resumes its own fork, never the parent again",
   assert.equal(sideQuery.options[1]?.resume, FORK);
   assert.equal(sideQuery.options[1]?.forkSession, undefined);
 });
+
+test("concurrent retries of one side chat request make one fork, and a retry with other content is refused", async t => {
+  const PARENT = "55555555-5555-4555-8555-555555555555", FORK = "66666666-6666-4666-8666-666666666666";
+  const parentQuery = scriptedQuery({}, PARENT), sideQuery = scriptedQuery({}, FORK);
+  let calls = 0;
+  const f = fixture(t, {}, { queryFn: params => (calls++ === 0 ? parentQuery : sideQuery).queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  // Both requests are in flight before the first one's folder check finishes.
+  const [a, b] = await Promise.all([f.sessions.sideChat(parent, "dup-1", "what now?"), f.sessions.sideChat(parent, "dup-1", "what now?")]);
+  assert.equal(a, b, "the retry rides the first request");
+  await waitFor(() => f.sessions.summaryOf(a)?.state === "idle");
+  assert.equal(sideQuery.options.length, 1, "one fork was started");
+  assert.equal(calls, 2, "the parent and one side chat, no more");
+  await assert.rejects(f.sessions.sideChat(parent, "dup-1", "something else?"), /다른 내용이 이미 접수/);
+});
