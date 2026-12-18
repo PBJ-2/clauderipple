@@ -572,6 +572,20 @@ export class EventLog {
     return { events, more: remaining };
   }
 
+  /** The bytes `readAfter` would serve from `afterSeq` to the end, counted without reading; past `cap` it stops
+   * counting and answers something over `cap` (a reconnect only asks whether the gap is small enough to replay). */
+  bytesAfter(afterSeq: number, cap = Infinity, liveThinking = true): number {
+    this.assertOpen();
+    let bytes = 0;
+    for (let i = Math.max(0, Math.floor(afterSeq)); i < this.entries.length; i++) {
+      const entry = this.entries[i]!;
+      if ((!liveThinking && entry.desktopLive) || !this.visible(entry)) continue;
+      bytes += this.servedLength(entry, false);
+      if (bytes > cap) return bytes;
+    }
+    return bytes;
+  }
+
   /** The newest events, for a phone with no usable copy. Restatements are inert here (see `restate`). */
   tail(maxBytes = PAGE_CAP, liveThinking = true): { events: SessionEvent[]; hasOlder: boolean } {
     const { events, remaining } = this.page(this.entries.length - 1, -1, maxBytes, true, liveThinking);

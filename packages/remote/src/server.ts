@@ -29,8 +29,10 @@ import type { ActivityChange, ActivityStore } from "./activity-projection.ts";
 
 /** Stop writing to a client whose socket has this much queued; its pump resumes when it drains. */
 const HIGH_WATER = 1024 * 1024;
-/** A reconnecting client further behind than this many frames gets the tail instead of a replay. */
-const CATCHUP_FRAMES = 4;
+/** A reconnecting client further behind than this many bytes of events gets the tail instead of a replay, marked as a
+ * continuation of its epoch (`tail.keepThrough`) so it keeps its rows. It was 4 frames (~1 MB), and the phone replaced
+ * its whole history with the tail: the rows above and the reading place vanished (2026-12-18). */
+const CATCHUP_BYTES = 4 * 1024 * 1024;
 /** Ordinary events wait this long for company, so a burst of them is one `events` frame, not one per event. */
 const BATCH_MS = 80;
 /** Sent at once, with nothing held back: a permission request the phone must answer, and the decision that clears it. */
@@ -618,17 +620,19 @@ export class HostServer {
     c.attached.set(session, c.attached.get(session) ?? { epoch: log.epoch, seq: 0 });
     this.syncWatches();
     if (epoch === log.epoch && afterSeq !== undefined && afterSeq > 0 && afterSeq <= log.lastSeq) {
-      // Resume by seq, unless the gap is so large that replaying it would be slower than starting from the tail.
-      let cursor = afterSeq;
-      let frames = 0;
-      let hasVisible = false;
-      for (; frames < CATCHUP_FRAMES; frames++) {
-        const page = log.readAfter(cursor, undefined, "real", c.features.has("liveThinkingV1"));
-        hasVisible ||= page.events.some(event => !undrawn(event, c.features));
-        if (!page.more) break;
-        cursor = page.events.length ? page.events[page.events.length - 1]!.seq : log.lastSeq;
-      }
-      if (frames < CATCHUP_FRAMES) {
+      // Resume by seq: the phone keeps its rows and is sent exactly what it missed, unless the gap is so large that
+      // replaying it would be slower than a tail (which then says it continues the phone's epoch).
+      const liveThinking = c.features.has("liveThinkingV1");
+      const gap = log.bytesAfter(afterSeq, CATCHUP_BYTES, liveThinking);
+      if (gap <= CATCHUP_BYTES) {
+        let cursor = afterSeq;
+        let hasVisible = false;
+        for (;;) {
+          const page = log.readAfter(cursor, undefined, "real", liveThinking);
+          hasVisible ||= page.events.some(event => !undrawn(event, c.features));
+          if (hasVisible || !page.more) break;
+          cursor = page.events.length ? page.events[page.events.length - 1]!.seq : log.lastSeq;
+        }
         c.attached.set(session, { epoch: log.epoch, seq: afterSeq });
         // Already up to date: say so, or a reader showing its own saved copy cannot tell that the
         // copy is the computer's current one until something new happens.
@@ -640,6 +644,8 @@ export class HostServer {
         this.pump(c, session);
         return;
       }
+      this.sendTail(c, session, log, afterSeq);
+      return;
     }
     this.sendTail(c, session, log);
   }
@@ -681,9 +687,14 @@ export class HostServer {
     if (changed) this.syncWatches();
   }
 
-  private sendTail(c: Client, session: string, log: ReturnType<Sessions["log"]>): void {
+  /**
+   * The newest page. `keepThrough`: the phone resumed this epoch from that seq and the gap was too big to replay, so the
+   * tail says it continues the phone's copy (the phone merges rather than replaces).
+   */
+  private sendTail(c: Client, session: string, log: ReturnType<Sessions["log"]>, keepThrough?: number): void {
     if (c.ws.readyState !== c.ws.OPEN || !c.attached.has(session)) return;
     if (c.ws.bufferedAmount >= HIGH_WATER) {
+      // Later (from pump) without keepThrough: the cursor that phone sent may be stale by then; a plain tail is safe.
       c.pendingTail.add(session);
       this.retryPump(c, session);
       return;
@@ -694,7 +705,10 @@ export class HostServer {
     // A full page of live progress can otherwise leave a legacy phone with no first seq to page from.
     for (let more = 0; more < 16 && tail.hasOlder && tail.events.length && tail.events.every(event => undrawn(event, c.features)); more++) tail = log.before(tail.events[0]!.seq, undefined, liveThinking);
     c.attached.set(session, { epoch: log.epoch, seq: log.lastSeq });
-    this.send(c, { t: "events", session, epoch: log.epoch, events: tail.events, more: false, tail: { hasOlder: tail.hasOlder } });
+    // A preview of a big transcript's end has the rest of the conversation still being read: older pages exist.
+    const hasOlder = tail.hasOlder || !!this.opts.sessions.previewing?.(session);
+    const msg: HostMsg = { t: "events", session, epoch: log.epoch, events: tail.events, more: false, tail: { hasOlder, ...(keepThrough !== undefined ? { keepThrough } : {}) } };
+    this.send(c, msg);
   }
 
   // ---- sockets --------------------------------------------------------------------------------

@@ -872,8 +872,11 @@ export type HostMsg =
   | { t: "ready"; host: HostInfo; sessions: SessionSummary[]; groups?: string[] | undefined }
   | { t: "pong"; n: number }
   | { t: "denied"; reason: "token" }
-  /** Events after the client's seq. `more` means another frame follows at once. `tail` means older events exist before `events[0]`. */
-  | { t: "events"; session: string; epoch: string; events: SessionEvent[]; more: boolean; tail?: { hasOlder: boolean } }
+  /** Events after the client's seq. `more` means another frame follows at once. `tail` means older events exist before `events[0]`.
+   * `tail.keepThrough` (optional; a reconnect whose gap was too big to replay): the tail is of the SAME epoch the phone
+   * resumed with, and its rows up to that seq are still right. The phone merges by seq instead of replacing; the seqs
+   * between `keepThrough` and `events[0].seq` were not sent, and `history` with `beforeSeq: events[0].seq` fills them. */
+  | { t: "events"; session: string; epoch: string; events: SessionEvent[]; more: boolean; tail?: { hasOlder: boolean; keepThrough?: number } }
   /** Epoch actually read; absent on older hosts. A mismatched request gets no page and a fresh tail. */
   | { t: "history"; session: string; reqId: string; epoch?: string; events: SessionEvent[]; hasOlder: boolean }
   | { t: "sessions"; sessions: SessionSummary[]; groups?: string[] | undefined }
