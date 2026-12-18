@@ -6297,17 +6297,23 @@ export class Sessions {
   private appBusy(desktopId: string): boolean {
     if (!this.desktop) return false;
     const process = this.desktop.liveProcess(desktopId, 0);
-    if (process?.backgroundOnly && this.modTurnUnseen(desktopId, process.turnEndedAt)) return true;
+    // After the mod submitted a prompt, the turn it starts is the app's until it has begun and ended: the previous
+    // turn's idle (modTurn) says nothing about it, whether or not background work keeps the registry busy, so the next
+    // queued message is not offered in the gap before that turn shows. A session whose mod reports no activity has
+    // no such idle to mistake, and keeps the registry's word.
+    if (process && (process.backgroundOnly || process.modTurn) && this.modTurnUnseen(desktopId, process.turnEndedAt, process.status === "idle" ? process.statusAt : undefined)) return true;
     return process ? process.status !== "idle" : this.desktop.isOpen(desktopId);
   }
 
   /** The mod submitted a message after the conversation's last turn end, and the transcript has not
    * shown that turn yet: while background agents keep the registry busy, nothing else says it runs,
    * so the next queued message would follow it in at once. A minute without the turn appearing frees it. */
-  private modTurnUnseen(desktopId: string, endedAt: number | undefined): boolean {
+  private modTurnUnseen(desktopId: string, endedAt: number | undefined, registryIdleAt?: number): boolean {
     const at = this.modSubmitted.get(desktopId);
     if (at === undefined) return false;
     if (this.now() - at >= 60_000) { this.modSubmitted.delete(desktopId); return false; }
+    // The registry went idle after the submission: the turn it started has run and ended.
+    if (registryIdleAt !== undefined && registryIdleAt > at) return false;
     return endedAt === undefined || at > endedAt;
   }
 

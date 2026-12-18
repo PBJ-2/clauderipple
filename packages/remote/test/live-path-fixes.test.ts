@@ -52,3 +52,40 @@ test("H2: a queued message is not released while Remote Control still reports an
   await f.sessions.pollDesktop(); await tick();
   assert.equal(f.sessions.modInbox.pending(bridgeId)[0]?.itemId, "queued");
 });
+
+for (const rc of [true, false]) test(`H4: after a mod-completed turn releases message 1, message 2 waits for that turn to start and end, RC=${rc}`, async t => {
+  const f = bridgeFixture(t);
+  const process = f.registry.get(bridgeId)!;
+  if (!rc) delete process.bridgeSessionId;
+  process.status = "busy"; process.statusAt = f.now() - 100;
+  f.status("running");
+  f.sessions.log(bridgeId);
+  await tick(); await tick();
+  const report = reporter(f);
+  report("requesting");
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  f.sessions.enqueue(bridgeId, "q1", "first");
+  f.sessions.enqueue(bridgeId, "q2", "second");
+  await tick();
+  assert.equal(f.sessions.modInbox.pending(bridgeId).length, 0, "nothing is offered while the turn runs");
+  // The registry reads idle by the time the turn ends, as it does for a session with no background work.
+  process.status = "idle"; process.statusAt = f.now(); f.status("idle");
+  report("idle");
+  await tick(); await tick();
+  assert.deepEqual(f.sessions.modInbox.pending(bridgeId).map(offer => offer.itemId), ["q1"]);
+  f.advance();
+  assert.equal(f.sessions.modInbox.claim("q1"), true);
+  assert.equal(f.sessions.modInbox.result("q1", "submitted"), true);
+  await tick(); await tick(); await tick();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(f.sessions.modInbox.pending(bridgeId).map(offer => offer.itemId), [], "message 2 is not offered before message 1's turn has started and ended");
+  // Message 1's turn runs and ends: the mod reports both.
+  f.advance();
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  report("requesting", { status: { turnId: "next", phase: "requesting", startedAt: f.now(), phaseAt: f.now() } });
+  f.advance();
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  report("idle", { status: { turnId: "next", phase: "idle", startedAt: f.now(), phaseAt: f.now() } });
+  await tick(); await tick();
+  assert.deepEqual(f.sessions.modInbox.pending(bridgeId).map(offer => offer.itemId), ["q2"]);
+});
