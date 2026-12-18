@@ -134,3 +134,39 @@ test("M6: words of a failed request that the mod published first leave no row ab
   await wait(80);
   assert.deepEqual(shownText(appended), ["다시 쓴 답"], "the abandoned words are gone, the retry's words stay");
 });
+
+const toolStep = async (f: Awaited<ReturnType<typeof opened>>["f"]) => {
+  // Step 0 ended on a tool call: Remote Control names its line at once, the transcript writes it later.
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(stream({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_a", name: "Bash", input: {} } }));
+  f.emit(durable("tool-line", "msg_1", [{ type: "tool_use", id: "toolu_a", name: "Bash", input: { command: "ls" } }]));
+  f.emitEphemeral(stream({ type: "content_block_stop", index: 0 }));
+  f.emitEphemeral(stream({ type: "message_stop" }));
+  await wait(80);
+};
+const kinds = (events: SessionEvent[]) => events.flatMap(e => e.kind === "delta" ? [`delta:${e.text}`] : e.kind === "assistant" && e.tools.length ? [`tool:${e.tools.map(tool => tool.id).join()}`] : []);
+
+test("M7: the mod's next-step answer waits for the tool line Remote Control announced, so the line does not land below it", async t => {
+  const { f, appended } = await opened(t);
+  await toolStep(f);
+  const report = reporter(f);
+  report("requesting");
+  report("responding", { live: [{ turnId: "turn", step: 1, index: 0, offset: 0, text: "답변", kind: "text", startedAt: f.now() }] });
+  assert.deepEqual(kinds(appended), [], "the answer is held while the earlier line is missing");
+  report("responding", { live: [{ turnId: "turn", step: 1, index: 0, offset: 2, text: "입니다", kind: "text", startedAt: f.now() }] });
+  fs.appendFileSync(f.file, transcript("tool-line", "msg_1", { type: "tool_use", id: "toolu_a", name: "Bash", input: { command: "ls" } }));
+  await wait(250);
+  assert.deepEqual(kinds(appended), ["tool:toolu_a", "delta:답변", "delta:입니다"], "the line, then the answer's words in order and whole");
+});
+
+test("M7: the mod's answer is held for a bounded time only when the line never comes", async t => {
+  const { f, appended } = await opened(t);
+  await toolStep(f);
+  const report = reporter(f);
+  report("requesting");
+  report("responding", { live: [{ turnId: "turn", step: 1, index: 0, offset: 0, text: "답변", kind: "text", startedAt: f.now() }] });
+  assert.deepEqual(kinds(appended), []);
+  f.setNow(f.now() + 3_000);
+  await wait(250);
+  assert.deepEqual(kinds(appended), ["delta:답변"]);
+});

@@ -14,7 +14,7 @@ import { narrationBody } from "./narration.ts";
 import { genericBlocks } from "./generic-items.ts";
 import { shownPlan, TaskPlan } from "./task-plan.ts";
 import { BackgroundActivity, resumedAgentId } from "./background-activity.ts";
-import type { ActivityPush } from "./desktop-observation.ts";
+import type { ActivityPush, LiveFragment } from "./desktop-observation.ts";
 import type { ActivityStore, PushOutcome } from "./activity-projection.ts";
 import { toolInput } from "./tool-details.ts";
 import type { PushContext } from "./push-content.ts";
@@ -551,6 +551,13 @@ interface DesktopStream {
   lines: boolean;
   /** Older phones can already draw agy progress. Every other desktop model needs the fixed timeline fold. */
   legacyProgress: boolean;
+  /** The top-level message ended (message_stop) and no later one has started: words that come now are a later step's. */
+  ended: boolean;
+  /** The mod's live fragments held behind a line Remote Control announced and the transcript has not written, in the
+   * order they arrived (a later fragment of the same block needs the earlier ones, so none is dropped). */
+  modHeld: { session: string; producer: string; block: LiveFragment }[];
+  modTimer: ReturnType<typeof setTimeout> | null;
+  modHeldSince: number | null;
 }
 /** The SDK's model key without the `@effort` a routed model carries. */
 const windowKey = (model: string): string => model.replace(/@[^@]*$/, "");
@@ -2105,6 +2112,51 @@ export class Sessions {
     return cliId;
   }
 
+  /** Whether lines Remote Control announced for an earlier message are still missing from the transcript. A message
+   * that ended (message_stop) leaves its own pending lines behind any words that come after it. */
+  private streamBarrier(stream: DesktopStream): boolean {
+    return [...stream.awaiting.values()].some(message => message !== stream.message || stream.ended);
+  }
+
+  /** The mod's fragment into the log under its row key; false when the write failed (the transcript still brings the words). */
+  private publishLive(id: string, session: string, producer: string, block: LiveFragment, stream: DesktopStream | undefined): boolean {
+    const delta = this.desktop?.keysFor(session).fragment(block, producer, stream?.blocks.get(block.index));
+    if (!delta) return true;
+    try {
+      this.appendFor(id, block.kind === "text" ? { kind: "delta", msg: delta.key, text: delta.text }
+        : { kind: "thinking", msg: delta.key, block: 0, text: delta.text, delta: true, ...(!stream?.legacyProgress && { desktopLive: true as const }) }, true, true);
+      return true;
+    } catch { this.opts.log?.("[desktop stream] preview write failed; awaiting transcript"); return false; }
+  }
+
+  private holdModLive(id: string): void {
+    const stream = this.desktopStreams.get(id);
+    if (!stream || stream.modTimer) return;
+    stream.modTimer = setTimeout(() => { stream.modTimer = null; this.flushModHeld(id); }, 120);
+  }
+
+  /** Release the held fragments once the earlier lines are in the log, or after STREAM_ORDER_WAIT_MS, or at once when forced. */
+  private flushModHeld(id: string, force = false): void {
+    const stream = this.desktopStreams.get(id);
+    if (!stream) return;
+    if (stream.modTimer) { clearTimeout(stream.modTimer); stream.modTimer = null; }
+    if (!stream.modHeld.length) { stream.modHeldSince = null; return; }
+    const r = this.records.get(id);
+    if (!force && this.streamBarrier(stream) && !this.shuttingDown) {
+      if (r) { try { this.tailBridge(r); } catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${id}: ${String(error)}`); } }
+      if (this.streamBarrier(stream)) {
+        const now = this.now();
+        stream.modHeldSince ??= now;
+        if (now - stream.modHeldSince < STREAM_ORDER_WAIT_MS) { this.holdModLive(id); return; }
+        // The lines did not come: let the words go rather than hold them for good.
+        stream.awaiting.clear();
+      }
+    }
+    stream.modHeldSince = null;
+    if (this.shuttingDown) { stream.modHeld.length = 0; return; }
+    for (const held of stream.modHeld.splice(0)) if (!this.publishLive(id, held.session, held.producer, held.block, stream)) break;
+  }
+
   /** Only act on activity that survived the producer/generation/sequence and ended-turn checks. */
   receiveActivity(store: ActivityStore, body: ActivityPush): PushOutcome {
     const id = this.activityTarget(body.session);
@@ -2118,12 +2170,16 @@ export class Sessions {
       for (const block of body.live) {
         if (block.turnId !== turn && !(status?.phase === "idle" && status.turnId === block.turnId)) continue;
         const stream = this.desktopStreams.get(id);
-        const delta = keys.fragment(block, `${body.producer}:${body.generation}`, stream?.blocks.get(block.index));
-        if (!delta) continue;
-        try {
-          this.appendFor(id, block.kind === "text" ? { kind: "delta", msg: delta.key, text: delta.text }
-            : { kind: "thinking", msg: delta.key, block: 0, text: delta.text, delta: true, ...(!stream?.legacyProgress && { desktopLive: true as const }) }, true, true);
-        } catch { this.opts.log?.("[desktop stream] preview write failed; awaiting transcript"); break; }
+        const producer = `${body.producer}:${body.generation}`;
+        // Remote Control announced a line the transcript has not written: the mod's words, like Remote Control's own
+        // (flushDesktopStream), wait for it, or the line would land below them. What is held keeps its order.
+        if (stream && (stream.modHeld.length || this.streamBarrier(stream))) {
+          stream.modHeld.push({ session: body.session, producer, block });
+          stream.modHeldSince ??= this.now();
+          if (stream.modHeld.length > 512) this.flushModHeld(id, true); else this.holdModLive(id);
+          continue;
+        }
+        if (!this.publishLive(id, body.session, producer, block, stream)) break;
       }
     }
     if (!status || status.phase !== "idle" && turn !== status.turnId) return outcome;
@@ -5136,7 +5192,7 @@ export class Sessions {
   private desktopStream(id: string): DesktopStream {
     let stream = this.desktopStreams.get(id);
     if (!stream) {
-      stream = { message: null, blocks: new Map(), awaiting: new Map(), written: new Set(), timer: null, heldSince: null, lines: false, legacyProgress: false };
+      stream = { message: null, blocks: new Map(), awaiting: new Map(), written: new Set(), timer: null, heldSince: null, lines: false, legacyProgress: false, ended: false, modHeld: [], modTimer: null, modHeldSince: null };
       this.desktopStreams.set(id, stream);
     }
     return stream;
@@ -5147,6 +5203,9 @@ export class Sessions {
     const stream = this.desktopStreams.get(id);
     if (!stream) return;
     if (stream.timer) clearTimeout(stream.timer);
+    // A fragment still held would leave its block's later fragments without their start: it goes out now, in order.
+    this.flushModHeld(id, true);
+    if (stream.modTimer) clearTimeout(stream.modTimer);
     this.desktopStreams.delete(id);
   }
 
@@ -5178,6 +5237,7 @@ export class Sessions {
           catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); }
         }
         stream.message = typeof message === "string" && message ? message : null;
+        stream.ended = false;
         const model = object(event.message)?.model;
         stream.legacyProgress = typeof model === "string" && model.startsWith("agy-");
         stream.blocks.clear();
@@ -5205,6 +5265,7 @@ export class Sessions {
       }
       case "content_block_stop":
       case "message_stop":
+        if (event.type === "message_stop") stream.ended = true;
         this.flushDesktopStream(id);
         return;
     }
