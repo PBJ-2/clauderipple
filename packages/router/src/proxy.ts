@@ -105,6 +105,15 @@ const CLIENT_AUTH = new Set(["authorization", "x-api-key"]);
 const ERROR_HEAD_MAX = 4096;
 /** Methods safe to send twice (RFC 9110 §9.2.2), and so the only ones resent after a stale socket. */
 const IDEMPOTENT = new Set(["GET", "HEAD", "OPTIONS"]);
+/**
+ * How long an attempt through the outbound proxy may take to have its tunnel: the connection to the
+ * proxy and its answer to CONNECT. A proxy that takes the connection and never answers held a real
+ * turn until the client gave up. Past this Node fails the attempt with ERR_PROXY_TUNNEL, a failure
+ * of the proxy's that never counts toward the upstream's health (`dialedProxy`). After the tunnel
+ * stands the same value is only Node's idle event on the request, which nothing here acts on, so a
+ * long silence from the model is not cut.
+ */
+const PROXY_TUNNEL_TIMEOUT_MS = 20_000;
 
 /**
  * What an adapter is keyed by: a fingerprint of the provider's settings. It used to be the settings'
@@ -345,6 +354,8 @@ export type ProxyDeps = {
   /** Native Anthropic upstream seams for integration tests; production always uses port 443 and the default agent. */
   upstreamAgent?: https.Agent;
   upstreamPort?: number;
+  /** Test seam for PROXY_TUNNEL_TIMEOUT_MS. */
+  proxyTunnelTimeoutMs?: number;
   /** While engaged (a network switch, tether.ts), new model calls wait here instead of starting. */
   hold?: HoldGate;
   /** The folder the remote host keeps phone photos for app sessions in (`<host dir>/mod-photos`); tests inject a tmp dir. */
@@ -2624,6 +2635,9 @@ export class Proxy {
       let usedCredentialHeaders = { ...(chosen?.headers ?? {}) };
 
       const lib = target.protocol === "https:" ? https : http;
+      /** The proxy this turn's attempts go through, from the agent they are made on; undefined when direct. */
+      const viaProxy = dialedProxy(target.agent, target.protocol, target.host, target.port);
+      const tunnelTimeout = viaProxy && target.protocol === "https:" ? this.deps.proxyTunnelTimeoutMs ?? PROXY_TUNNEL_TIMEOUT_MS : undefined;
       /**
        * The attempt in flight. A routed turn may make more than one: when a credential is refused and
        * nothing has reached the client yet, the next credential takes over inside the same turn, so
@@ -2653,6 +2667,7 @@ export class Proxy {
           headers: attemptHeaders,
           agent: target.agent,
           ...(target.protocol === "https:" ? { servername: target.host } : {}),
+          ...(tunnelTimeout ? { timeout: tunnelTimeout } : {}),
         });
         upReq.on("error", onUpstreamError);
         upReq.on("response", onUpstreamResponse);
@@ -2755,7 +2770,7 @@ export class Proxy {
         // A dead proxy is not a stuck upstream: the connectivity check goes round the proxy, finds the
         // network fine, and would take the whole router down for it. Whether this attempt went through
         // one is the agent's own answer for this host, not the proxy setting as it reads now.
-        if (target.host === cfg.upstream && !dialedProxy(target.agent, target.protocol, target.host, target.port)) this.deps.health.failure(e);
+        if (target.host === cfg.upstream && !viaProxy) this.deps.health.failure(e);
         // Nothing reached the provider, so this says nothing about the credential — but it does say
         // the route is unusable for a moment, and a pool with somewhere else to go should use it.
         if (penalised) chargeCredential(penalised.provider, penalised.id, 0);

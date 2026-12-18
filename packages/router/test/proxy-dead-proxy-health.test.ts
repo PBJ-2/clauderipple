@@ -29,7 +29,7 @@ function closedPort(): Promise<number> {
   });
 }
 
-async function rig(patch: Partial<Config>, upstreamPort: number, host = "localhost") {
+async function rig(patch: Partial<Config>, upstreamPort: number, host = "localhost", seams: { proxyTunnelTimeoutMs?: number } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-dead-proxy-"));
   const ca = createCa({ cn: "clauderipple dead proxy test" });
   fs.writeFileSync(path.join(home, "ca.pem"), ca.certPem);
@@ -50,6 +50,7 @@ async function rig(patch: Partial<Config>, upstreamPort: number, host = "localho
     home,
     requests,
     upstreamPort,
+    ...seams,
   });
   await proxy.listen();
   /** One bootstrap request through the router: the status it was answered with, and the answer's first bytes. */
@@ -149,5 +150,22 @@ test("a proxy's password is in neither the client's 502 nor the router's logs", 
   } finally {
     r.stop();
     refusing.close();
+  }
+});
+
+test("a proxy that takes the connection and never answers CONNECT fails the turn in bounded time", async () => {
+  const silent = net.createServer(() => { /* reads the CONNECT and says nothing */ });
+  await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  const r = await rig({ upstreamProxy: `http://127.0.0.1:${(silent.address() as net.AddressInfo).port}` }, 443, "upstream.test", { proxyTunnelTimeoutMs: 300 });
+  try {
+    const started = Date.now();
+    const answer = await r.exchange();
+    assert.equal(answer.status, 502);
+    assert.match(answer.text, /tunnel timed out/);
+    assert.ok(Date.now() - started < 5_000, "answered at the deadline, not when the client gives up");
+    assert.deepEqual(r.counted(), [], "the proxy's silence is not the upstream's");
+  } finally {
+    r.stop();
+    silent.close();
   }
 });
