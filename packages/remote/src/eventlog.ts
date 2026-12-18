@@ -763,12 +763,22 @@ export class EventLog {
   /**
    * Moves the log's directory to `dir` (which must not exist) and goes on there, open: same epoch, same seqs, nothing
    * read again. Reopening a big log rebuilds its index from every segment (about 0.6 s for 90k events), which is what
-   * a snapshot taken over as a host record's log must not cost the loop. Open handles follow the files they name.
+   * a snapshot taken over as a host record's log must not cost the loop.
+   * Windows refuses to rename a directory while a file in it is open (EPERM, 2026-12-18 CI: every snapshot fell back
+   * to a second full import under a new epoch), so every handle is let go first and the newest segment's is opened
+   * again where the files are afterwards (moved, or still in place when the rename failed). Sealed segments reopen
+   * on their next read.
    */
   moveTo(dir: string): void {
     this.assertOpen();
-    renameSync(this.dir, dir);
-    this.dir = dir;
-    for (const segment of this.segments) segment.file = join(dir, basename(segment.file));
+    const appended = this.segments.filter(segment => segment.fd >= 0);
+    for (const segment of this.segments) releaseSegment(segment);
+    try {
+      renameSync(this.dir, dir);
+      this.dir = dir;
+      for (const segment of this.segments) segment.file = join(dir, basename(segment.file));
+    } finally {
+      for (const segment of appended) segment.fd = openSync(segment.file, "a+", 0o600);
+    }
   }
 }
