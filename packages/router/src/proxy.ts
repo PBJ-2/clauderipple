@@ -65,7 +65,7 @@ import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usag
 import { cardReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, estimateInputTokens, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, outboundProxy, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
-import { agentOptions, dialedProxy, isLoopbackHost, proxiedAgent, proxyKey, redactUrlCredentials, type UpstreamProxyEnv } from "./upstream-proxy.ts";
+import { agentOptions, dialedProxy, isLoopbackHost, proxiedAgent, proxyAuthorization, proxyKey, redactUrlCredentials, type UpstreamProxyEnv } from "./upstream-proxy.ts";
 import type { CertStore } from "./certs.ts";
 import { chatPickerModels, injectPickerModels, isBootstrapPath, targetModelWindow } from "./picker.ts";
 import { effortLevelsForModel } from "./admin.ts";
@@ -2638,6 +2638,20 @@ export class Proxy {
       /** The proxy this turn's attempts go through, from the agent they are made on; undefined when direct. */
       const viaProxy = dialedProxy(target.agent, target.protocol, target.host, target.port);
       const tunnelTimeout = viaProxy && target.protocol === "https:" ? this.deps.proxyTunnelTimeoutMs ?? PROXY_TUNNEL_TIMEOUT_MS : undefined;
+      // A plain-http request through the proxy names its target in the request line. Node writes that
+      // line from the Host it reads off object headers; given the raw header list used here it read
+      // none and named "localhost", and the Proxy-Authorization it adds never reached the wire either
+      // (measured, Node 24.15). Both are spelled out for it.
+      const plainProxied = viaProxy !== undefined && target.protocol === "http:";
+      const proxyAuth = plainProxied ? proxyAuthorization(viaProxy) : undefined;
+      const targetPath = target.basePath ? target.basePath + path : path;
+      /** The attempt's headers with the proxy's credentials, where the proxy wants them, in place of any other. */
+      const withProxyAuth = (list: string[]): string[] => {
+        if (!proxyAuth) return list;
+        const out: string[] = [];
+        for (let i = 0; i < list.length; i += 2) if (list[i]!.toLowerCase() !== "proxy-authorization") out.push(list[i]!, list[i + 1]!);
+        return [...out, "proxy-authorization", proxyAuth];
+      };
       /**
        * The attempt in flight. A routed turn may make more than one: when a credential is refused and
        * nothing has reached the client yet, the next credential takes over inside the same turn, so
@@ -2663,8 +2677,8 @@ export class Proxy {
           host: target.host,
           port: target.port,
           method,
-          path: target.basePath ? target.basePath + path : path,
-          headers: attemptHeaders,
+          path: plainProxied ? `http://${target.port === 80 ? target.host : `${target.host}:${target.port}`}${targetPath}` : targetPath,
+          headers: withProxyAuth(attemptHeaders),
           agent: target.agent,
           ...(target.protocol === "https:" ? { servername: target.host } : {}),
           ...(tunnelTimeout ? { timeout: tunnelTimeout } : {}),

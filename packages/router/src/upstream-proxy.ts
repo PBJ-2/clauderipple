@@ -153,6 +153,13 @@ export function dialedProxy(agent: object | undefined, protocol: "http:" | "http
   return url;
 }
 
+/** The Proxy-Authorization value for a proxy URL with credentials, built as Node builds it; undefined without. */
+export function proxyAuthorization(proxyUrl: string): string | undefined {
+  const url = new URL(proxyUrl);
+  if (!url.username && !url.password) return undefined;
+  return `Basic ${Buffer.from(`${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`).toString("base64")}`;
+}
+
 const dispatchers = new Map<string, EnvHttpProxyAgent>();
 
 /**
