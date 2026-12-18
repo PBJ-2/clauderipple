@@ -726,6 +726,10 @@ export class Sessions {
     if (process.modTurn) {
       const record = this.recordForCli(process.sessionId) ?? this.records.get(process.sessionId);
       if (record?.state === "waiting" && this.opts.permissions.pending(record.id).length) return "waiting";
+      // The mod reports the main loop's activity, not the approval it is stopped on: a wait Remote Control currently
+      // reports (a session nobody opened has no local permission record to say it) or an approval the host already
+      // holds takes precedence, so the row, its attention and its alert do not read as plain running.
+      if ((id && this.bridgeStates.get(id)?.state === "waiting") || this.approvals.active(process.sessionId).length) return "waiting";
       return process.modTurn;
     }
     const cached = id ? this.bridgeStates.get(id)?.state : undefined;
@@ -3196,7 +3200,7 @@ export class Sessions {
     const desktopId = follower?.sdkSessionId ?? id;
     const process = this.desktop?.liveProcess(desktopId);
     // A late approval card outlives the main-loop status, including a registry-idle wake-up.
-    if (process?.modTurn === "idle" && this.opts.permissions.pending(id).length) return;
+    if (process?.modTurn === "idle" && (this.opts.permissions.pending(id).length || this.bridgeState(process) === "waiting")) return;
     if (this.modBound(id, desktopId, head) && this.appBusy(desktopId)) {
       // A turn runs in the app: someone typed there, which lifts a Stop's hold (or a turn this host sent, after which none stood).
       this.stoppedApps.delete(desktopId);
