@@ -4183,7 +4183,7 @@ export class Sessions {
   private async createSideChat(parent: string, clientMsgId: string, text: string): Promise<string> {
     // These act on the session they are sent to (a new conversation, an archive): there is no question to answer here,
     // and the first send would refuse them after the record was made. Refused before anything is.
-    if (CLEAR_TEXT.test(text) || /^\/exit\s*$/.test(text)) throw new CodedError("side_chat_command", "이 명령은 사이드 채팅으로 보낼 수 없습니다. 질문을 입력해 주세요.");
+    if (CLEAR_TEXT.test(text) || /^\/exit\s*$/.test(text)) throw new CodedError("side_chat_command", "이 명령은 사이드 채팅에서 사용할 수 없습니다. 질문을 입력해 주세요.");
     if (!this.has(parent)) throw new Error("no such session");
     const record = this.records.get(parent);
     if (record?.sideChat) throw new CodedError("side_chat_nested", "사이드 채팅 안에서는 새 사이드 채팅을 열 수 없습니다.");
