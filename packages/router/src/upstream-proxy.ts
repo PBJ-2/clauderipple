@@ -36,6 +36,17 @@ export function parseProxyUrl(value: string): { ok: true; url: URL } | { ok: fal
   return { ok: true, url };
 }
 
+/**
+ * `text` with the user:password part of every URL in it removed. Node names the proxy by its full
+ * URL in a tunnel failure ("Failed to establish tunnel to api.anthropic.com:443 via
+ * http://user:secret@proxy:3128: HTTP/1.1 407 ..."), and the CLI quotes a foreign HTTPS_PROXY as
+ * it found it: neither may reach a log, a client's error body or the dashboard with its password.
+ */
+export function redactUrlCredentials(text: string): string {
+  // Greedy up to the last "@" before the path: a password typed with a bare "@" goes as a whole.
+  return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, "$1");
+}
+
 /** Any 127.x.x.x, localhost or ::1: this machine itself. NO_PROXY cannot say "all of 127/8", so callers check this. */
 export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
@@ -121,7 +132,20 @@ export function fetchVia(proxy: UpstreamProxyEnv | undefined, url: string, init:
     });
     dispatchers.set(key, dispatcher);
   }
-  return undiciFetch(url, { ...init, dispatcher } as Parameters<typeof undiciFetch>[1]) as unknown as Promise<Response>;
+  return (undiciFetch(url, { ...init, dispatcher } as Parameters<typeof undiciFetch>[1]) as unknown as Promise<Response>).catch((e: unknown) => {
+    throw withoutUrlCredentials(e);
+  });
+}
+
+/** The error with the credentials taken out of its message and its cause's: callers quote both. */
+function withoutUrlCredentials(e: unknown): unknown {
+  for (let error = e, depth = 0; error instanceof Error && depth < 4; error = error.cause, depth++) {
+    const clean = redactUrlCredentials(error.message);
+    if (clean !== error.message) {
+      try { error.message = clean; } catch { /* a read-only message (DOMException) carries no URL */ }
+    }
+  }
+  return e;
 }
 
 /**

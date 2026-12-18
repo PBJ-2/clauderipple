@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { proxyNodeProblem, fetchVia, isLoopbackHost, isProxyConnectError, parseProxyUrl, proxyKey, upstreamProxyEnv } from "../src/upstream-proxy.ts";
+import { proxyNodeProblem, fetchVia, isLoopbackHost, isProxyConnectError, parseProxyUrl, proxyKey, redactUrlCredentials, upstreamProxyEnv } from "../src/upstream-proxy.ts";
 
 const OWN = [8790, 8791, 8792];
 
@@ -123,4 +123,30 @@ test("a Node that ignores the proxy option is refused rather than silently going
   for (const ok of ["24.5.0", "24.5.1", "24.10.0", "25.0.0", "26.9.0"]) assert.equal(proxyNodeProblem(ok), null, ok);
   // This test runs on a Node the project supports, so a saved proxy validates here.
   assert.equal(proxyNodeProblem(), null);
+});
+
+test("a proxy's credentials are taken out of any message that quotes its URL", () => {
+  // Node 24.15's ERR_PROXY_TUNNEL message, as measured with an authenticating proxy answering 407.
+  const tunnel = "Failed to establish tunnel to example.invalid:443 via http://user:s3cret@127.0.0.1:60719: HTTP/1.1 407 Proxy Authentication Required";
+  assert.equal(redactUrlCredentials(tunnel), "Failed to establish tunnel to example.invalid:443 via http://127.0.0.1:60719: HTTP/1.1 407 Proxy Authentication Required");
+  // The CLI quotes a foreign HTTPS_PROXY as written, a bare "@" in its password included.
+  assert.equal(redactUrlCredentials("left HTTPS_PROXY=HTTPS://corp:p@ss@proxy.corp:8443/ (not ClaudeRipple's)"), "left HTTPS_PROXY=HTTPS://proxy.corp:8443/ (not ClaudeRipple's)");
+  assert.equal(redactUrlCredentials("two: http://a:1@x.test and https://b@y.test/p?q=c@d"), "two: http://x.test and https://y.test/p?q=c@d");
+  assert.equal(redactUrlCredentials("no URL here, user@example.com stays"), "no URL here, user@example.com stays");
+});
+
+test("fetchVia's failure through an authenticating proxy does not quote its password", async () => {
+  const http = await import("node:http");
+  const proxy = http.createServer();
+  proxy.on("connect", (_req, socket) => { socket.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"); });
+  await new Promise<void>((ok) => proxy.listen(0, "127.0.0.1", ok));
+  try {
+    const env = upstreamProxyEnv(`http://user:s3cret@127.0.0.1:${(proxy.address() as { port: number }).port}`, {}, OWN);
+    const error = await fetchVia(env, "https://upstream.test/", { signal: AbortSignal.timeout(3000) }).then(() => null, (e: Error) => e);
+    assert.ok(error);
+    const text = [error.message, (error.cause as Error | undefined)?.message ?? ""].join(" ");
+    assert.doesNotMatch(text, /s3cret/);
+  } finally {
+    proxy.closeAllConnections(); proxy.close();
+  }
 });

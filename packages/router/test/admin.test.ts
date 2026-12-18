@@ -5156,6 +5156,27 @@ test("/api/direct goes by the CLI's own verdict, since it exits 0 when it declin
   }, { runCli });
 });
 
+test("/api/direct and /api/connection-probe never pass on a proxy's password", async () => {
+  const foreign = "http://corp:s3cret@proxy.corp:3128";
+  const runCli = async (args: string[]) => args[0] === "doctor"
+    ? { ok: true, output: JSON.stringify({ mode: "mixed", desktop: { proxy: "none" }, cli: { proxy: foreign }, problems: [] }) }
+    : { ok: true, output: JSON.stringify({ ok: false, mode: "ripple", restartClaude: true, detail: `left HTTPS_PROXY=${foreign} (not ClaudeRipple's)` }) };
+  const chainProbe = async () => ({ ok: false, detail: `router answered 502: Failed to establish tunnel to api.anthropic.com:443 via ${foreign}: HTTP/1.1 407`, ms: 3 });
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const state = await (await fetch(`${base()}:${port}/api/direct`)).text();
+    assert.match(state, /proxy\.corp:3128/);
+    assert.doesNotMatch(state, /s3cret/);
+    const refused = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct: true }) });
+    assert.equal(refused.status, 409);
+    const text = await refused.text();
+    assert.match(text, /left HTTPS_PROXY=http:\/\/proxy\.corp:3128/);
+    assert.doesNotMatch(text, /s3cret/);
+    const probe = await (await fetch(`${base()}:${port}/api/connection-probe`)).text();
+    assert.match(probe, /407/);
+    assert.doesNotMatch(probe, /s3cret/);
+  }, { runCli, chainProbe });
+});
+
 test("/api/connection-probe runs the chain probe once per window and reports the last model request apart from it", async () => {
   let calls = 0;
   const chainProbe = async () => { calls++; return { ok: calls > 1, detail: calls > 1 ? "upstream answered HTTP/1.1 401 Unauthorized" : "timeout", ms: 12 }; };

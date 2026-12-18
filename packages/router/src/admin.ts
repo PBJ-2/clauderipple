@@ -41,7 +41,7 @@ export { parseUpdateCheck, type UpdateCheck } from "./cli-control.ts";
 import { fileURLToPath } from "node:url";
 import type { Config, Provider, ProviderCredential, ProviderModel } from "./config.ts";
 import { withFileLock, writeJsonAtomic } from "./locked-file.ts";
-import { fetchVia, type UpstreamProxyEnv } from "./upstream-proxy.ts";
+import { fetchVia, redactUrlCredentials, type UpstreamProxyEnv } from "./upstream-proxy.ts";
 import { adminPort, headerValueProblem, homeDir, outboundProxy, searchProviderFor, ssidProblem, validate } from "./config.ts";
 export { adminPort } from "./config.ts";
 import { accountDisplayName, agentRenames, generatedAgents, savedWorkerAgents } from "./agents.ts";
@@ -1488,6 +1488,11 @@ export function cliFailureReason(output: string): string {
  */
 function cliReply(result: { ok: boolean; output: string }): { ok: boolean; output: string; error?: string } {
   return result.ok ? { ok: true, output: result.output } : { ok: false, output: result.output, error: cliFailureReason(result.output) };
+}
+
+/** A CLI result with the credentials taken out of every URL it quotes, for routes that report proxy settings. */
+function withoutCliCredentials<T extends { ok: boolean; output: string }>(result: T): T {
+  return { ...result, output: redactUrlCredentials(result.output) };
 }
 
 /** The log line for such a route, with the reason when it failed. */
@@ -3816,7 +3821,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           const cfg = deps.config();
           running = (deps.chainProbe ?? chainProbe)({ host: cfg.listen.host, port: cfg.listen.port, caPem: certPaths(homeDir()).caPem, upstream: cfg.upstream, timeoutMs: PROBE_TIMEOUT_MS })
             .then((result) => {
-              const entry = { ...result, checkedAt: Date.now() };
+              // The probe's failure text can quote the router's 502, which names the outbound proxy.
+              const entry = { ...result, detail: redactUrlCredentials(result.detail), checkedAt: Date.now() };
               probeCache.set(deps, entry);
               return entry;
             })
@@ -3830,7 +3836,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         // Claude's own connection and back, through the CLI that owns the settings it changes
         // (`direct on|off`). This router keeps running either way; Claude has to be reopened.
         if (method === "GET") {
-          const r = await (deps.runCli ?? runCli)(["doctor", "--json"], 30_000);
+          // Redacted as read: the CLI reports Claude's proxy settings as they are, a foreign proxy's password included.
+          const r = withoutCliCredentials(await (deps.runCli ?? runCli)(["doctor", "--json"], 30_000));
           const state = parseConnectionState(r.output);
           if (!state) {
             sendJson(res, 502, { error: "could not read the connection state", output: r.output.slice(-2000) });
@@ -3861,7 +3868,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 400, { error: "expected {direct: boolean}" });
           return;
         }
-        const r = await (deps.runCli ?? runCli)(["direct", direct ? "on" : "off", "--json"], 90_000);
+        // A refusal quotes the HTTPS_PROXY it would not touch, as it is written in settings.json.
+        const r = withoutCliCredentials(await (deps.runCli ?? runCli)(["direct", direct ? "on" : "off", "--json"], 90_000));
         deps.log.info(cliLogLine(`direct ${direct ? "on" : "off"}`, r));
         // The CLI exits 0 when it declines to switch, so its own verdict decides, not the exit code.
         const verdict = r.ok ? parseDirectResult(r.output) : null;

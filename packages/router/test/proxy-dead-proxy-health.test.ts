@@ -40,18 +40,20 @@ async function rig(patch: Partial<Config>, upstreamPort: number, host = "localho
   const counted: string[] = [];
   const failure = health.failure.bind(health);
   health.failure = (e: unknown) => { counted.push((e as NodeJS.ErrnoException).code ?? "?"); failure(e); };
+  const log = new Logger(path.join(home, "router.log"), 1e6, 1, false);
+  const requests = new RequestLog(path.join(home, "requests.jsonl"));
   const proxy = new Proxy({
     config: () => cfg,
-    log: new Logger(path.join(home, "router.log"), 1e6, 1, false),
+    log,
     certs: new CertStore(home),
     health,
     home,
-    requests: new RequestLog(path.join(home, "requests.jsonl")),
+    requests,
     upstreamPort,
   });
   await proxy.listen();
-  /** One bootstrap request through the router, answered with the status it gave. */
-  const send = async (): Promise<number> => {
+  /** One bootstrap request through the router: the status it was answered with, and the answer's first bytes. */
+  const exchange = async (): Promise<{ status: number; text: string }> => {
     const socket = net.connect(proxyPort, "127.0.0.1");
     await new Promise<void>((resolve) => socket.once("connect", resolve));
     socket.write(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n\r\n`);
@@ -61,10 +63,17 @@ async function rig(patch: Partial<Config>, upstreamPort: number, host = "localho
     secure.write(`GET /api/bootstrap HTTP/1.1\r\nHost: ${host}\r\ncontent-length: 0\r\n\r\n`);
     const first = await new Promise<Buffer>((resolve) => secure.once("data", resolve));
     secure.destroy();
-    return Number(/^HTTP\/1\.1 (\d{3})/.exec(first.toString("latin1"))?.[1] ?? 0);
+    const text = first.toString("latin1");
+    return { status: Number(/^HTTP\/1\.1 (\d{3})/.exec(text)?.[1] ?? 0), text };
   };
   return {
-    send,
+    send: async () => (await exchange()).status,
+    exchange,
+    /** What the router wrote to its own log and request log so far. */
+    written: async () => {
+      await Promise.all([log.flush(), requests.flush()]);
+      return fs.readdirSync(home).filter((name) => /\.(log|jsonl)$/.test(name)).map((name) => fs.readFileSync(path.join(home, name), "utf8")).join("\n");
+    },
     counted: () => counted,
     stop: () => {
       proxy.close();
@@ -93,5 +102,29 @@ test("the same refusal from the upstream itself is still counted", async () => {
     assert.deepEqual(r.counted(), ["ECONNREFUSED"]);
   } finally {
     r.stop();
+  }
+});
+
+test("a proxy's password is in neither the client's 502 nor the router's logs", async () => {
+  // An authenticating proxy that turns the router's credentials down: Node's tunnel error then names
+  // the proxy by its whole URL, user:password included.
+  const refusing = net.createServer((socket) => {
+    socket.once("data", () => socket.end("HTTP/1.1 407 Proxy Authentication Required\r\ncontent-length: 0\r\n\r\n"));
+  });
+  await new Promise<void>((resolve) => refusing.listen(0, "127.0.0.1", resolve));
+  const port = (refusing.address() as net.AddressInfo).port;
+  const r = await rig({ upstreamProxy: `http://user:s3cret@127.0.0.1:${port}` }, 443, "upstream.test");
+  try {
+    const answer = await r.exchange();
+    assert.equal(answer.status, 502);
+    assert.match(answer.text, /407/, "the refusal itself is still reported");
+    assert.match(answer.text, new RegExp(`http://127\\.0\\.0\\.1:${port}`), "and the proxy is still named");
+    assert.doesNotMatch(answer.text, /s3cret|user:/);
+    const written = await r.written();
+    assert.match(written, /407/);
+    assert.doesNotMatch(written, /s3cret/);
+  } finally {
+    r.stop();
+    refusing.close();
   }
 });

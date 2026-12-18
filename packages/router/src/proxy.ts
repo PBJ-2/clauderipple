@@ -65,7 +65,7 @@ import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usag
 import { cardReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, estimateInputTokens, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, outboundProxy, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
-import { agentOptions, isLoopbackHost, isProxyConnectError, proxyKey, type UpstreamProxyEnv } from "./upstream-proxy.ts";
+import { agentOptions, isLoopbackHost, isProxyConnectError, proxyKey, redactUrlCredentials, type UpstreamProxyEnv } from "./upstream-proxy.ts";
 import type { CertStore } from "./certs.ts";
 import { chatPickerModels, injectPickerModels, isBootstrapPath, targetModelWindow } from "./picker.ts";
 import { effortLevelsForModel } from "./admin.ts";
@@ -2758,10 +2758,12 @@ export class Proxy {
         // Nothing reached the provider, so this says nothing about the credential — but it does say
         // the route is unusable for a moment, and a pool with somewhere else to go should use it.
         if (penalised) chargeCredential(penalised.provider, penalised.id, 0);
-        finish("-", 0, `upstream error ${(e as NodeJS.ErrnoException).code ?? ""} ${(e as Error).message}`);
+        // A tunnel failure names the proxy by its whole URL, password included.
+        const message = redactUrlCredentials((e as Error).message);
+        finish("-", 0, `upstream error ${(e as NodeJS.ErrnoException).code ?? ""} ${message}`);
         if (!res.headersSent) {
           res.writeHead(502, { "content-type": "application/json", connection: "close" });
-          res.end(JSON.stringify({ error: { type: "clauderipple_upstream", message: `${target.host}: ${(e as Error).message}` } }));
+          res.end(JSON.stringify({ error: { type: "clauderipple_upstream", message: `${target.host}: ${message}` } }));
         } else {
           res.destroy();
         }
