@@ -1459,24 +1459,30 @@ export class DesktopSessions {
       if (size - entry.offset <= SYNC_IMPORT_MAX) { entry.offset = scanLines(fd, size, visit, entry.offset); return entry.tracker; }
       this.scanning.add(id);
       void (async () => {
+        let slice = -1;
         try {
+          // One scanner and one file for the whole pass, as the full import has: a scanner made per slice resumes at
+          // the last whole line, so a line too long for one slice was read again from its start for ever (red team
+          // 2026-12-18 M12). `entry.offset` still moves only over whole lines, for the next pass.
+          const source = this.sources.get(id);
+          if (!source || source.file !== entry.file) return;
+          slice = this.open(source.file);
+          const scanner = new LineScanner(slice, fs.fstatSync(slice).size, entry.offset);
           for (;;) {
             await new Promise<void>(resolve => setImmediate(resolve));
-            if (this.tasks.get(id) !== entry) return;
-            const source = this.sources.get(id);
-            if (!source || source.file !== entry.file) return;
-            const slice = this.open(source.file);
-            try {
-              const scanner = new LineScanner(slice, fs.fstatSync(slice).size, entry.offset);
-              const done = scanner.step(visit, SLICE_MS);
-              entry.offset = scanner.end;
-              if (done) return;
-            } finally { fs.closeSync(slice); }
+            // close() empties `tasks`: a pass that outlives its reader stops here.
+            if (this.tasks.get(id) !== entry || this.sources.get(id)?.file !== entry.file) return;
+            const done = scanner.step(visit, SLICE_MS);
+            entry.offset = scanner.end;
+            if (done) return;
           }
         } catch (error) {
           if (this.tasks.get(id) === entry) this.tasks.delete(id);
           this.opts.log?.(`[tasks] ${id}: ${error instanceof Error ? error.message : String(error)}`);
-        } finally { this.scanning.delete(id); }
+        } finally {
+          if (slice !== -1) try { fs.closeSync(slice); } catch { /* closed */ }
+          this.scanning.delete(id);
+        }
       })();
       return null;
     } finally { fs.closeSync(fd); }
@@ -1787,10 +1793,11 @@ export class DesktopSessions {
   private stepImport(run: ImportRun, budgetMs: number): boolean {
     const { id, source, log, state, clock, keys } = run;
     const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
+    const image = this.convertedImage(log);
     return run.scanner.step(line => {
       // The whole conversation is rebuilt here, and a bridge reconnect may already have copied an
       // old block into it: convert each uuid once, as the live tail does (#126).
-      const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys }, (src, hash) => log.lineSeen(src, hash));
+      const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, image, { state, resolve, keys }, (src, hash) => log.lineSeen(src, hash));
       clock.at = parsed.at ?? clock.at;
       for (const body of parsed.bodies) this.appendConverted(id, log, body);
     }, budgetMs);
@@ -1850,10 +1857,11 @@ export class DesktopSessions {
     if (!cursor || !source || stat.ino !== cursor.ino || stat.size < cursor.offset || edgeBytes(fd, cursor.offset) !== cursor.edge) return false;
     const { log, cursor: { state, clock } } = cached as Imported & { cursor: ImportCursor };
     const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
+    const image = this.convertedImage(log);
     try {
       clock.importing = true;
       cursor.offset = scanLines(fd, stat.size, line => {
-        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys: cursor.keys ?? this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
+        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, image, { state, resolve, keys: cursor.keys ?? this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
         clock.at = parsed.at ?? clock.at;
         for (const body of parsed.bodies) this.appendConverted(id, log, body);
       }, cursor.offset);
@@ -2097,6 +2105,49 @@ export class DesktopSessions {
    * is then sent its tail (`opts.onImported`). The preview's conversion starts mid-conversation, so a result whose
    * call came before its start reads without it until then.
    */
+  /** The ids of the blobs a log's own conversion stored (a transcript's pictures and files), as opposed to the ones
+   * handed to it from outside (a phone's upload): the second kind is carried over when a preview is replaced. */
+  private converted = new WeakMap<EventLog, Set<string>>();
+  private convertedImage(log: EventLog): (data: string) => string {
+    let ids = this.converted.get(log);
+    if (!ids) { ids = new Set(); this.converted.set(log, ids); }
+    const known = ids;
+    return data => { const blob = log.image(data); known.add(blob); return blob; };
+  }
+
+  /**
+   * What a preview holds that its replacement cannot rebuild: the blobs handed to it from outside, which a phone was
+   * given the ids of when they were acknowledged (red team 2026-12-18 H3). They move into the replacement's
+   * directory keeping their ids; a blob id is only a UUID, and the epoch bound into it matters to the minting, not to
+   * the reading.
+   */
+  private carryBlobs(from: Imported, to: Imported): void {
+    const made = this.converted.get(from.log);
+    const source = path.join(from.dir, "blobs"), target = path.join(to.dir, "blobs");
+    let names: string[];
+    try { names = fs.readdirSync(source); } catch { return; }
+    for (const name of names) {
+      const blob = name.slice(0, -".txt".length);
+      if (!name.endsWith(".txt") || !UUID.test(blob) || made?.has(blob)) continue;
+      try {
+        fs.mkdirSync(target, { recursive: true });
+        try { fs.renameSync(path.join(source, name), path.join(target, name)); }
+        catch { fs.copyFileSync(path.join(source, name), path.join(target, name)); }
+      } catch (error) { this.opts.log?.(`[import] a photo uploaded to the preview could not be kept: ${error instanceof Error ? error.message : String(error)}`); }
+    }
+  }
+
+  /**
+   * The unfinished live answer the preview was shown, whole, in the log that replaces it (red team 2026-12-18 M5). The
+   * session's MessageKeys went on remembering how many characters of each block were delivered, so the next fragment
+   * brings only its suffix: without its start in the new log a phone would read " world" for "Hello world". A block
+   * the whole log already finished is hidden by its final line, whatever is appended here.
+   */
+  private carryLive(from: Imported, to: Imported): void {
+    try { for (const body of from.log.unfinishedLive()) to.log.append(body); }
+    catch (error) { this.opts.log?.(`[import] the live answer could not be carried over: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+
   private preview(id: string, fd: number, stat: fs.Stats): Imported {
     const from = lineStartAt(fd, stat.size - PREVIEW_BYTES, stat.size);
     const dir = fs.mkdtempSync(path.join(this.temp!, "preview-"));
@@ -2134,7 +2185,10 @@ export class DesktopSessions {
         }
       } catch (error) {
         this.opts.log?.(`[import] ${id} gave up: ${error instanceof Error ? error.message : String(error)}`);
-        this.cancelJob(id, job);
+        // A job that failed while being finalized (completeJob marks it finished first) is cancelled all the same, or
+        // the session would stay on its preview for good: the next read sees a cancelled job and starts over.
+        if (job.finished) job.cancelled = true;
+        else this.cancelJob(id, job);
         // The preview stays until the next read finds it behind (and starts over) or the session goes.
       }
     })();
@@ -2167,6 +2221,7 @@ export class DesktopSessions {
         current = stat.size === full.size && stat.mtimeMs === full.mtime || this.extendSnapshot(id, full, fd, stat);
       } finally { fs.closeSync(fd); }
     } catch { current = false; }
+    if (current) { this.carryBlobs(preview, full); this.carryLive(preview, full); }
     this.dispose(preview);
     if (!current) { this.dispose(full); this.imported.delete(id); return true; }
     this.imported.set(id, full);
@@ -2240,6 +2295,7 @@ export class DesktopSessions {
     for (const [id, job] of [...this.jobs]) this.cancelJob(id, job);
     for (const cached of this.subImports.values()) this.dispose(cached);
     this.subImports.clear();
+    this.tasks.clear(); // a background task scan under way sees its entry gone and stops
     this.tailSubs.clear();
     this.tailCopies.clear();
     this.tailKeys.clear();

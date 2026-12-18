@@ -237,3 +237,79 @@ test("a tail restarted under a big transcript seeds its state in the background 
   assert.equal(offset, fs.statSync(f.file).size);
   assert.equal(seen[0], `answer ${f.rounds} ${filler}`, "only what came after the offset");
 });
+
+test("the background task scan of a line longer than one slice keeps its place across slices and finishes", { timeout: 30_000 }, async t => {
+  // Red team 2026-12-18 M12: every 12 ms slice made a new scanner that resumed at the last whole line, so a line
+  // too long to read in one slice was read again from its start for ever. Each slice reads one window here (the
+  // clock jumps past the budget after every window), and the line is 20 windows long.
+  const f = fixture(t, 0.01);
+  fs.appendFileSync(f.file, JSON.stringify({ type: "assistant", uuid: "huge", timestamp: "2026-12-02T00:00:00.000Z", message: { id: "m-huge", role: "assistant", content: [{ type: "text", text: "x".repeat(5 * 1024 * 1024) }], stop_reason: "end_turn" } }) + "\n");
+  fs.appendFileSync(f.file, JSON.stringify({ type: "user", uuid: "after", origin: { kind: "human" }, timestamp: "2026-12-02T00:00:05.000Z", message: { role: "user", content: "after the long line" } }) + "\n");
+  assert.ok(fs.statSync(f.file).size > SYNC_IMPORT_MAX);
+  let clock = 0;
+  t.mock.method(performance, "now", () => (clock += 20));
+  assert.ok(f.desktop.has(id));
+  assert.equal(f.desktop.turnStartedAt(id), null, "a first scan of a big transcript runs in the background");
+  const deadline = Date.now() + 5000;
+  let started: number | null = null;
+  while (started === null && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+    started = f.desktop.turnStartedAt(id);
+  }
+  assert.equal(started, Date.parse("2026-12-02T00:00:05.000Z"), "the scan got past the long line to the prompt after it");
+});
+
+test("a background import that fails while it is being finished drops its preview, so the next read starts over", { timeout: 60_000 }, async t => {
+  // Red team 2026-12-18 L13: the job was marked finished before it was finalized, so a failure there left the
+  // session on its temporary preview with no job (and nothing that would ever retry).
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cold-import-"));
+  const projects = path.join(root, "projects");
+  fs.mkdirSync(path.join(projects, "project"), { recursive: true });
+  const rounds = transcript(path.join(projects, "project", `${id}.jsonl`), 12);
+  let calls = 0, broken = true;
+  const desktop = new DesktopSessions({ projects, summarize, excluded: () => new Set(), processes: () => "", log: () => {}, held: () => { if (++calls > 1 && broken) throw new Error("synthetic finalization failure"); return []; } });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const first = desktop.log(id);
+  await desktop.whenImported(id);
+  broken = false;
+  const second = desktop.log(id);
+  assert.notEqual(second, first, "the failed preview was replaced by a new one, not served again");
+  await desktop.whenImported(id);
+  assert.equal(desktop.previewing(id), false);
+  assert.equal(desktop.importReady(id), true);
+  assert.equal(all(desktop.log(id)).filter(event => event.kind === "assistant").length, rounds, "the retry read the whole conversation");
+  assert.notEqual(desktop.log(id).epoch, first.epoch);
+});
+
+test("a photo uploaded while the preview is served is still there once the whole log has replaced it", { timeout: 60_000 }, async t => {
+  // Red team 2026-12-18 H3: the upload is acknowledged with a blob id of the preview's epoch; the replacement
+  // deleted the preview's directory with the photo in it, and the phone's send then named a blob nobody had.
+  const f = fixture(t, 12);
+  const preview = f.desktop.log(id);
+  const photo = Buffer.from("synthetic photo bytes").toString("base64");
+  const blob = preview.image(photo);
+  assert.equal(preview.blob(blob), photo);
+  await f.desktop.whenImported(id);
+  const full = f.desktop.log(id);
+  assert.notEqual(full.epoch, preview.epoch);
+  assert.equal(full.blob(blob), photo, "the acknowledged id still resolves, under the new epoch");
+});
+
+test("an unfinished live answer written to the preview is whole in the log that replaces it", { timeout: 60_000 }, async t => {
+  // Red team 2026-12-18 M5: the session's shared MessageKeys remembers the characters already delivered, so after
+  // the replacement a phone got only the suffix of the answer (" world") and none of its start.
+  const f = fixture(t, 12);
+  const preview = f.desktop.log(id);
+  const fragment = (offset: number, text: string) => ({ turnId: "turn", step: 0, index: 0, kind: "text" as const, offset, text, startedAt: Date.now() });
+  const first = f.desktop.keysFor(id).fragment(fragment(0, "Hello"), "mod:0")!;
+  preview.append({ kind: "delta", msg: first.key, text: first.text });
+  await f.desktop.whenImported(id);
+  const full = f.desktop.log(id);
+  assert.notEqual(full.epoch, preview.epoch);
+  const next = f.desktop.keysFor(id).fragment(fragment(0, "Hello world"), "mod:0")!;
+  assert.equal(next.key, first.key);
+  assert.equal(next.text, " world", "the keys deliver only what is new");
+  full.append({ kind: "delta", msg: next.key, text: next.text });
+  const said = all(full).flatMap(event => event.kind === "delta" && event.msg === first.key ? [event.text] : []).join("");
+  assert.equal(said, "Hello world");
+});

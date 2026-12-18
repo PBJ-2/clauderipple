@@ -118,7 +118,8 @@ interface Client {
   /** session → log epoch and last seq sent to this client */
   attached: Map<string, { epoch: string; seq: number }>;
   pumping: Set<string>;
-  pendingTail: Set<string>;
+  /** session → a tail waiting for the socket to drain, and the continuation it was asked to be (`sendTail`'s keepThrough), kept with the epoch it was asked for */
+  pendingTail: Map<string, { epoch: string; keepThrough?: number }>;
   retries: Map<string, ReturnType<typeof setTimeout>>;
   /** session → the timer of the window holding its ordinary events (BATCH_MS) */
   batches: Map<string, ReturnType<typeof setTimeout>>;
@@ -573,7 +574,8 @@ export class HostServer {
       for (;;) {
         const cursor = c.attached.get(session);
         if (!cursor) break;
-        if (c.pendingTail.has(session) || cursor.epoch !== log.epoch) { this.sendTail(c, session, log); break; }
+        const pending = c.pendingTail.get(session);
+        if (pending || cursor.epoch !== log.epoch) { this.sendTail(c, session, log, pending?.epoch === log.epoch ? pending.keepThrough : undefined); break; }
         if (cursor.seq >= log.lastSeq) break;
         if (c.ws.bufferedAmount >= HIGH_WATER) { this.retryPump(c, session); break; }
         const page = log.readAfter(cursor.seq, undefined, "real", c.features.has("liveThinkingV1"));
@@ -611,6 +613,8 @@ export class HostServer {
     }
     if (!this.opts.sessions.has(session)) { this.send(c, { t: "error", code: "no_session", message: "no such session", session }); return; }
     this.markSeen(c, session);
+    // A new attach supersedes a tail still waiting for the socket: it is asked for again below with its own cursor.
+    c.pendingTail.delete(session);
     // A Mac session may already have approvals waiting from before this attach (or before the
     // host's Remote Control stream connected): fetch them so no approval card is missed.
     void this.opts.sessions.syncBridge(session).catch(error => {
@@ -708,8 +712,10 @@ export class HostServer {
   private sendTail(c: Client, session: string, log: ReturnType<Sessions["log"]>, keepThrough?: number): { events: number; bytes: number } {
     if (c.ws.readyState !== c.ws.OPEN || !c.attached.has(session)) return { events: 0, bytes: 0 };
     if (c.ws.bufferedAmount >= HIGH_WATER) {
-      // Later (from pump) without keepThrough: the cursor that phone sent may be stale by then; a plain tail is safe.
-      c.pendingTail.add(session);
+      // Later (from pump) with the same continuation while the log still has the epoch it was asked for: the phone's
+      // copy is that epoch's, so a plain tail would make it replace rows it still holds. A newer attach or another
+      // epoch drops it (attachLog, pump).
+      c.pendingTail.set(session, { epoch: log.epoch, ...(keepThrough !== undefined ? { keepThrough } : {}) });
       this.retryPump(c, session);
       return { events: 0, bytes: 0 };
     }
@@ -730,7 +736,7 @@ export class HostServer {
 
   /** A phone connected, directly or through the relay; it must say hello with the token within 10 s. */
   connected(ws: Peer): void {
-    const c: Client = { ws, authed: false, clientId: "", openedAt: performance.now(), visibleAt: 0, lastRx: Date.now(), attached: new Map(), pumping: new Set(), pendingTail: new Set(), retries: new Map(), batches: new Map(), sessionsRetry: null, features: new Set() };
+    const c: Client = { ws, authed: false, clientId: "", openedAt: performance.now(), visibleAt: 0, lastRx: Date.now(), attached: new Map(), pumping: new Set(), pendingTail: new Map(), retries: new Map(), batches: new Map(), sessionsRetry: null, features: new Set() };
     this.clients.add(c);
     const helloTimer = setTimeout(() => { if (!c.authed) ws.close(4001, "hello"); }, 10_000);
     ws.on("message", (data) => {
