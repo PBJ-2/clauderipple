@@ -51,7 +51,7 @@ async function withAdmin(
     restartState?: NonNullable<AdminDeps["restartState"]>;
     notePermissionMode?: NonNullable<AdminDeps["notePermissionMode"]>;
     instance?: NonNullable<AdminDeps["instance"]>;
-    runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string }>;
+    runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string; stdout?: string }>;
     chainProbe?: (opts: unknown) => Promise<{ ok: boolean; detail: string; ms: number }>;
     startCliDetached?: (args: string[], log: string) => void;
     claudeOAuthFetch?: (url: string, init: RequestInit) => Promise<Response>;
@@ -5091,9 +5091,10 @@ test("a Claude login without an account pool reports the app login's limits, wha
 test("/api/direct reads the connection state and switches it through the CLI", async () => {
   const calls: string[][] = [];
   const doctor = `{"mode":"direct","desktop":{"proxy":"none"},"cli":{"proxy":"none"},"problems":[]}`;
+  const switched = JSON.stringify({ ok: true, mode: "direct", restartClaude: true, detail: "switched" });
   const runCli = async (args: string[]) => {
     calls.push(args);
-    return args[0] === "doctor" ? { ok: true, output: `a note first\n${doctor}` } : { ok: true, output: "switched" };
+    return args[0] === "doctor" ? { ok: true, output: `a note first\n${doctor}` } : { ok: true, output: switched };
   };
   await withAdmin(makeCfg(), async ({ port }) => {
     const read = await fetch(`${base()}:${port}/api/direct`);
@@ -5103,7 +5104,7 @@ test("/api/direct reads the connection state and switches it through the CLI", a
     for (const [direct, word] of [[true, "on"], [false, "off"]] as const) {
       const res = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct }) });
       assert.equal(res.status, 200, word);
-      assert.deepEqual(await res.json(), { ok: true, output: "switched" });
+      assert.deepEqual(await res.json(), { ok: true, output: switched });
       assert.deepEqual(calls.at(-1), ["direct", word, "--json"]);
     }
   }, { runCli });
@@ -5184,6 +5185,29 @@ test("a provider test goes through the outbound proxy only where that provider's
     proxy.closeAllConnections();
     proxy.close();
   }
+});
+
+test("/api/direct reads the CLI's verdict from stdout, and an unreadable one is never a success", async () => {
+  const answers: { ok: boolean; output: string; stdout?: string }[] = [];
+  const runCli = async () => answers.shift()!;
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const post = () => fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct: true }) });
+    // runCli appends stderr after stdout: a Node warning there once hid a refusal, which then read as done.
+    const refusal = JSON.stringify({ ok: false, mode: "ripple", restartClaude: true, detail: "left HTTPS_PROXY (not ClaudeRipple's)" });
+    const warning = "(node:4242) ExperimentalWarning: something\n(Use `node --trace-warnings ...` to show where the warning was created)";
+    answers.push({ ok: true, output: `${refusal}\n${warning}`, stdout: `${refusal}\n` });
+    const refused = await post();
+    assert.equal(refused.status, 409);
+    assert.match(((await refused.json()) as { error: string }).error, /left HTTPS_PROXY/);
+    // Without a separate stdout (a test seam, an older caller) the last verdict line still decides.
+    answers.push({ ok: true, output: `${refusal}\n${warning}` });
+    assert.equal((await post()).status, 409);
+    // No verdict at all: the switch may not have happened, so it is not reported as one.
+    answers.push({ ok: true, output: "switched", stdout: "switched" });
+    const unreadable = await post();
+    assert.equal(unreadable.status, 502);
+    assert.equal(((await unreadable.json()) as { ok: boolean }).ok, false);
+  }, { runCli });
 });
 
 test("/api/direct and /api/connection-probe never pass on a proxy's password", async () => {

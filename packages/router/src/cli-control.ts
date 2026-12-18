@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { execFile, spawn } from "node:child_process";
 import { homeDir } from "./config.ts";
 
-export type CliResult = { ok: boolean; output: string };
+export type CliResult = { ok: boolean; output: string; /** stdout alone, where a verdict is parsed: stderr may carry a Node warning after it. */ stdout?: string };
 export type DetachedCli = { pid?: number; completion: Promise<CliResult> };
 export type UpdateCheck = { current: string; latest: string | null; newer: boolean; kind: string };
 
@@ -36,18 +36,23 @@ export function parseConnectionState(output: string): ConnectionState | null {
 }
 
 /**
- * `direct on|off --json`'s last line. The CLI exits 0 even when it declines to switch (another
- * proxy is set, no snapshot to restore), so the exit code alone cannot say whether Claude moved.
- * Null for any other output: the caller then goes by the exit code, as before.
+ * `direct on|off --json`'s verdict: the last line of its output that is one. The CLI exits 0 even
+ * when it declines to switch (another proxy is set, no snapshot to restore), so the exit code alone
+ * cannot say whether Claude moved. Null when no line is a verdict; the caller must then treat the
+ * switch as failed, never as done.
  */
 export function parseDirectResult(output: string): { ok: boolean; detail: string; changed: boolean } | null {
-  try {
-    const r = JSON.parse(output.trim().split("\n").pop() ?? "") as { ok?: unknown; detail?: unknown; changed?: unknown } | null;
-    if (!r || typeof r.ok !== "boolean") return null;
+  for (const line of output.trim().split("\n").reverse()) {
+    let r: { ok?: unknown; detail?: unknown; changed?: unknown } | null;
+    try {
+      r = JSON.parse(line) as typeof r;
+    } catch {
+      continue;
+    }
+    if (!r || typeof r !== "object" || typeof r.ok !== "boolean") continue;
     return { ok: r.ok, detail: typeof r.detail === "string" ? r.detail : "", changed: r.changed !== false };
-  } catch {
-    return null;
   }
+  return null;
 }
 
 /** paths.json is written by install; a checkout has no such file. */
@@ -71,7 +76,7 @@ export function runCli(args: string[], timeout = 180_000): Promise<CliResult> {
   return new Promise((resolve) => {
     const { node, cli, env } = cliInvocation();
     execFile(node, [cli, ...args], { env, timeout }, (error, stdout, stderr) => {
-      resolve({ ok: !error, output: `${stdout}${stderr}${error ? `\n${error.message}` : ""}`.trim() });
+      resolve({ ok: !error, output: `${stdout}${stderr}${error ? `\n${error.message}` : ""}`.trim(), stdout: String(stdout) });
     });
   });
 }

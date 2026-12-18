@@ -222,7 +222,7 @@ export type AdminDeps = {
   /** Test seam for Claude Code's keychain and credential-file readers. */
   claudeCodeCredentialReaders?: ClaudeCodeCredentialReaders;
   /** Test seam for the local CLI side effects. Production uses the installed CLI runtime. */
-  runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string }>;
+  runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string; stdout?: string }>;
   /** The end-to-end chain probe behind /api/connection-probe; tests pass a stub. */
   chainProbe?: (opts: Parameters<typeof chainProbe>[0]) => Promise<ProbeResult>;
   /** Test seam for a CLI run that must outlive this router (the update). */
@@ -1491,8 +1491,8 @@ function cliReply(result: { ok: boolean; output: string }): { ok: boolean; outpu
 }
 
 /** A CLI result with the credentials taken out of every URL it quotes, for routes that report proxy settings. */
-function withoutCliCredentials<T extends { ok: boolean; output: string }>(result: T): T {
-  return { ...result, output: redactUrlCredentials(result.output) };
+function withoutCliCredentials<T extends { ok: boolean; output: string; stdout?: string }>(result: T): T {
+  return { ...result, output: redactUrlCredentials(result.output), ...(result.stdout === undefined ? {} : { stdout: redactUrlCredentials(result.stdout) }) };
 }
 
 /** The log line for such a route, with the reason when it failed. */
@@ -3885,13 +3885,23 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         // A refusal quotes the HTTPS_PROXY it would not touch, as it is written in settings.json.
         const r = withoutCliCredentials(await (deps.runCli ?? runCli)(["direct", direct ? "on" : "off", "--json"], 90_000));
         deps.log.info(cliLogLine(`direct ${direct ? "on" : "off"}`, r));
-        // The CLI exits 0 when it declines to switch, so its own verdict decides, not the exit code.
-        const verdict = r.ok ? parseDirectResult(r.output) : null;
-        if (verdict && !verdict.ok) {
+        // The CLI exits 0 when it declines to switch, so its own verdict decides, not the exit code. It
+        // is read from stdout alone: a Node warning on stderr comes after it in the combined output.
+        if (!r.ok) {
+          sendJson(res, 500, cliReply(r));
+          return;
+        }
+        const verdict = parseDirectResult(r.stdout ?? r.output);
+        if (!verdict) {
+          // A run whose verdict cannot be read may have declined: it is never reported as a switch.
+          sendJson(res, 502, { ok: false, output: r.output, error: "could not read the result of the switch" });
+          return;
+        }
+        if (!verdict.ok) {
           sendJson(res, 409, { ok: false, output: r.output, error: verdict.detail || "the switch was refused" });
           return;
         }
-        sendJson(res, r.ok ? 200 : 500, { ...cliReply(r), ...(verdict && !verdict.changed ? { changed: false, detail: verdict.detail } : {}) });
+        sendJson(res, 200, { ...cliReply(r), ...(verdict.changed ? {} : { changed: false, detail: verdict.detail }) });
         return;
       }
       if (pathname === "/api/update" && (method === "GET" || method === "POST")) {

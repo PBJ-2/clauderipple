@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { parseConnectionState } from "../src/cli-control.ts";
+import { parseConnectionState, parseDirectResult } from "../src/cli-control.ts";
 
 const uiDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../ui");
 const read = (name: string): string => fs.readFileSync(path.join(uiDir, name), "utf8");
@@ -76,4 +76,14 @@ test("parseConnectionState takes doctor's last line and refuses anything else", 
   assert.equal(parseConnectionState('{"mode":"other"}'), null);
   assert.equal(parseConnectionState("not json"), null);
   assert.equal(parseConnectionState(""), null);
+});
+
+test("parseDirectResult takes the last verdict line and nothing else", () => {
+  const verdict = '{"ok":false,"mode":"ripple","restartClaude":true,"detail":"declined"}';
+  assert.deepEqual(parseDirectResult(`note\n${verdict}`), { ok: false, detail: "declined", changed: true });
+  assert.deepEqual(parseDirectResult(`${verdict}\n(node:1) Warning: something\n`), { ok: false, detail: "declined", changed: true }, "a warning after it");
+  assert.deepEqual(parseDirectResult('{"ok":true,"detail":"x","changed":false}'), { ok: true, detail: "x", changed: false });
+  assert.equal(parseDirectResult("switched"), null);
+  assert.equal(parseDirectResult('{"mode":"direct"}\n[1,2]\nnull'), null);
+  assert.equal(parseDirectResult(""), null);
 });
