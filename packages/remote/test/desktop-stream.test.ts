@@ -385,7 +385,10 @@ test("words of a request the CLI gave up and retried leave no row above the retr
   f.emitEphemeral(start("msg_2"));
   f.emitEphemeral(textBlock(0));
   f.emitEphemeral(words(0, "다시 쓴 답"));
-  await wait(80);
+  // Waited for, not a fixed 80 ms: the timer above starts before the frames are handled, and the abandonment reads the
+  // transcript first (tailBridge). Where that read is slow (Windows CI, 2026-12-18) the words' 40 ms window closed after
+  // a fixed wait did, and the check saw no row yet.
+  for (const deadline = performance.now() + 2000; !deltas(appended).includes("msg_2:0=다시 쓴 답") && performance.now() < deadline;) await wait(10);
   const shown = timelineItems(reduce(appended)).flatMap(item => item.type === "assistant" && typeof item.text === "string" && item.text.trim() ? [item.text] : []);
   assert.deepEqual(shown, ["다시 쓴 답"], "the abandoned words are gone, the retry's words stay");
 });
