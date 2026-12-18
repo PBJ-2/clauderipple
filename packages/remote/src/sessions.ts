@@ -2151,6 +2151,10 @@ export class Sessions {
 
   /** The mod's fragment into the log under its row key; false when the write failed (the transcript still brings the words). */
   private publishLive(id: string, session: string, producer: string, block: LiveFragment, stream: DesktopStream | undefined): boolean {
+    // Held words name the CLI conversation they came from: if the record follows another one now (the app cleared the
+    // session in place while they waited), they are the old conversation's and have no row in the new one.
+    const held = this.records.get(id)?.sdkSessionId;
+    if (held !== undefined && held !== session) return true;
     const delta = this.desktop?.keysFor(session).fragment(block, producer, stream?.blocks.get(block.index));
     if (!delta) return true;
     try {
@@ -3646,6 +3650,7 @@ export class Sessions {
    */
   private restartLog(r: SessionRecord): void {
     this.unwatchDesktop(r.id);
+    this.discardDesktopStream(r.id);
     for (const [key, log] of [...this.logs]) {
       if (key !== r.id && !key.startsWith(`${r.id}/`)) continue;
       log.close();
@@ -5270,6 +5275,17 @@ export class Sessions {
       this.desktopStreams.set(id, stream);
     }
     return stream;
+  }
+
+  /** The live words of a session whose conversation was replaced (a /clear in place): nothing held for the old one may reach
+   * the new one, so its stream goes with its timers cancelled and no fragment is released, unlike dropDesktopStream. */
+  private discardDesktopStream(id: string): void {
+    const stream = this.desktopStreams.get(id);
+    if (!stream) return;
+    if (stream.timer) clearTimeout(stream.timer);
+    if (stream.modTimer) clearTimeout(stream.modTimer);
+    stream.modHeld.length = 0;
+    this.desktopStreams.delete(id);
   }
 
   /** Forget a session's live words (its Remote Control stream ended or reconnected): a frame missed meanwhile cannot be filled in. */

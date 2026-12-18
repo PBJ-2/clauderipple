@@ -334,3 +334,24 @@ test("R2 H1: an answer the transcript confirmed under the mod's row stays when t
   await wait(120);
   assert.deepEqual(shownText(appended), ["끝난 답", "다음 답"], "the confirmed answer is not emptied by the next message");
 });
+
+test("R2 H2: fragments held for a conversation the app cleared in place never enter the conversation that replaces it", async t => {
+  const { f, appended } = await opened(t);
+  const next = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  await toolStep(f);
+  const report = reporter(f);
+  report("requesting");
+  report("responding", { live: [{ turnId: "turn", step: 1, index: 0, offset: 0, text: "옛 대화의 말", kind: "text", startedAt: f.now() }] });
+  assert.deepEqual(kinds(appended), [], "held behind the line the old conversation's transcript never wrote");
+  // The app cleared the session in place: the record follows the new CLI conversation, its log starts over.
+  (f.sessions as unknown as { repoint(from: string, to: string): void }).repoint(bridgeId, next);
+  appended.length = 0;
+  f.setNow(f.now() + 3_000);
+  await wait(300);
+  assert.deepEqual(kinds(appended), [], "the old conversation's words are not published into the new one's epoch");
+  // The new conversation's own words are drawn as usual.
+  const store = new ActivityStore({ now: f.now, summarize: () => "", onChange() {} });
+  f.sessions.receiveActivity(store, { v: 1, session: next, producer: "mod", generation: 0, seq: 1, sentAt: f.now(), status: { turnId: "t2", phase: "responding", startedAt: f.now(), phaseAt: f.now() },
+    live: [{ turnId: "t2", step: 0, index: 0, offset: 0, text: "새 대화", kind: "text", startedAt: f.now() }] });
+  assert.deepEqual(kinds(appended), ["delta:새 대화"]);
+});
