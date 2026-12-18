@@ -150,3 +150,34 @@ test("fetchVia's failure through an authenticating proxy does not quote its pass
     proxy.closeAllConnections(); proxy.close();
   }
 });
+
+test("a saved proxy reaches the agent normalised, since Node ignores an upper-case scheme or a space", () => {
+  for (const saved of ["HTTP://Proxy.Test:3128", "  http://proxy.test:3128  ", "http://proxy.test:3128/"]) {
+    const got = upstreamProxyEnv(saved, {}, OWN);
+    assert.equal(got?.HTTPS_PROXY, "http://proxy.test:3128", saved);
+    assert.equal(got?.HTTP_PROXY, "http://proxy.test:3128", saved);
+  }
+  // Credentials keep their percent-encoding: Node decodes them for the Proxy-Authorization header.
+  assert.equal(upstreamProxyEnv("HTTPS://us%40er:p%40ss@Proxy.Test", {}, OWN)?.HTTPS_PROXY, "https://us%40er:p%40ss@proxy.test");
+  assert.equal(upstreamProxyEnv(undefined, { CLAUDERIPPLE_PROXY_FROM_ENV: "1", HTTPS_PROXY: "HTTP://env.test:2" }, OWN)?.HTTPS_PROXY, "http://env.test:2");
+});
+
+test("a normalised proxy is the one Node's agent really dials", async () => {
+  const https = await import("node:https");
+  const net = await import("node:net");
+  let asked = "";
+  const proxy = net.createServer((socket) => socket.once("data", (chunk) => { asked = chunk.toString("latin1").split("\r\n")[0] ?? ""; socket.destroy(); }));
+  await new Promise<void>((ok) => proxy.listen(0, "127.0.0.1", ok));
+  try {
+    const env = upstreamProxyEnv(`  HTTP://127.0.0.1:${(proxy.address() as { port: number }).port}  `, {}, OWN);
+    const agent = new https.Agent({ proxyEnv: env! });
+    await new Promise<void>((done) => {
+      const request = https.request({ host: "upstream.test", port: 443, path: "/", agent });
+      request.on("error", () => done());
+      request.end();
+    });
+    assert.equal(asked, "CONNECT upstream.test:443 HTTP/1.1");
+  } finally {
+    proxy.close();
+  }
+});

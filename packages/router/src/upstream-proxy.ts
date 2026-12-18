@@ -27,13 +27,23 @@ function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
 export function parseProxyUrl(value: string): { ok: true; url: URL } | { ok: false; reason: string } {
   let url: URL;
   try {
-    url = new URL(value);
+    url = new URL(value.trim());
   } catch {
     return { ok: false, reason: "is not a URL (expected scheme://host:port)" };
   }
   if (!SUPPORTED_PROTOCOLS.has(url.protocol)) return { ok: false, reason: `uses ${url.protocol.replace(/:$/, "")}://, which is not supported (use an http:// or https:// proxy)` };
   if (!url.hostname) return { ok: false, reason: "has no host" };
   return { ok: true, url };
+}
+
+/**
+ * The proxy URL as Node's agent needs it: lower-case scheme and host, no surrounding space, no path.
+ * Node takes the value only when it begins with "http://" or "https://" as written, and otherwise
+ * ignores it without a word: a saved "HTTP://proxy:3128" sent every connection direct.
+ */
+export function proxyHref(url: URL): string {
+  const auth = url.username || url.password ? `${url.username}${url.password ? `:${url.password}` : ""}@` : "";
+  return `${url.protocol}//${auth}${url.host}`;
 }
 
 /**
@@ -71,7 +81,7 @@ export function upstreamProxyEnv(configured: string | undefined, env: NodeJS.Pro
   const usable = (value: string | undefined): string | undefined => {
     if (!value) return undefined;
     const parsed = parseProxyUrl(value);
-    return parsed.ok && !pointsAtSelf(parsed.url, selfPorts) ? value : undefined;
+    return parsed.ok && !pointsAtSelf(parsed.url, selfPorts) ? proxyHref(parsed.url) : undefined;
   };
   const fromEnv = ["1", "true"].includes(envValue(env, "CLAUDERIPPLE_PROXY_FROM_ENV")?.toLowerCase() ?? "");
   const https = usable(configured) ?? (fromEnv ? usable(envValue(env, "HTTPS_PROXY")) ?? usable(envValue(env, "ALL_PROXY")) : undefined);
