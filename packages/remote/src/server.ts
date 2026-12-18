@@ -199,7 +199,7 @@ export class HostServer {
     const desktopProblem = opts.sessions.desktopProblem?.();
     const canWriteAuto = typeof opts.router.setEffortAuto === "function";
     this.hostInfo = { name: opts.hostName, version: opts.version, routerOk: true, queue: true,
-      capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, ...(canWriteAuto ? { effortAuto: true } : {}) },
+      capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, markDoneV1: true, ...(canWriteAuto ? { effortAuto: true } : {}) },
       ...(desktopProblem ? { desktopProblem } : {}) };
     this.http = http.createServer((req, res) => this.serve(req, res));
     this.wss = new WebSocketServer({ noServer: true, maxPayload: FRAME_CAP });
@@ -810,6 +810,10 @@ export class HostServer {
       case "unread":
         try { s.markUnread(msg.session); }
         catch (e) { this.send(c, { t: "error", code: "unread", message: (e as Error).message, session: msg.session }); }
+        return;
+      case "done":
+        try { s.markDone(msg.session); }
+        catch (e) { this.send(c, { t: "error", code: "done", message: (e as Error).message, session: msg.session }); }
         return;
       case "history": {
         if (!s.has(msg.session)) return;

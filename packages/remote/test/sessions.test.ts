@@ -1581,6 +1581,21 @@ test("attention: a permission request is set, survives `seen`, and clears when t
   assert.notEqual(f.sessions.summaryOf(id)?.attention?.reason, "permission");
 });
 
+test("mark done never clears a live approval: the person must answer it", async t => {
+  const f = fixture(t, { permission: true });
+  const id = await f.create();
+  await waitFor(() => f.permissions.pending(id).length === 1);
+  assert.throws(() => f.sessions.markDone(id), (error: Error & { code?: string }) => error.code === "live_request");
+  assert.equal(f.sessions.summaryOf(id)?.attention?.reason, "permission");
+  assert.equal(sessionGroup(f.sessions.list().find(s => s.id === id)!), "input");
+  // Answered, the turn finishes unseen; that finished mark is the person's to mark done.
+  await f.sessions.decide(id, f.permissions.pending(id)[0]!.id, "allow");
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  f.sessions.markDone(id);
+  assert.equal(sessionGroup(f.sessions.list().find(s => s.id === id)!), "done");
+  assert.throws(() => f.sessions.markDone("no-such-session"), /no such session/);
+});
+
 test("real host transitions classify identically in home sections and switcher glyphs", async t => {
   const f = fixture(t, { permission: true });
   const id = await f.create();

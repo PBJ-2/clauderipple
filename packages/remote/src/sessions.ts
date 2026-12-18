@@ -480,6 +480,8 @@ export function uuidFrom(text: string): string {
  * which the host only reads — so the phone's reading is remembered here). */
 /** `moved`: a Claude app session's CLI id → the id its /clear in place gave it (the list shows the new one). */
 export interface ListState { attention: Record<string, Attention>; archived: string[]; readAt: Record<string, number>; moved?: Record<string, string>;
+  /** When the person marked each session done on the phone (markDone): it reads as done until its next activity. */
+  done?: Record<string, number>;
   /** Record ids folded into another (Sessions.converge): each leads to that record through `moved`. */
   retired?: string[] }
 
@@ -601,6 +603,8 @@ export class Sessions {
   private attention = new Map<string, Attention>();
   private archived = new Set<string>();
   private readAt = new Map<string, number>();
+  /** Session → when the person marked it done (markDone, `t: "done"`); stands until the session's next activity. */
+  private doneAt = new Map<string, number>();
   private listFile: string;
   private now: () => number;
   private receipts: MessageReceipts;
@@ -836,8 +840,8 @@ export class Sessions {
     this.settings = new SessionSettings(path.join(opts.dir, "settings-operations.json"));
     this.sendQueue = SendQueue.open(opts.dir);
     this.modInbox = new ModInbox(offer => {
-      // Abort offers name no queued message; a clear offer claims the queued /clear like any message.
-      if (offer.kind === "abort") return true;
+      // Abort and done offers name no queued message; a clear offer claims the queued /clear like any message.
+      if (offer.kind === "abort" || offer.kind === "done") return true;
       const id = this.modOwners.get(offer.itemId);
       // A queue held by Stop keeps the mod from claiming its items, except the one the person sent now
       // while the hold was already there (a Stop asked for after that choice holds it back too).
@@ -851,7 +855,7 @@ export class Sessions {
         this.opts.onSessions();
       }
       return claimed;
-    }, (offer, outcome, reason) => offer.kind === "abort" ? this.finishAbort(offer, outcome, reason) : this.finishMod(offer, outcome, reason), opts.modResultMs, undefined, opts.modCommandResultMs, line => (this.opts.log ?? console.error)(line), () => this.now());
+    }, (offer, outcome, reason) => offer.kind === "abort" ? this.finishAbort(offer, outcome, reason) : offer.kind === "done" ? this.finishDone(offer, outcome, reason) : this.finishMod(offer, outcome, reason), opts.modResultMs, undefined, opts.modCommandResultMs, line => (this.opts.log ?? console.error)(line), () => this.now());
     // A claimed steer is waited for as long as the engine may hold it, while its mod is there. A mod that says what it
     // holds is believed (its engine may still hold the steer, or the mod is sending a result it could not deliver);
     // once it no longer names the item, the window runs out and the person decides (MOD_UNKNOWN), never a resend on
@@ -876,6 +880,7 @@ export class Sessions {
     }
     for (const id of listState?.archived ?? []) this.archived.add(id);
     for (const [id, at] of Object.entries(listState?.readAt ?? {})) if (typeof at === "number" && Number.isFinite(at)) this.readAt.set(id, at);
+    for (const [id, at] of Object.entries(listState?.done ?? {})) if (typeof at === "number" && Number.isFinite(at)) this.doneAt.set(id, at);
     for (const [from, to] of Object.entries(listState?.moved ?? {})) if (CLI_ID.test(from) && CLI_ID.test(to) && from !== to) this.moved.set(from, to);
     for (const id of (Array.isArray(listState?.retired) ? listState.retired : []).slice(-RETIRED_MAX)) if (typeof id === "string" && this.moved.has(id)) this.retired.add(id);
     // On a Mac the sidebar option carries no root (the app's default folder is meant): a null here
@@ -1090,6 +1095,7 @@ export class Sessions {
     const present = new Set(listed.map(s => s.id));
     let pruned = false;
     for (const id of [...this.readAt.keys()]) if (!present.has(id)) { this.readAt.delete(id); pruned = true; }
+    for (const id of [...this.doneAt.keys()]) if (!present.has(id)) { this.doneAt.delete(id); pruned = true; }
     // A finished turn the Claude app counts read (sidebar.ts appAttention) is read: the mark goes for good, so it cannot
     // come back should the app stop listing the session, and the phone that opens it later has nothing left to clear.
     for (const s of listed) {
@@ -1120,8 +1126,22 @@ export class Sessions {
     const minute = (at: number): number => Math.floor(at / 60_000) * 60_000;
     /** The phone's "last checked" line shows from this age on (apps/ripple-remote app-state.ts); younger, no time is sent. */
     const APP_CONFIRMED_SHOWN_MS = 2 * 60_000;
+    const lapsed: string[] = [];
     const result = listed.map(s => {
       const readAt = this.readAt.get(s.id) ?? 0;
+      // The person's "mark done" (markDone) over either view, until the session's next activity: a failure reads as idle,
+      // a finished turn or a question no approval answers as done. A live approval or question is never covered.
+      const doneAt = this.doneAt.get(s.id);
+      const settle = (read: SessionSummary, activity: number): SessionSummary => {
+        if (doneAt === undefined) return read;
+        if (activity > doneAt) { lapsed.push(s.id); return read; }
+        if (read.pending > 0 || read.state === "waiting" || read.attention?.reason === "permission") return read;
+        const out: SessionSummary = { ...read };
+        if (out.state === "error") out.state = "idle";
+        if (out.attention) out.attention = null;
+        if (out.unread) out.unread = false;
+        return out;
+      };
       const taken = takenOver.get(s.id);
       // The sidebar's own record (a /clear typed in the Code tab) rides along in `read.supersedes`. A record's
       // own id can be among the CLI ids the app's row left behind: it is still this row, not one it took over.
@@ -1132,7 +1152,7 @@ export class Sessions {
         const { supersedes: _, ...rest } = read;
         return supersedes.length ? { ...rest, supersedes } : rest;
       };
-      const files = follow(s.unread && readAt >= s.updatedAt ? { ...s, unread: false } : s);
+      const files = settle(follow(s.unread && readAt >= s.updatedAt ? { ...s, unread: false } : s), s.updatedAt);
       if (!files.appSessionId) return files;
       const app = this.appAuthority(s);
       if (!app) {
@@ -1153,11 +1173,13 @@ export class Sessions {
       const shown = s.group === "sidebar:routines" ? { ...fromRow, group: s.group, title: s.title } : fromRow;
       // The phone's read is weighed against the row's own last activity: the files' date can trail it, and a dot for
       // activity after the read must show.
-      const view = follow(shown.unread && readAt >= (app.row.activityAt ?? shown.updatedAt) ? { ...shown, unread: false } : shown);
+      const view = settle(follow(shown.unread && readAt >= (app.row.activityAt ?? shown.updatedAt) ? { ...shown, unread: false } : shown), app.row.activityAt ?? shown.updatedAt);
       // A fresh row is current by definition: no time goes with it, so a reporter's every report does not send the list
       // out again each minute. The phone shows an age only for the files' state.
       return { ...files, [APP_VIEW]: { ...view, stateSource: "app" as const } };
     });
+    // A done mark the session's activity has passed is gone for good: the next failure or finish shows again.
+    if (lapsed.length) { for (const id of lapsed) this.doneAt.delete(id); this.saveListState(); }
     // The app directory's shadow comparison reads the list as it goes out; whatever it does, the list is this one.
     try { this.opts.onListed?.(result); } catch { /* shadow only */ }
     return result;
@@ -1865,10 +1887,45 @@ export class Sessions {
     if (!s) throw new Error("no such session");
     const reason: AttentionReason = s.pending > 0 || s.state === "waiting" ? "permission" : s.state === "error" ? "failed" : "finished";
     const attention: Attention = { reason, at: this.now(), marked: true };
-    if (this.readAt.delete(id)) this.saveListState();
+    const undone = this.doneAt.delete(id);
+    if (this.readAt.delete(id) || undone) this.saveListState();
     this.setAttention(id, attention);
     this.opts.onSessions();
     return attention;
+  }
+
+  /**
+   * "Mark done" (`t: "done"`, markDoneV1): the person says a session that failed, finished unread or asked a question no
+   * approval answers needs nothing more. Its attention goes, the phone reads it up to now, and it reads as done (idle,
+   * no dot) until its next activity, on every phone and after a restart. A live permission request or AskUserQuestion is
+   * the person's to answer: refused. For a Claude app session whose mod runs the `done` kind, the PC is asked to agree
+   * through the app's own sidebar tool (mark_completed on itself, the row menu's "Mark as completed"); without one the
+   * phone's mark still holds, and the PC keeps its own dot.
+   */
+  markDone(id: string): void {
+    const s = this.list().find(x => x.id === id);
+    if (!s) throw new Error("no such session");
+    if (s.pending > 0 || this.approvals.active(id).length > 0 || this.opts.permissions.pending(id).length > 0 || s.state === "waiting" && s.attention?.reason === "permission") {
+      throw new CodedError("live_request", "답을 기다리는 요청이 있어 완료로 표시할 수 없습니다. 먼저 요청에 답해 주세요.");
+    }
+    const view = s[APP_VIEW];
+    const at = Math.max(this.now(), s.updatedAt, view?.updatedAt ?? 0);
+    this.doneAt.set(id, at);
+    this.readAt.set(id, Math.max(this.readAt.get(id) ?? 0, at));
+    this.attention.delete(id);
+    this.blockedQuestions.delete(id);
+    this.saveListState();
+    this.opts.onSessions();
+    if (s.appSessionId) this.modDone(this.records.get(id)?.sdkSessionId ?? id);
+  }
+
+  /** Asks a Claude app session's own mod to mark its sidebar row completed; nothing waits on it, and it is never retried. */
+  private modDone(desktopId: string): void {
+    if (!this.modInbox.supports(desktopId, "done", this.now())) return;
+    const itemId = `done-${randomUUID()}`;
+    void this.modInbox.offer({ kind: "done", sessionId: desktopId, itemId, text: "", offeredAt: this.now() }, this.opts.modOfferMs ?? 6000)?.then(state => {
+      if (state !== "claimed") (this.opts.log ?? console.error)(`[mark done] ${desktopId.slice(0, 8)} not taken by its mod (${state}); the phone's mark stands`);
+    });
   }
 
   /** An approval was answered; a permission attention clears once nothing else is still open. */
@@ -2387,6 +2444,7 @@ export class Sessions {
 
   private saveListState(): void {
     writeFileAtomic(this.listFile, JSON.stringify({ attention: Object.fromEntries(this.attention), archived: [...this.archived], readAt: Object.fromEntries(this.readAt), moved: Object.fromEntries(this.moved),
+      ...(this.doneAt.size ? { done: Object.fromEntries(this.doneAt) } : {}),
       ...(this.retired.size ? { retired: [...this.retired] } : {}) } satisfies ListState));
   }
 
@@ -3288,6 +3346,11 @@ export class Sessions {
       this.abortWaiters.delete(itemId);
       return "failed";
     });
+  }
+
+  /** The PC's side of a mark done: said in the log only, the phone's mark stands either way. */
+  private finishDone(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {
+    if (outcome !== "submitted") (this.opts.log ?? console.error)(`[mark done] ${offer.sessionId.slice(0, 8)} the Claude app kept its mark (${reason ?? outcome}); the phone's mark stands`);
   }
 
   private finishAbort(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {
