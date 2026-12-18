@@ -5156,6 +5156,36 @@ test("/api/direct goes by the CLI's own verdict, since it exits 0 when it declin
   }, { runCli });
 });
 
+test("a provider test goes through the outbound proxy only where that provider's turns do", async () => {
+  // A CONNECT proxy that only notes what it was asked for and refuses it.
+  const asked: string[] = [];
+  const proxy = http.createServer();
+  proxy.on("connect", (req, socket) => { asked.push(req.url ?? ""); socket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const saved = process.env.CLAUDERIPPLE_PROXY_FROM_ENV;
+  delete process.env.CLAUDERIPPLE_PROXY_FROM_ENV;
+  try {
+    await withAdmin(makeCfg({ upstreamProxy: `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}` }), async ({ port }) => {
+      const probe = async (body: object) => {
+        const res = await fetch(`${base()}:${port}/api/providers/probe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        assert.equal(res.status, 200);
+        return await res.json() as { ok: boolean };
+      };
+      // Live OpenAI-compatible and Google API-key turns call the global fetch, directly.
+      assert.equal((await probe({ type: "openai-compatible", url: "https://openai.invalid/v1", headers: { authorization: "Bearer k" } })).ok, false);
+      assert.equal((await probe({ type: "google", url: "https://google.invalid", apiKey: "k" })).ok, false);
+      assert.deepEqual(asked, [], "a direct provider's test does not use the proxy");
+      // Anthropic-compatible turns leave on the router's agents, through the proxy.
+      assert.equal((await probe({ type: "anthropic-compatible", url: "https://relay.invalid/anthropic", headers: { "x-api-key": "k" } })).ok, false);
+      assert.deepEqual(asked, ["relay.invalid:443"]);
+    });
+  } finally {
+    if (saved !== undefined) process.env.CLAUDERIPPLE_PROXY_FROM_ENV = saved;
+    proxy.closeAllConnections();
+    proxy.close();
+  }
+});
+
 test("/api/direct and /api/connection-probe never pass on a proxy's password", async () => {
   const foreign = "http://corp:s3cret@proxy.corp:3128";
   const runCli = async (args: string[]) => args[0] === "doctor"

@@ -1566,7 +1566,7 @@ function claudeAuthStore(deps: AdminDeps): ClaudeCodeAuthStore {
   return store;
 }
 
-async function probeAnthropicApiKey(apiKey: string, probeFetch: (url: string, init: RequestInit) => Promise<Response> = fetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
+async function probeAnthropicApiKey(apiKey: string, probeFetch: (url: string, init: RequestInit) => Promise<Response> = proxiedFetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
   // The key's own model list where it answers; a key that cannot list is still tested below.
   const listed = await fetchClaudeModels("https://api.anthropic.com", { "x-api-key": apiKey }, probeFetch).catch(() => []);
   const models: ModelEntry[] = listed.length ? listed.map(({ line: _line, createdAt: _createdAt, ...model }) => model) : CLAUDE_MODEL_FALLBACK;
@@ -1823,7 +1823,18 @@ function withPresetOverrides(models: ModelEntry[], presetId: string | undefined)
 /** The proxy the router's own outbound traffic uses now; set by startAdmin from the live config. */
 let currentProxy: () => UpstreamProxyEnv | undefined = () => undefined;
 
+/**
+ * A provider check goes out the way that provider's turns do, so a green test means the real path
+ * works and a red one that it does not. Anthropic-shaped turns (api.anthropic.com, an
+ * anthropic-compatible URL) leave on the router's own agents, through the outbound proxy; every
+ * other provider (OpenAI-compatible, Google, Grok, ChatGPT) calls the global fetch, directly.
+ */
 async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  return fetch(url, { ...init, signal: AbortSignal.timeout(8_000) });
+}
+
+/** `fetchWithTimeout` for a provider whose turns go through the outbound proxy (see there). */
+async function proxiedFetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
   return fetchVia(currentProxy(), url, { ...init, signal: AbortSignal.timeout(8_000) });
 }
 
@@ -1846,7 +1857,7 @@ function presetProbeModel(presetId: string | undefined): string | undefined {
   return preset.fallbackModels.find((model) => (model.wire ?? preset.wire ?? "chat") === "chat")?.id;
 }
 
-async function probeProvider(body: ProbeRequest, probeFetch: (url: string, init: RequestInit) => Promise<Response> = fetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
+async function probeProvider(body: ProbeRequest, probeFetch: (url: string, init: RequestInit) => Promise<Response> = body.type === "anthropic-compatible" ? proxiedFetchWithTimeout : fetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
   const source = headerValue(body.headers);
   let models: ModelEntry[] = [];
   let modelsError: string | undefined;
@@ -1943,8 +1954,11 @@ const MEASURE_TIMEOUT_MS = 20_000;
 /** Models measured at once. One job is one provider and one key, so this is also its burst. */
 const MEASURE_CONCURRENCY = 4;
 
-async function measureFetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
-  return fetchVia(currentProxy(), url, { ...init, signal: AbortSignal.timeout(MEASURE_TIMEOUT_MS) });
+/** A measurement goes out the way the provider's turns do (see `fetchWithTimeout`). */
+function measureFetchFor(type: Provider["type"]): (url: string, init: RequestInit) => Promise<Response> {
+  return (url, init) => type === "anthropic-compatible"
+    ? fetchVia(currentProxy(), url, { ...init, signal: AbortSignal.timeout(MEASURE_TIMEOUT_MS) })
+    : fetch(url, { ...init, signal: AbortSignal.timeout(MEASURE_TIMEOUT_MS) });
 }
 
 /** Drop finished jobs past their TTL. Run on each measure request, so no timer keeps the process up. */
@@ -2248,7 +2262,7 @@ async function runMeasureJob(jobId: string, providerName: string, models: string
   // No ladder from the provider, its preset or the config: find out per model whether it takes
   // effort at all (`discoverLadder`), rather than leave it stripped.
   const discover = effortUndeclared(provider);
-  const fetchImpl = deps.measureFetch ?? measureFetchWithTimeout;
+  const fetchImpl = deps.measureFetch ?? measureFetchFor(provider.type);
   const headers = "headers" in provider ? provider.headers : undefined;
   const sessionHeader = "sessionHeader" in provider ? provider.sessionHeader : undefined;
   const preset = "preset" in provider ? provider.preset : undefined;
@@ -3171,7 +3185,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           ...(typeof probe.preset === "string" && probe.preset ? { preset: probe.preset } : {}),
           ...(typeof probe.probeModel === "string" ? { probeModel: probe.probeModel } : {}),
           ...(probe.wire === "chat" || probe.wire === "responses" ? { wire: probe.wire } : {}),
-        }, deps.probeModelFetch ?? fetchWithTimeout);
+        }, deps.probeModelFetch);
         // A provider being added gets the same blank-only fill as one already saved: Hive's `/models`
         // names its models and nothing else, and the form saves what the probe returns. A window the
         // vendor did report is kept, and one the catalogue cannot match is left blank.
