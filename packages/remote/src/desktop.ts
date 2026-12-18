@@ -2134,7 +2134,10 @@ export class DesktopSessions {
         }
       } catch (error) {
         this.opts.log?.(`[import] ${id} gave up: ${error instanceof Error ? error.message : String(error)}`);
-        this.cancelJob(id, job);
+        // A job that failed while being finalized (completeJob marks it finished first) is cancelled all the same, or
+        // the session would stay on its preview for good: the next read sees a cancelled job and starts over.
+        if (job.finished) job.cancelled = true;
+        else this.cancelJob(id, job);
         // The preview stays until the next read finds it behind (and starts over) or the session goes.
       }
     })();

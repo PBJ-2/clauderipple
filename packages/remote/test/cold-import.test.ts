@@ -258,3 +258,25 @@ test("the background task scan of a line longer than one slice keeps its place a
   }
   assert.equal(started, Date.parse("2026-12-02T00:00:05.000Z"), "the scan got past the long line to the prompt after it");
 });
+
+test("a background import that fails while it is being finished drops its preview, so the next read starts over", { timeout: 60_000 }, async t => {
+  // Red team 2026-12-18 L13: the job was marked finished before it was finalized, so a failure there left the
+  // session on its temporary preview with no job (and nothing that would ever retry).
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cold-import-"));
+  const projects = path.join(root, "projects");
+  fs.mkdirSync(path.join(projects, "project"), { recursive: true });
+  const rounds = transcript(path.join(projects, "project", `${id}.jsonl`), 12);
+  let calls = 0, broken = true;
+  const desktop = new DesktopSessions({ projects, summarize, excluded: () => new Set(), processes: () => "", log: () => {}, held: () => { if (++calls > 1 && broken) throw new Error("synthetic finalization failure"); return []; } });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const first = desktop.log(id);
+  await desktop.whenImported(id);
+  broken = false;
+  const second = desktop.log(id);
+  assert.notEqual(second, first, "the failed preview was replaced by a new one, not served again");
+  await desktop.whenImported(id);
+  assert.equal(desktop.previewing(id), false);
+  assert.equal(desktop.importReady(id), true);
+  assert.equal(all(desktop.log(id)).filter(event => event.kind === "assistant").length, rounds, "the retry read the whole conversation");
+  assert.notEqual(desktop.log(id).epoch, first.epoch);
+});
