@@ -14,6 +14,8 @@ import { narrationBody } from "./narration.ts";
 import { genericBlocks } from "./generic-items.ts";
 import { shownPlan, TaskPlan } from "./task-plan.ts";
 import { BackgroundActivity, resumedAgentId } from "./background-activity.ts";
+import type { ActivityPush } from "./desktop-observation.ts";
+import type { ActivityStore, PushOutcome } from "./activity-projection.ts";
 import { toolInput } from "./tool-details.ts";
 import type { PushContext } from "./push-content.ts";
 import type { PushEvent } from "./protocol.ts";
@@ -706,6 +708,11 @@ export class Sessions {
     const sent = id ? this.bridgeRunning.get(id) : undefined;
     if (sent !== undefined && this.now() - sent < 9000) return "running";
     if (id) this.bridgeRunning.delete(id);
+    if (process.modTurn) {
+      const record = this.recordForCli(process.sessionId) ?? this.records.get(process.sessionId);
+      if (record?.state === "waiting" && this.opts.permissions.pending(record.id).length) return "waiting";
+      return process.modTurn;
+    }
     const cached = id ? this.bridgeStates.get(id)?.state : undefined;
     // The bridge's worker status follows the same busy the registry keeps for background agents.
     if (process.backgroundOnly && cached !== "waiting") return "idle";
@@ -1147,6 +1154,12 @@ export class Sessions {
       const unjoinedRow = unjoined.get(s.id);
       const { archived: _archived, ...joined } = s;
       const fromRow = waiting(appRowSummary({ ...joined, title: unjoinedRow?.title ?? s.title, ...(unjoinedRow?.archived ? { archived: true } : {}) }, app));
+      // The directory can still be one report behind the session's own engine.
+      if (fromRow.state !== s.state && (fromRow.state === "running" || fromRow.state === "idle") &&
+          this.desktop?.liveProcess(this.records.get(s.id)?.sdkSessionId ?? s.id)?.modTurn === s.state) {
+        fromRow.state = s.state;
+        if (s.state === "idle") fromRow.attention = s.attention ?? null;
+      }
       // A routine's run has no group in list_sessions (null, measured live 2026-12-08: 48 sessions the app shows under
       // Routines), so the files' Routines placement stands where the row says ungrouped.
       const shown = s.group === "sidebar:routines" && fromRow.group === "sidebar:ungrouped" ? { ...fromRow, group: s.group } : fromRow;
@@ -1683,7 +1696,14 @@ export class Sessions {
       this.statuses.set(s.id, { size, status });
       // A blocked question nobody has answered is still work the person owes, and a newer message
       // (which resets the transcript read) or a wrap_up without an ask ends it.
-      if (wrap?.ask && wrap.blocked) this.blockedQuestions.set(s.id, wrap.at ?? this.blockedQuestions.get(s.id) ?? this.now());
+      if (wrap?.ask && wrap.blocked) {
+        this.blockedQuestions.set(s.id, wrap.at ?? this.blockedQuestions.get(s.id) ?? this.now());
+        // A Stop hook may have written its question after the engine already ended the turn.
+        if (this.desktop.liveProcess(s.id)?.modTurn === "idle") {
+          const question = this.questionAttention(s.id, "running", "idle", wrap);
+          if (question) { this.setAttention(s.id, question); this.alert(s.id, { kind: "question", ask: wrap.ask, blocked: true }); changed = true; }
+        }
+      }
       else this.blockedQuestions.delete(s.id);
       if ((cached?.status ?? "") !== status) changed = true;
     }
@@ -1998,6 +2018,32 @@ export class Sessions {
       if (followed) return followed.id;
     }
     return cliId;
+  }
+
+  /** Only act on activity that survived the producer/generation/sequence and ended-turn checks. */
+  receiveActivity(store: ActivityStore, body: ActivityPush): PushOutcome {
+    const id = this.activityTarget(body.session);
+    const outcome = store.push(id, body);
+    if (!outcome.ok || !this.desktop || this.shuttingDown || this.live.has(id)) return outcome;
+    const status = body.status;
+    const turn = store.activity(id)?.turnId;
+    if (!status || status.phase !== "idle" && turn !== status.turnId) return outcome;
+    const running = status.phase !== "idle";
+    if (!this.desktop.modTurn(body.session, running, body.sentAt)) return outcome;
+    const process = this.desktop.liveProcess(body.session);
+    if (!process?.modTurn) return outcome;
+    const record = this.records.get(id);
+    const bridge = record?.environmentBridgeId ?? process.bridgeSessionId;
+    if (!running && bridge && (this.bridgeRunning.get(bridge) ?? 0) <= body.sentAt) this.bridgeRunning.delete(bridge);
+    if (record && (record.desktopBridge || this.canTailHandoff(record))) {
+      if (!this.opts.permissions.pending(id).length) this.setState(record, this.bridgeState(process, bridge));
+    } else if (!record && !this.moved.has(id)) {
+      // A list-only session has no record to transition. Reuse the desktop alert and attention rules.
+      this.pollMacAlerts(this.list());
+      this.opts.onSessions();
+    }
+    if (!running && this.sendQueue.items(id).length) void this.drainQueue(id);
+    return outcome;
   }
 
   /**
@@ -3005,6 +3051,8 @@ export class Sessions {
     }
     const desktopId = follower?.sdkSessionId ?? id;
     const process = this.desktop?.liveProcess(desktopId);
+    // A late approval card outlives the main-loop status, including a registry-idle wake-up.
+    if (process?.modTurn === "idle" && this.opts.permissions.pending(id).length) return;
     if (this.modBound(id, desktopId, head) && this.appBusy(desktopId)) {
       // A turn runs in the app: someone typed there, which lifts a Stop's hold (or a turn this host sent, after which none stood).
       this.stoppedApps.delete(desktopId);

@@ -5,11 +5,55 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { bridgeFixture, bridgeId, line, tick } from "./bridge-fixture.ts";
+import { approval, bridgeFixture, bridgeId, line, tick } from "./bridge-fixture.ts";
 import { clientEvents, clientFeatures } from "../src/client-compat.ts";
 import { reduce, timelineItems } from "../web/timeline.ts";
 import { signatureOf } from "./narration-signature.ts";
+import { ActivityStore } from "../src/activity-projection.ts";
+import type { ActivityPush } from "../src/desktop-observation.ts";
 import type { SessionEvent } from "../src/protocol.ts";
+
+function reporter(f: ReturnType<typeof bridgeFixture>) {
+  const store = new ActivityStore({ now: f.now, summarize: () => "", onChange() {} });
+  let seq = 0;
+  return (phase: "requesting" | "responding" | "idle" | null, extra: Partial<ActivityPush> = {}) => f.sessions.receiveActivity(store, {
+    v: 1, session: bridgeId, producer: "mod", generation: 0, seq: ++seq, sentAt: f.now(),
+    ...(phase ? { status: { turnId: "turn", phase, startedAt: f.now(), phaseAt: f.now() } } : {}), ...extra,
+  });
+}
+
+for (const rc of [true, false]) test(`mod completion releases the queue before Stop hooks, RC=${rc}`, async t => {
+  const f = bridgeFixture(t);
+  const process = f.registry.get(bridgeId)!;
+  if (!rc) delete process.bridgeSessionId;
+  process.status = "busy"; process.statusAt = f.now() - 100;
+  f.status("running");
+  f.sessions.log(bridgeId);
+  const report = reporter(f);
+  report("requesting");
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  f.sessions.enqueue(bridgeId, "queued", "after this turn");
+  await tick();
+  assert.equal(f.sessions.list()[0]?.state, "running");
+  assert.equal(f.sessions.modInbox.pending(bridgeId).length, 0);
+  const start = performance.now();
+  report("idle");
+  assert.equal(f.sessions.list()[0]?.state, "idle");
+  assert.equal(f.sessions.list()[0]?.attention?.reason, "finished");
+  await tick(); await tick();
+  assert.equal(f.sessions.modInbox.pending(bridgeId)[0]?.itemId, "queued");
+  t.diagnostic(`activity→queued offer ${ (performance.now() - start).toFixed(2) }ms`);
+  assert.equal(report("responding", { seq: 1 }).ok, false);
+  report("responding"); // even with a new sequence, the ended turn cannot reopen
+  fs.appendFileSync(f.file, line({ type: "assistant", uuid: "wrap", message: { id: "mw", stop_reason: "tool_use", content: [
+    { type: "tool_use", id: "wrap", name: "mcp__ccd_turn__wrap_up", input: { recap: "All done." } },
+  ] } }) + line({ type: "system", subtype: "stop_hook_summary", preventedContinuation: false }));
+  f.advance(); await f.sessions.pollDesktop();
+  assert.equal(f.sessions.list()[0]?.state, "idle");
+  assert.equal(f.sessions.list()[0]?.status, "All done.");
+  report("requesting", { status: { turnId: "next", phase: "requesting", startedAt: f.now(), phaseAt: f.now() } });
+  assert.equal(f.sessions.list()[0]?.state, "running");
+});
 
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const stream = (event: Record<string, unknown>, parent: string | null = null) => ({ type: "stream_event", uuid: `s-${Math.random()}`, session_id: bridgeId, parent_tool_use_id: parent, event });
@@ -30,6 +74,24 @@ async function opened(t: import("node:test").TestContext, attached = true) {
   return { f, appended };
 }
 const deltas = (events: SessionEvent[]) => events.flatMap(e => e.kind === "delta" ? [`${e.msg}=${e.text}`] : []);
+
+test("mod completion does not dismiss an open approval or deliver past it", async t => {
+  const { f } = await opened(t);
+  const report = reporter(f);
+  report("requesting");
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  f.emit(approval("card"));
+  await tick(); await tick();
+  assert.equal(f.permissions.pending(bridgeId).length, 1);
+  f.sessions.enqueue(bridgeId, "queued", "after approval");
+  report("idle");
+  await tick(); await tick();
+  assert.equal(f.sessions.list()[0]?.state, "waiting");
+  assert.equal(f.sessions.modInbox.pending(bridgeId).length, 0);
+  f.emit({ type: "control_cancel_request", request_id: "card" });
+  await tick(); await f.sessions.pollDesktop(); await tick();
+  assert.equal(f.sessions.modInbox.pending(bridgeId)[0]?.itemId, "queued");
+});
 
 test("a Claude app turn's words reach the log as they are written, and the transcript line replaces that row in place", async t => {
   const { f, appended } = await opened(t);

@@ -63,7 +63,7 @@ function edgeBytes(fd: number, end: number): string {
   const n = buffer.length ? fs.readSync(fd, buffer, 0, buffer.length, from) : 0;
   return buffer.toString("latin1", 0, n);
 }
-export interface DesktopProcess { sessionId: string; pid: number; status: "busy" | "shell" | "idle" | "waiting"; bridgeSessionId?: string; /** The folder the app's worker runs in, as its registry records it. */ cwd?: string; /** A CLI running outside the Claude app, not one of the app's writers. */ external?: true; /** When this process started (epoch ms), as its registry records it. Work begun before it is not running in it. */ startedAt?: number; /** When the registry last changed `status` (epoch ms). */ statusAt?: number; /** The registry says busy, but the main turn ended after it said so: only background work runs. `status` reads idle then. */ backgroundOnly?: true; /** With backgroundOnly: when that main turn ended (epoch ms). */ turnEndedAt?: number }
+export interface DesktopProcess { /** The session's own main turn supersedes a lagging bridge status. */ modTurn?: "running" | "idle"; sessionId: string; pid: number; status: "busy" | "shell" | "idle" | "waiting"; bridgeSessionId?: string; /** The folder the app's worker runs in, as its registry records it. */ cwd?: string; /** A CLI running outside the Claude app, not one of the app's writers. */ external?: true; /** When this process started (epoch ms), as its registry records it. Work begun before it is not running in it. */ startedAt?: number; /** When the registry last changed `status` (epoch ms). */ statusAt?: number; /** The registry says busy, but the main turn ended after it said so: only background work runs. `status` reads idle then. */ backgroundOnly?: true; /** With backgroundOnly: when that main turn ended (epoch ms). */ turnEndedAt?: number }
 
 /**
  * pid → the start time `ps` reported for it. A pid's start time never changes while it lives, and
@@ -887,6 +887,7 @@ export class DesktopSessions {
     return Array.from(this.sources.values()).filter(s => !excluded.has(s.summary.id)).map(s => {
       // Unfinished-looking tasks linger in old transcripts; only a busy process can have any running.
       const live = this.liveProcess(s.summary.id);
+      if (live?.modTurn) s.summary = { ...s.summary, state: live.modTurn };
       if (live?.bridgeSessionId) {
         const working = live.status === "busy" || live.status === "shell";
         const taskList = this.backgroundTaskList(s.summary.id);
@@ -924,6 +925,18 @@ export class DesktopSessions {
     this.scannedAt = -Infinity;
   }
 
+  private modTurns = new Map<string, { running: boolean; at: number }>();
+
+  /** Only accepted main-loop activity reaches here. A new start supersedes the end even when background
+   * workers keep the registry continuously busy. Without renewals the transcript takes over again. */
+  modTurn(id: string, running: boolean, at: number): boolean {
+    const previous = this.modTurns.get(id);
+    this.modTurns.delete(id);
+    this.modTurns.set(id, { running, at });
+    if (this.modTurns.size > 100) this.modTurns.delete(this.modTurns.keys().next().value!);
+    return previous?.running !== running;
+  }
+
   liveProcess(id: string, maxAgeMs = 1000): DesktopProcess | undefined {
     return this.settled(id, this.registered(id, maxAgeMs));
   }
@@ -941,6 +954,14 @@ export class DesktopSessions {
    * is written before the Stop hook runs, and the hook may send the turn on: only its summary, or a
    * minute without one, ends the turn. */
   private settled(id: string, p: DesktopProcess | undefined): DesktopProcess | undefined {
+    const turn = this.modTurns.get(id);
+    if (turn && p && (p.startedAt ?? 0) <= turn.at && p.status !== "waiting" && p.status !== "shell") {
+      const age = (this.opts.now ?? Date.now)() - turn.at;
+      if (turn.running && age < 15_000) return { ...p, status: "busy", modTurn: "running" };
+      if (!turn.running && age < STOP_HOOK_GRACE_MS && (p.status !== "busy" || (p.statusAt ?? 0) <= turn.at)) {
+        return { ...p, status: "idle", modTurn: "idle", turnEndedAt: turn.at, ...(p.status === "busy" ? { backgroundOnly: true } : {}) };
+      }
+    }
     if (p?.status !== "busy" || p.statusAt === undefined) return p;
     const tracker = this.scan(id);
     const ended = tracker?.turnEndedAt;
