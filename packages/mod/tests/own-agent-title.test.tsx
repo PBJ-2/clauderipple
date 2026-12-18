@@ -29,8 +29,9 @@ function boundaries(on: On, files: Record<string, string>, session: { root?: str
   on('ui.toast', () => ({ value: undefined }))
   on('agent.register', ($, e) => ({ value: { agent: 'ripple:' + e.name } }))
   on('session.messages', () => ({ value: [] }))
-  if (session.root) on('session.root', () => ({ value: session.root }))
-  if (session.cwd) on('session.cwd', () => ({ value: session.cwd }))
+  const { root, cwd } = session
+  if (root) on('session.root', () => ({ value: root }))
+  if (cwd) on('session.cwd', () => ({ value: cwd }))
   on('fs.read', ($, e) => ({ value: files[posix(e.path)] ?? (e.path.endsWith('generated-agents.json') ? JSON.stringify({ agents: [] }) : '{}') }))
   on('fs.exists', ($, e) => ({ value: posix(e.path) in files }))
   on('fs.write', () => ({ value: undefined }))

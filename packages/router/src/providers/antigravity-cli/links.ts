@@ -25,6 +25,7 @@
 import path from "node:path";
 import fs from "node:fs";
 import type { Deliverables } from "./deliverables.ts";
+import { mediaKind } from "./cards.ts";
 
 /** The longest stretch a possible link may hold back; a longer candidate is plain text. */
 const LIMIT = 2048;
@@ -78,10 +79,14 @@ export class LinkRewriter {
     this.place = place;
     this.win = /^[A-Za-z]:[\\/]/.test(cwd);
     const roots = [cwd];
-    try {
-      const real = fs.realpathSync(cwd);
-      if (real !== cwd) roots.push(real);
-    } catch { /* the folder is only compared by name */ }
+    // Also the folder as the file system names it: on Windows `realpathSync.native` gives the long form
+    // of an 8.3 name (`RUNNER~1`), which is the form a copy's path (deliverables.ts) is made in.
+    for (const resolve of [fs.realpathSync, fs.realpathSync.native]) {
+      try {
+        const real = resolve(cwd);
+        if (!roots.includes(real)) roots.push(real);
+      } catch { /* the folder is only compared by name */ }
+    }
     this.roots = roots;
   }
 
@@ -264,7 +269,19 @@ export class LinkRewriter {
 
   /** The image a link to `target` is shown as in place of its text, if the turn takes it (`place`). */
   private placed(target: { file: string }): string | undefined {
+    if (this.deliverables && !this.deliverables.linkedAsIs(target.file)) return undefined;
     return this.place?.(target.file) ? target.file : undefined;
+  }
+
+  /** Relative Markdown destinations may already be in Claude's form. Keep the exact markup for fallback. */
+  private projectMedia(dest: string): string | undefined {
+    if (!this.deliverables) return undefined;
+    let name: string;
+    try { name = decodeURIComponent(dest.split(/[?#]/, 1)[0]!); } catch { return undefined; }
+    if (!mediaKind(name) || /^[\\/]/.test(name) || /[:\x00-\x1f]/.test(name) || name.split(/[\\/]/).includes("..")) return undefined;
+    const root = this.roots[0]!;
+    const file = path.resolve(root, name);
+    return this.deliverables.projectFile(file, root) ? file : undefined;
   }
 
   /** A markdown link `[label](target "title")` at `i`, its target rewritten when it points into the folder. */
@@ -349,7 +366,10 @@ export class LinkRewriter {
     const end = r + 1;
     const whole = buf.slice(i, end);
     const target = this.relative(dest);
-    if (!target || "asIs" in target) return withImage({ kind: "ok", end, text: whole }, target && this.placed({ file: target.asIs }));
+    if (!target || "asIs" in target) {
+      const file = target?.asIs ?? this.projectMedia(dest);
+      return withImage({ kind: "ok", end, text: whole }, file && this.placed({ file }));
+    }
     const href = hrefOf(target.rel);
     if (!href) return { kind: "ok", end, text: whole };
     // A label that is the target itself (also in backticks) reads as the new path.
@@ -473,7 +493,8 @@ export class LinkRewriter {
     };
     const rel = inRoot(abs);
     if (rel !== undefined) {
-      this.deliverables?.linked(abs);
+      if (mediaKind(abs)) this.deliverables?.projectFile(abs, this.roots[0]!);
+      else this.deliverables?.linked(abs);
       return { rel: `${rel}${line}${hash}`, full: `${file}${line}${hash}`, file: abs };
     }
     // One of agy's own files (its brain folder), which the app cannot open there: linked as its copy in a

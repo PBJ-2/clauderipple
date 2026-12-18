@@ -550,8 +550,8 @@ export type Config = {
   upstream: string;
   /**
    * An http:// or https:// proxy for the router's connection to the upstream (api.anthropic.com) and
-   * to the providers it reaches through its own keep-alive agents. Providers that call the global
-   * fetch (ChatGPT, for one) and the OpenAI ingress do not use it. Absent means: the process's
+   * to the providers it reaches through its own keep-alive agents (Anthropic-compatible ones). Providers
+   * that call the global fetch (OpenAI-compatible, Google, Grok, ChatGPT) and the OpenAI ingress do not. Absent means: the process's
    * HTTPS_PROXY / HTTP_PROXY / ALL_PROXY if set, otherwise a direct connection. Loopback hosts and
    * NO_PROXY entries are never proxied.
    */

@@ -17,6 +17,7 @@ import { SKILL_BYTES_MAX, SKILL_ENTRIES_MAX, collectClaudeSkills, skillFrontmatt
 import { DEFAULTS, validate, type AntigravityCliProvider, type ProviderModel } from "../src/config.ts";
 import { Logger } from "../src/log.ts";
 import { installFakeAgy } from "./fixtures/fake-agy.ts";
+import { posixModes } from "../../../test/capabilities.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-skills-"));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
@@ -204,7 +205,8 @@ test("each skill is a real folder holding copies of its files, nothing linked, s
   assert.deepEqual(filesUnder(dir), ["SKILL.md", path.join("references", "api.md"), path.join("scripts", "run.sh")], "no dot files");
   const links = (p: string): string[] => fs.readdirSync(p, { withFileTypes: true }).flatMap((e) => e.isSymbolicLink() ? [e.name] : e.isDirectory() ? links(path.join(p, e.name)) : []);
   assert.deepEqual(links(folder!), [], "red-team round 2: a link shows whatever is put in the folder later");
-  assert.equal(fs.statSync(path.join(dir, "scripts", "run.sh")).mode & 0o111, 0o111, "agy ran scripts/run.sh: its executable bits are kept");
+  // Windows has no executable bit to keep: a script runs there by its extension.
+  if (posixModes) assert.equal(fs.statSync(path.join(dir, "scripts", "run.sh")).mode & 0o111, 0o111, "agy ran scripts/run.sh: its executable bits are kept");
   assert.equal(fs.statSync(path.join(dir, "references", "api.md")).mode & 0o111, 0, "and a plain file is not made executable");
   assert.equal(fs.readFileSync(path.join(source, "SKILL.md"), "utf8"), before);
   // Nothing is written outside the router's folder: the person's project has no `.agents`.

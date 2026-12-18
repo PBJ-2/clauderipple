@@ -2927,6 +2927,82 @@ test("a phone deny carries its message to the model, and a second answer is refu
   assert.equal(f.sessions.decide(APP_ID, card.id, "allow"), false, "one winner: the card is no longer open");
 });
 
+const APP_QUESTIONS = { questions: [
+  { question: "Which runner?", header: "Runner", multiSelect: false, options: [{ label: "node:test", description: "the built-in one" }, { label: "vitest", description: "the other one" }] },
+  { question: "Which files?", header: "Files", multiSelect: true, options: [{ label: "src", description: "the sources" }, { label: "tests", description: "the tests" }] },
+] };
+
+// Reported 2026-12-15 (iOS and Android): a question in a Claude app session with no Remote Control showed as a running
+// tool and "waiting for approval", with no card to answer on. The mod never asked the host about AskUserQuestion, and
+// the host's card for a mod ask had no questions in it.
+test("a question in a Claude app session is held as a question card, and its answers go back to the hook", async t => {
+  const f = appNativeModFixture(t, 500, { away: async () => true });
+  f.registry.get(APP_ID)!.status = "busy";
+  assert.deepEqual(await f.sessions.modApprovalStart(askOf("hold-question", { tool: "AskUserQuestion", input: APP_QUESTIONS })), { state: "hold", answers: true });
+  const card = cardOf(f);
+  assert.equal(card.tool, "AskUserQuestion");
+  assert.equal(card.requestKind, "question", "a card with options to pick, not a JSON tool approval");
+  assert.deepEqual(card.questions, APP_QUESTIONS.questions);
+  assert.equal(card.summary, "Which runner?");
+  assert.equal(f.sessions.summaryOf(APP_ID)?.state, "waiting");
+  assert.throws(() => f.sessions.decide(APP_ID, card.id, "allow"), /Answer every question/, "an allow with no answers is not an answer");
+  assert.throws(() => f.sessions.decide(APP_ID, card.id, "allow", undefined, { "Which runner?": "vitest" }), /Answer every question/, "every question needs its answer");
+  assert.deepEqual(await f.sessions.modApprovalPoll("hold-question", 20), { state: "pending" });
+  const answers = { "Which runner?": "vitest", "Which files?": "src, tests" };
+  assert.equal(f.sessions.decide(APP_ID, card.id, "allow", undefined, answers), true);
+  await nextTick();
+  assert.deepEqual(await f.sessions.modApprovalPoll("hold-question", 20), { state: "answered", answer: { behavior: "allow", answers } });
+  assert.equal(kindsOf(f, "permission_decided").length, 1, "the card closes on a real answer record");
+  assert.equal(f.boundary.queries.length, 0, "the phone's answer never starts a host writer");
+});
+
+test("a question the phone declines goes back as a denial with its words; one the phone cannot draw is still a plain tool card", async t => {
+  const f = appNativeModFixture(t, 500, { away: async () => true });
+  f.registry.get(APP_ID)!.status = "busy";
+  await f.sessions.modApprovalStart(askOf("hold-question-deny", { tool: "AskUserQuestion", input: APP_QUESTIONS }));
+  assert.equal(cardOf(f).requestKind, "question");
+  assert.equal(f.sessions.decide(APP_ID, cardOf(f).id, "deny", "ask me later"), true);
+  await nextTick();
+  assert.deepEqual(await f.sessions.modApprovalPoll("hold-question-deny", 20), { state: "answered", answer: { behavior: "deny", message: "ask me later" } });
+  await f.sessions.modApprovalStart(askOf("hold-question-odd", { tool: "AskUserQuestion", input: { questions: "nope" } }));
+  assert.equal(cardOf(f).requestKind, "tool", "an input the phone cannot draw stays a plain tool card");
+});
+
+test("a plan in a Claude app session is held as a plan card; the phone's approval answers the hook and the host changes no mode", async t => {
+  const f = appNativeModFixture(t, 500, { away: async () => true });
+  f.registry.get(APP_ID)!.status = "busy";
+  assert.deepEqual(await f.sessions.modApprovalStart(askOf("hold-plan", { tool: "ExitPlanMode", input: { plan: "1. do it" } })), { state: "hold", answers: true });
+  const card = cardOf(f);
+  assert.equal(card.requestKind, "plan");
+  assert.equal(card.input, "1. do it");
+  assert.equal(await f.sessions.decide(APP_ID, card.id, "allow"), true, "the plan is approved though this host has no record of the session");
+  await nextTick();
+  assert.deepEqual(await f.sessions.modApprovalPoll("hold-plan", 20), { state: "answered", answer: { behavior: "allow" } });
+  assert.equal(f.boundary.queries.length, 0);
+  await f.sessions.modApprovalStart(askOf("hold-plan-no", { tool: "ExitPlanMode", input: { plan: "2. again" } }));
+  assert.equal(await f.sessions.decide(APP_ID, cardOf(f).id, "deny", "keep planning, add tests"), true);
+  await nextTick();
+  assert.deepEqual(await f.sessions.modApprovalPoll("hold-plan-no", 20), { state: "answered", answer: { behavior: "deny", message: "keep planning, add tests" } });
+});
+
+test("a plan or question the phone could only show cut short stays the Mac's: no card to approve more than it showed", async t => {
+  const f = appNativeModFixture(t, 500, { away: async () => true });
+  f.registry.get(APP_ID)!.status = "busy";
+  const cards = () => f.events.filter(row => row.event.kind === "permission").length;
+  // ~25,000 characters, mostly Korean: under INLINE_CAP as a length, ~61 KB as UTF-8, so the event line would cut it.
+  const longKorean = "계획의 단계입니다. ".repeat(2_300);
+  assert.ok(longKorean.length < INLINE_CAP && Buffer.byteLength(longKorean) > 60 * 1024);
+  assert.deepEqual(await f.sessions.modApprovalStart(askOf("plan-long-bytes", { tool: "ExitPlanMode", input: { plan: longKorean } })), { state: "local" });
+  assert.deepEqual(await f.sessions.modApprovalStart(askOf("plan-long-chars", { tool: "ExitPlanMode", input: { plan: "x".repeat(INLINE_CAP + 1) } })), { state: "local" });
+  const wordy = { questions: [{ question: "어느 쪽으로 할까요?", header: "선택", multiSelect: false, options: [
+    { label: "가", description: "설명입니다. ".repeat(4_000) }, { label: "나", description: "짧은 설명" }] }] };
+  assert.deepEqual(await f.sessions.modApprovalStart(askOf("question-long", { tool: "AskUserQuestion", input: wordy })), { state: "local" });
+  assert.equal(cards(), 0);
+  assert.equal(f.events.filter(row => row.event.kind === "notice").length, 0, "no ask is opened, so the session's waiting alerts the phone as before");
+  assert.deepEqual(await f.sessions.modApprovalStart(askOf("plan-fits", { tool: "ExitPlanMode", input: { plan: "계획의 단계입니다. ".repeat(1_500) } })), { state: "hold", answers: true });
+  assert.equal(cards(), 1);
+});
+
 test("the phone's always-allow carries the session rule the app suggested, and a mode suggestion becomes a mode update", async t => {
   const f = appNativeModFixture(t, 500, { away: async () => true });
   f.registry.get(APP_ID)!.status = "busy";

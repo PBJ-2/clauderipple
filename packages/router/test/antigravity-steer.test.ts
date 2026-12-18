@@ -11,7 +11,7 @@ import path from "node:path";
 import { AgyPool, AntigravityAgentAdapter, sendNowTask, WorkerBridge, type AgentRequest, type AgentTimings } from "../src/providers/antigravity-cli/index.ts";
 import { isRouterToolId, isSteerToolId, STEER_TOOL } from "../src/providers/antigravity-cli/cards.ts";
 import { BindingStore, bindingsFile, conversationKey } from "../src/providers/antigravity-cli/bindings.ts";
-import { addedAfter, cutOf, digestTurns, historyOf, personText, queuedWords, shownHistory, userText } from "../src/providers/antigravity-cli/transcript.ts";
+import { addedAfter, cutOf, digestTurns, historyOf, personText, queuedWords, shownHistory, userText, withQueuedNotes } from "../src/providers/antigravity-cli/transcript.ts";
 import { Logger } from "../src/log.ts";
 import { installFakeAgy } from "./fixtures/fake-agy.ts";
 
@@ -74,7 +74,7 @@ function request(cwd: string, messages: unknown[], extra: Record<string, unknown
 type Outcome = Awaited<ReturnType<AntigravityAgentAdapter["handle"]>>;
 type Served = { status: number; text: string; outcome: Outcome };
 
-async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unknown>, opts: { who?: AgentRequest; abortAfterMs?: number; onStarted?: () => void } = {}): Promise<Served> {
+async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unknown>, opts: { who?: AgentRequest; abortAfterMs?: number; abortWhen?: () => boolean; abortDelayMs?: number; onStarted?: () => void } = {}): Promise<Served> {
   let outcome!: Outcome;
   let done!: () => void;
   const handled = new Promise<void>((r) => { done = r; });
@@ -91,6 +91,11 @@ async function serve(adapter: AntigravityAgentAdapter, json: Record<string, unkn
   try {
     const controller = new AbortController();
     if (opts.abortAfterMs !== undefined) setTimeout(() => controller.abort(), opts.abortAfterMs);
+    // The client leaves once `abortWhen` holds, not after a fixed time: the scripted agy takes far longer
+    // than a Mac's 100 ms to start on a Windows runner.
+    if (opts.abortWhen) {
+      void (async () => { await waitFor(opts.abortWhen!, 15_000).catch(() => {}); setTimeout(() => controller.abort(), opts.abortDelayMs ?? 0); })();
+    }
     let status = 0;
     let text = "";
     try {
@@ -155,6 +160,9 @@ function assertNoClaudeText(): void {
   }
   assert.ok(!agyLog().some((e) => e.violation));
 }
+
+/** The client of a cold turn leaves a moment after agy has the prompt (starting the scripted agy takes longer on Windows than any fixed wait). */
+const afterPrompt = { abortWhen: () => agyLog().some((e) => e.prompt !== undefined), abortDelayMs: 200 };
 
 const waitFor = async (check: () => boolean, ms = 3_000): Promise<void> => {
   const until = Date.now() + ms;
@@ -550,6 +558,27 @@ test("agy refusing the steer while its prompt runs: the words go to agy once tha
   }
 });
 
+test("agy refusing the steer while an answer waits unread: the words reach the running prompt once agy next speaks, once", async () => {
+  // 2026-12-15 13:40:31: a notification steered the moment the person's answer was written was refused ("the running
+  // prompt is waiting for a permission or question answer") and held for the prompt's end, which a watchdog cut first.
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  fs.writeFileSync(path.join(state, "reject-steer-once"), "");
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    const rest = await serve(adapter, request(cwd, [...messages, steerResult(id, "also check b")]));
+    assert.equal(stopReason(rest.text), "end_turn", rest.text);
+    assert.deepEqual(agyLog().filter((e) => e.steerRejected !== undefined).map((e) => e.steerRejected), ["also check b"]);
+    // Taken mid-prompt (a steer of the running prompt), not prompted after its end.
+    assert.deepEqual(agyLog().filter((e) => e.steered !== undefined).map((e) => e.steered), ["also check b"]);
+    assert.deepEqual(prompts().map((e) => e.prompt), ["slow", "also check b", "also check b"], "refused once, then taken once");
+    assert.match(answer(rest.text), /\(answer read\)heard: also check b/);
+    assertNoClaudeText();
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a task card's result with a mid-turn message: the card's result is booked and the words steer agy", async () => {
   const { adapter, pool } = rig({ taskCardGapMs: 0 });
   const cwd = workdir();
@@ -638,7 +667,7 @@ test("a \"send now\" hold is not receipt: updated instruction files agy never to
     // The person edits the file; the next turn's agy says nothing before the client leaves with a message queued.
     const edited = files("RULE: papaya");
     setTimeout(() => queuedEarlier(pool), 150);
-    const left = await serve(adapter, request(cwd, [edited, assistant("hi"), user("silent")]), { abortAfterMs: 300 });
+    const left = await serve(adapter, request(cwd, [edited, assistant("hi"), user("silent")]), afterPrompt);
     assert.match(left.outcome.note!, /waiting for Claude Code's "send now" resend/);
     assert.deepEqual(store.get(MAIN)?.instructions, heard, "held, not taken in: the record still holds what agy heard");
   } finally {
@@ -650,7 +679,7 @@ test("\"send now\" while agy works: the resend's added words steer the same runn
   const { adapter, pool, store } = rig();
   const cwd = workdir();
   try {
-    const left = await serve(adapter, request(cwd, [user("slow")]), { abortAfterMs: 300, onStarted: () => queuedEarlier(pool) });
+    const left = await serve(adapter, request(cwd, [user("slow")]), { ...afterPrompt, onStarted: () => queuedEarlier(pool) });
     assert.equal(left.outcome.status, 0);
     assert.match(left.outcome.note!, /waiting for Claude Code's "send now" resend/);
     const merged = { role: "user", content: [...user("slow").content, { type: "text", text: "also do b" }] };
@@ -732,7 +761,7 @@ test("\"send now\" keeps the turn's delegated workers: the hold does not cancel 
   try {
     queuedEarlier(pool);
     const first = user("delegate worker");
-    const left = await serve(adapter, request(cwd, [first]), { abortAfterMs: 300 });
+    const left = await serve(adapter, request(cwd, [first]), { abortWhen: () => seen.size > 0, abortDelayMs: 100 });
     assert.match(left.outcome.note!, /waiting for Claude Code's "send now" resend/);
     assert.equal(seen.size, 1, "the worker was running when the client left");
     assert.ok(bridge.hasInflight("s-1"), "the hold left the worker running");
@@ -804,7 +833,7 @@ test("Esc with a message queued: the mod's stop lets the held turn go at once, a
   const cwd = workdir();
   try {
     const started = Date.now();
-    await serve(adapter, request(cwd, [user("slow")]), { abortAfterMs: 300, onStarted: () => queuedEarlier(pool) });
+    await serve(adapter, request(cwd, [user("slow")]), { ...afterPrompt, onStarted: () => queuedEarlier(pool) });
     assert.equal(pool.questions.get(MAIN)?.held, true);
     await pool.steerStop(MAIN);
     await waitFor(() => pool.turns.size === 0);
@@ -820,7 +849,7 @@ test("a new message other than the resend lets the held turn go, and runs as bef
   const { adapter, pool } = rig();
   const cwd = workdir();
   try {
-    await serve(adapter, request(cwd, [user("slow")]), { abortAfterMs: 300, onStarted: () => queuedEarlier(pool) });
+    await serve(adapter, request(cwd, [user("slow")]), { ...afterPrompt, onStarted: () => queuedEarlier(pool) });
     const other = await serve(adapter, request(cwd, [user("slow"), user("something else")]));
     assert.equal(other.status, 200);
     assert.ok(agyLog().some((e) => e.method === "session/cancel"));
@@ -835,7 +864,7 @@ test("\"send now\" after the turn was cut: the same session continues with only 
   const cwd = workdir();
   try {
     // No queued message known to the router (an older mod): the turn is cancelled as before.
-    const left = await serve(adapter, request(cwd, [user("slow")]), { abortAfterMs: 300 });
+    const left = await serve(adapter, request(cwd, [user("slow")]), afterPrompt);
     assert.equal(left.outcome.status, 0);
     await waitFor(() => pool.turns.size === 0);
     const merged = { role: "user", content: [...user("slow").content, { type: "text", text: "also do b" }, IMAGE] };
@@ -976,7 +1005,7 @@ test("a replay hands agy the screenshot an unwrapped \"send now\" delivered", as
   const { adapter, pool, store } = rig();
   const cwd = workdir();
   try {
-    await serve(adapter, request(cwd, [user("slow")]), { abortAfterMs: 300, onStarted: () => queuedEarlier(pool) });
+    await serve(adapter, request(cwd, [user("slow")]), { ...afterPrompt, onStarted: () => queuedEarlier(pool) });
     const merged = { role: "user", content: [...user("slow").content, { type: "text", text: "also do b" }, IMAGE] };
     const resent = await serve(adapter, request(cwd, [merged]));
     assert.equal(stopReason(resent.text), "end_turn", resent.text);
@@ -1116,5 +1145,41 @@ test("a notification of a worker the bridge delegated, reaching the chat, is tol
   } finally {
     await pool.close();
     bridge.close();
+  }
+});
+
+test('desktop SDK system notes after a steer result reach the running agent in order and remain in replay', async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const { id, messages } = await steerPoint(adapter, pool, cwd);
+    const result = { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] };
+    const system = { role: 'system', content: [{ type: 'text', text: `${bare('one')}\n\n${bare('two')}` }, { type: 'text', text: 'PRIVATE SYSTEM TEXT' }] };
+    const rows = [...messages, result, system];
+    const rest = await serve(adapter, request(cwd, rows));
+    assert.equal(answer(rest.text), 'heard: one\n\ntwo');
+    assert.deepEqual(agyLog().filter(e => e.steered !== undefined).map(e => e.steered), ['one\n\ntwo']);
+    assert.equal(result.content.length, 1);
+    assert.equal(system.content.length, 2);
+    const again = [...rows, assistant(answer(rest.text)), user('hello')];
+    const replay = shownHistory(withQueuedNotes(again));
+    assert.equal(replay.filter(t => t.text.includes('The person added while you were working: one\n\ntwo')).length, 1);
+    assert.doesNotMatch(JSON.stringify(replay), /PRIVATE SYSTEM TEXT/);
+    const next = await serve(adapter, request(cwd, again));
+    assert.match(next.outcome.note!, /continuing warm session/);
+    assert.equal(new Set(prompts().map(e => e.sessionId)).size, 1);
+    assertNoClaudeText();
+  } finally { await pool.close(); }
+});
+
+test('system text is not a steer without an adjacent router result and a complete, standalone SDK note', () => {
+  const result = (id: string) => ({ role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] });
+  const system = (text: string) => ({ role: 'system', content: [{ type: 'text', text }] });
+  const r = result('toolu_agys_1');
+  const note = system(bare('not a task'));
+  for (const rows of [[user('hello'), note], [result('toolu_other'), note], [r, assistant('next'), note],
+    [r, system('quoted: ' + bare('x'))], [r, system(bare('x') + '\nextra instructions')], [r, system(bare('x').slice(0, -1))]]) {
+    assert.equal(withQueuedNotes(rows), rows);
+    assert.equal(queuedWords(withQueuedNotes(rows)), undefined);
   }
 });

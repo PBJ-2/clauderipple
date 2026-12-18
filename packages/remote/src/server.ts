@@ -571,7 +571,7 @@ export class HostServer {
         if (c.pendingTail.has(session) || cursor.epoch !== log.epoch) { this.sendTail(c, session, log); break; }
         if (cursor.seq >= log.lastSeq) break;
         if (c.ws.bufferedAmount >= HIGH_WATER) { this.retryPump(c, session); break; }
-        const page = log.readAfter(cursor.seq);
+        const page = log.readAfter(cursor.seq, undefined, "real", c.features.has("liveThinkingV1"));
         // Skipped (superseded) deltas can leave a page empty; the cursor still moves to the end.
         const last = page.events.length ? page.events[page.events.length - 1]!.seq : log.lastSeq;
         c.attached.set(session, { epoch: log.epoch, seq: page.more ? last : Math.max(last, log.lastSeq) });
@@ -621,8 +621,10 @@ export class HostServer {
       // Resume by seq, unless the gap is so large that replaying it would be slower than starting from the tail.
       let cursor = afterSeq;
       let frames = 0;
+      let hasVisible = false;
       for (; frames < CATCHUP_FRAMES; frames++) {
-        const page = log.readAfter(cursor);
+        const page = log.readAfter(cursor, undefined, "real", c.features.has("liveThinkingV1"));
+        hasVisible ||= page.events.some(event => !undrawn(event, c.features));
         if (!page.more) break;
         cursor = page.events.length ? page.events[page.events.length - 1]!.seq : log.lastSeq;
       }
@@ -630,7 +632,11 @@ export class HostServer {
         c.attached.set(session, { epoch: log.epoch, seq: afterSeq });
         // Already up to date: say so, or a reader showing its own saved copy cannot tell that the
         // copy is the computer's current one until something new happens.
-        if (afterSeq === log.lastSeq) this.send(c, { t: "events", session, epoch: log.epoch, events: [], more: false });
+        if (!hasVisible) {
+          c.attached.set(session, { epoch: log.epoch, seq: log.lastSeq });
+          this.send(c, { t: "events", session, epoch: log.epoch, events: [], more: false });
+          return;
+        }
         this.pump(c, session);
         return;
       }
@@ -683,7 +689,10 @@ export class HostServer {
       return;
     }
     c.pendingTail.delete(session);
-    const tail = log.tail();
+    const liveThinking = c.features.has("liveThinkingV1");
+    let tail = log.tail(undefined, liveThinking);
+    // A full page of live progress can otherwise leave a legacy phone with no first seq to page from.
+    for (let more = 0; more < 16 && tail.hasOlder && tail.events.length && tail.events.every(event => undrawn(event, c.features)); more++) tail = log.before(tail.events[0]!.seq, undefined, liveThinking);
     c.attached.set(session, { epoch: log.epoch, seq: log.lastSeq });
     this.send(c, { t: "events", session, epoch: log.epoch, events: tail.events, more: false, tail: { hasOlder: tail.hasOlder } });
   }
@@ -806,9 +815,10 @@ export class HostServer {
         if (!s.has(msg.session)) return;
         const log = s.log(msg.session);
         const mismatch = msg.epoch !== undefined && msg.epoch !== log.epoch;
-        let page = mismatch ? { events: [], hasOlder: false } : log.before(msg.beforeSeq);
+        const liveThinking = c.features.has("liveThinkingV1");
+        let page = mismatch ? { events: [], hasOlder: false } : log.before(msg.beforeSeq, undefined, liveThinking);
         // A page of lines this client does not draw would read as "nothing older" to it: go on to the next one.
-        for (let more = 0; more < 16 && page.hasOlder && page.events.length && page.events.every(event => undrawn(event, c.features)); more++) page = log.before(page.events[0]!.seq);
+        for (let more = 0; more < 16 && page.hasOlder && page.events.length && page.events.every(event => undrawn(event, c.features)); more++) page = log.before(page.events[0]!.seq, undefined, liveThinking);
         this.send(c, { t: "history", session: msg.session, reqId: msg.reqId, epoch: log.epoch, events: page.events, hasOlder: page.hasOlder });
         // Reading can rebuild a desktop snapshot before its watcher notices, or extend it under its own
         // epoch (a finished background worker's `done`): notify every reader whose cursor is behind it,

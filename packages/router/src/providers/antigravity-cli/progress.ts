@@ -8,7 +8,8 @@
 // line cleared on settle left only "thinking" (2026-12-10).
 //
 // In memory only, by Claude Code session id; a session's line is given only to a query for that
-// session, never listed.
+// session, never listed. A worker's turn (a Claude Code subagent on agy) is kept apart, by session and
+// agent id, for that agent's card in the mod (2026-12-17); it never becomes the band's line.
 
 /** Lines kept at most; the oldest session's goes first (a turn ends and clears its own long before). */
 const MAX_SESSIONS = 500;
@@ -43,7 +44,120 @@ export class AgentProgress {
     const step = this.steps.get(session);
     return step ? { line: step.line, at: step.at, ...(step.step ? { step: step.step } : {}) } : undefined;
   }
+
+  // ---- Workers (2026-12-17) ----
+  // A Claude Code subagent on agy showed "tokens – cache – tools 0 · thinking" on its card for five
+  // minutes while agy ran six tools and wrote a long answer: agy runs its tools itself (no Claude
+  // tool_use reaches the mod) and its usage arrives only with the turn's end. A worker's turn is kept
+  // apart from the band's line, by session and Claude Code agent id (`x-claude-code-agent-id`, the id the
+  // mod's AgentRec has), and given only to a query for that session (`workers`).
+
+  private readonly workerTurns = new Map<string, WorkerEntry>();
+
+  /** Worker turn `owner` of agent `agent` in `session` starts: its tools count from 0. A former turn's entry goes. */
+  workerBegin(session: string, agent: string, owner: object, usage?: () => LiveUsage | undefined): void {
+    const key = workerKey(session, agent);
+    this.workerTurns.delete(key);
+    this.workerTurns.set(key, { session, agent, owner, turn: `${Date.now().toString(36)}-${(++this.turnCount).toString(36)}`, at: Date.now(), tools: 0, ...(usage ? { usage } : {}) });
+    this.pruneWorkers();
+  }
+
+  /** The worker turn's step now, or none (`null`): the same steps as a main turn's (`set`/`clear`). */
+  workerStep(session: string, agent: string, owner: object, now: { line: string; step?: StepInfo } | null): void {
+    const entry = this.ownWorker(session, agent, owner);
+    if (!entry) return;
+    if (now) {
+      entry.line = now.line;
+      if (now.step) entry.step = now.step;
+      else delete entry.step;
+      delete entry.writing;
+      entry.at = Date.now();
+    } else if (entry.line !== undefined) {
+      delete entry.line;
+      delete entry.step;
+      entry.at = Date.now();
+    }
+  }
+
+  /** The worker writes its answer: its step is over, and the card says it writes. */
+  workerWriting(session: string, agent: string, owner: object): void {
+    const entry = this.ownWorker(session, agent, owner);
+    if (!entry || entry.writing) return;
+    delete entry.line;
+    delete entry.step;
+    entry.writing = true;
+    entry.at = Date.now();
+  }
+
+  /** The tool calls agy itself ran in the worker's turn so far. */
+  workerTools(session: string, agent: string, owner: object, tools: number): void {
+    const entry = this.ownWorker(session, agent, owner);
+    if (entry) entry.tools = tools;
+  }
+
+  /**
+   * The worker's turn is over (ended, failed, cut): its step, writing mark and usage go at once; its tool
+   * count stays a short while (`WORKER_ENDED_MS`) as `ended`, so the mod can keep it on the card.
+   */
+  workerEnd(session: string, agent: string, owner: object): void {
+    const entry = this.ownWorker(session, agent, owner);
+    if (!entry) return;
+    delete entry.line;
+    delete entry.step;
+    delete entry.writing;
+    delete entry.usage;
+    entry.ended = Date.now();
+  }
+
+  /** The worker turns of `session` (running, or ended within `WORKER_ENDED_MS`), by agent id. */
+  workers(session: string): Record<string, WorkerLive> | undefined {
+    this.pruneWorkers();
+    let out: Record<string, WorkerLive> | undefined;
+    for (const entry of this.workerTurns.values()) {
+      if (entry.session !== session) continue;
+      let usage: LiveUsage | undefined;
+      try { usage = entry.usage?.(); } catch { usage = undefined; }
+      (out ??= {})[entry.agent] = {
+        turn: entry.turn, at: entry.at, tools: entry.tools,
+        ...(entry.ended !== undefined ? { ended: true as const } : {}),
+        ...(entry.line !== undefined ? { line: entry.line } : {}),
+        ...(entry.step ? { step: entry.step } : {}),
+        ...(entry.writing ? { writing: true as const } : {}),
+        ...(usage ? { usage } : {}),
+      };
+    }
+    return out;
+  }
+
+  private turnCount = 0;
+
+  private ownWorker(session: string, agent: string, owner: object): WorkerEntry | undefined {
+    const entry = this.workerTurns.get(workerKey(session, agent));
+    return entry && entry.owner === owner && entry.ended === undefined ? entry : undefined;
+  }
+
+  private pruneWorkers(): void {
+    const now = Date.now();
+    for (const [key, entry] of this.workerTurns) if (entry.ended !== undefined && now - entry.ended > WORKER_ENDED_MS) this.workerTurns.delete(key);
+    while (this.workerTurns.size > MAX_SESSIONS) this.workerTurns.delete(this.workerTurns.keys().next().value!);
+  }
 }
+
+/** How long an ended worker turn's tool count stays for the mod's poll (3 s) to take onto the card. */
+export const WORKER_ENDED_MS = 60_000;
+
+/** What the worker's turn would tell Claude Code of its size if it ended now (`contextUsage`, the final rule). */
+export type LiveUsage = { input: number; cached: number; output: number };
+
+/**
+ * One worker turn as `/api/requests?session=` gives it (`workers[agentId]`): `turn` names the turn,
+ * `at` when its step (or writing) began, `tools` agy's own tool calls in it; `ended` once it is over.
+ */
+export type WorkerLive = { turn: string; at: number; tools: number; ended?: true; line?: string; step?: StepInfo; writing?: true; usage?: LiveUsage };
+
+type WorkerEntry = { session: string; agent: string; owner: object; turn: string; at: number; tools: number; line?: string; step?: StepInfo; writing?: true; usage?: () => LiveUsage | undefined; ended?: number };
+
+const workerKey = (session: string, agent: string): string => `${session}\u0000${agent}`;
 
 /** The longest thought the live step shows: its first sentence, cut at a word past this. */
 export const THOUGHT_STEP_MAX = 80;

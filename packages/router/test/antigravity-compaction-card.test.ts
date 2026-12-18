@@ -311,3 +311,123 @@ test("the 2026-12-10 incident: an autocompact while the app's task list card is 
     bridge.close();
   }
 });
+
+test("2026-12-15/16 (TabRipple): agy starts on the work instead of the summary, and Claude Code compacts again while the same card is out: one summary, one owed /compact", async () => {
+  const { adapter, pool, store } = rig();
+  const cwd = workdir();
+  try {
+    const first = user("task list then build");
+    const card = await serve(adapter, request(cwd, [first]));
+    assert.equal(stopReason(card.text), "tool_use", card.text);
+    const agySession = store.get(MAIN)!.agySessionId;
+    // Told the transcript, agy reads a file and writes no summary; asked once more, it writes the note.
+    fs.writeFileSync(path.join(state, "summary-works-first"), "");
+    const compactJson = request(cwd, [first, cardMessage(card.text), shown(card.text), user(COMPACT_INSTRUCTION)]);
+    const compact = await serve(adapter, compactJson, { session: "s-1", compaction: true });
+    assert.equal(compact.status, 200, compact.text);
+    assert.match(answer(compact.text), /<summary>[\s\S]*<\/summary>/, "Claude Code gets a summary it adopts");
+    const summaryPrompts = () => prompts().filter((e) => /Write a handover note for this conversation\.|^That was not the handover note\./.test(e.prompt ?? ""));
+    assert.equal(summaryPrompts().length, 2, "the summary request, then once more for the note alone");
+    assert.equal(new Set(summaryPrompts().map((e) => e.sessionId)).size, 1, "both in the one throwaway session");
+    assert.ok(summaryPrompts().every((e) => e.sessionId !== agySession), "never in the conversation's session while its turn holds it");
+    assert.ok(pool.compactOwed.has(MAIN));
+    // The same compaction again while the card is still out: the summary already given, agy not run.
+    const again = await serve(adapter, compactJson, { session: "s-1", compaction: true });
+    assert.equal(again.status, 200, again.text);
+    assert.match(again.outcome.note!, /agy not run/);
+    assert.equal(answer(again.text), answer(compact.text));
+    assert.equal(summaryPrompts().length, 2, "no second summary");
+    // The turn goes on and ends; agy's owed /compact runs once, in its own session.
+    let messages: unknown[] = [user(SUMMARY), cardMessage(card.text), shown(card.text)];
+    let last = await serve(adapter, request(cwd, messages));
+    for (let i = 0; i < 6 && stopReason(last.text) === "tool_use"; i++) {
+      assert.ok(contextOf(recorded(last.text)) < 20_000, JSON.stringify(recorded(last.text)));
+      messages = [...messages, cardMessage(last.text), shown(last.text)];
+      last = await serve(adapter, request(cwd, messages));
+    }
+    assert.equal(stopReason(last.text), "end_turn", last.text);
+    const compacts = prompts().filter((e) => e.prompt === "/compact");
+    assert.equal(compacts.length, 1, "agy's owed /compact ran once");
+    assert.equal(compacts[0]!.sessionId, agySession);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a summary that never holds a <summary> block owes nothing: Claude Code refuses it and keeps the whole conversation, so agy's context is not compacted for it", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = user("task list then build");
+    const card = await serve(adapter, request(cwd, [first]));
+    assert.equal(stopReason(card.text), "tool_use", card.text);
+    fs.writeFileSync(path.join(state, "summary-works"), "");
+    const compact = await serve(adapter, request(cwd, [first, cardMessage(card.text), shown(card.text), user(COMPACT_INSTRUCTION)]), { session: "s-1", compaction: true });
+    fs.rmSync(path.join(state, "summary-works"));
+    assert.doesNotMatch(answer(compact.text), /<summary>/);
+    assert.equal(pool.compactOwed.has(MAIN), false, "no summary Claude Code adopts, so no /compact owed");
+    // The turn goes on to its end: no /compact runs in agy's session.
+    let messages: unknown[] = [first, cardMessage(card.text), shown(card.text)];
+    let last = await serve(adapter, request(cwd, messages));
+    for (let i = 0; i < 6 && stopReason(last.text) === "tool_use"; i++) {
+      messages = [...messages, cardMessage(last.text), shown(last.text)];
+      last = await serve(adapter, request(cwd, messages));
+    }
+    assert.equal(stopReason(last.text), "end_turn", last.text);
+    assert.equal(prompts().filter((e) => e.prompt === "/compact").length, 0);
+  } finally {
+    delete process.env.RIPPLE_TEST_AGY_REQUIRE_LOGIN;
+    await pool.close();
+  }
+});
+
+test("a compaction while the same card is out whose summary prompt differs (the person's instruction files changed meanwhile) is no repeat: it gets a summary of its own, not the older one", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = user("task list then build");
+    const card = await serve(adapter, request(cwd, [first]));
+    assert.equal(stopReason(card.text), "tool_use", card.text);
+    // The same turns every time; only the instruction file the first message carries differs (as a worker's
+    // report that arrived meanwhile would change what the transcript tells, but not the turns).
+    const withFile = (rule: string) => ({ role: "user", content: [{ type: "text", text: `<system-reminder>Contents of /tmp/project/CLAUDE.md:\n\n${rule}</system-reminder>` }, { type: "text", text: "task list then build" }] });
+    const compactWith = (rule: string) => request(cwd, [withFile(rule), cardMessage(card.text), shown(card.text), user(COMPACT_INSTRUCTION)]);
+    const summaryPrompts = () => prompts().filter((e) => /Write a handover note for this conversation\./.test(e.prompt ?? ""));
+    const one = await serve(adapter, compactWith("Rule A"), { session: "s-1", compaction: true });
+    assert.equal(one.status, 200, one.text);
+    assert.equal(summaryPrompts().length, 1);
+    // Exactly the same compaction again: the summary already given, agy not run.
+    const same = await serve(adapter, compactWith("Rule A"), { session: "s-1", compaction: true });
+    assert.match(same.outcome.note!, /agy not run/);
+    assert.equal(summaryPrompts().length, 1);
+    // The same turns, another prompt: agy writes it.
+    const other = await serve(adapter, compactWith("Rule B"), { session: "s-1", compaction: true });
+    assert.equal(other.status, 200, other.text);
+    assert.doesNotMatch(other.outcome.note!, /agy not run/);
+    assert.equal(summaryPrompts().length, 2, "a new summary for a compaction that differs");
+    assert.match(summaryPrompts().at(-1)!.prompt!, /Rule B/);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a first summary attempt that opens <summary> and never closes it is not joined to the second: Claude Code gets exactly one well-formed summary", async () => {
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = user("task list then build");
+    const card = await serve(adapter, request(cwd, [first]));
+    assert.equal(stopReason(card.text), "tool_use", card.text);
+    fs.writeFileSync(path.join(state, "summary-unclosed-first"), "");
+    const compact = await serve(adapter, request(cwd, [first, cardMessage(card.text), shown(card.text), user(COMPACT_INSTRUCTION)]), { session: "s-1", compaction: true });
+    assert.equal(compact.status, 200, compact.text);
+    const text = answer(compact.text);
+    assert.equal((text.match(/<summary>/g) ?? []).length, 1, text);
+    assert.equal((text.match(/<\/summary>/g) ?? []).length, 1, text);
+    assert.match(text, /^\s*<summary>\nThe handover note\.\n<\/summary>/);
+    assert.doesNotMatch(text, /Half a note|Starting the note/, "nothing of the first attempt reaches Claude Code");
+    assert.ok(pool.compactOwed.has(MAIN), "the second attempt is the summary Claude Code adopts");
+  } finally {
+    await pool.close();
+  }
+});

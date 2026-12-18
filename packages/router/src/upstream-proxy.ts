@@ -1,3 +1,4 @@
+import { isIPv4 } from "node:net";
 import { EnvHttpProxyAgent, fetch as undiciFetch } from "undici";
 
 // Which proxy, if any, the router's own outbound connections go through.
@@ -27,13 +28,34 @@ function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
 export function parseProxyUrl(value: string): { ok: true; url: URL } | { ok: false; reason: string } {
   let url: URL;
   try {
-    url = new URL(value);
+    url = new URL(value.trim());
   } catch {
     return { ok: false, reason: "is not a URL (expected scheme://host:port)" };
   }
   if (!SUPPORTED_PROTOCOLS.has(url.protocol)) return { ok: false, reason: `uses ${url.protocol.replace(/:$/, "")}://, which is not supported (use an http:// or https:// proxy)` };
   if (!url.hostname) return { ok: false, reason: "has no host" };
   return { ok: true, url };
+}
+
+/**
+ * The proxy URL as Node's agent needs it: lower-case scheme and host, no surrounding space, no path.
+ * Node takes the value only when it begins with "http://" or "https://" as written, and otherwise
+ * ignores it without a word: a saved "HTTP://proxy:3128" sent every connection direct.
+ */
+export function proxyHref(url: URL): string {
+  const auth = url.username || url.password ? `${url.username}${url.password ? `:${url.password}` : ""}@` : "";
+  return `${url.protocol}//${auth}${url.host}`;
+}
+
+/**
+ * `text` with the user:password part of every URL in it removed. Node names the proxy by its full
+ * URL in a tunnel failure ("Failed to establish tunnel to api.anthropic.com:443 via
+ * http://user:secret@proxy:3128: HTTP/1.1 407 ..."), and the CLI quotes a foreign HTTPS_PROXY as
+ * it found it: neither may reach a log, a client's error body or the dashboard with its password.
+ */
+export function redactUrlCredentials(text: string): string {
+  // Greedy up to the last "@" before the path: a password typed with a bare "@" goes as a whole.
+  return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, "$1");
 }
 
 /** Any 127.x.x.x, localhost or ::1: this machine itself. NO_PROXY cannot say "all of 127/8", so callers check this. */
@@ -60,7 +82,7 @@ export function upstreamProxyEnv(configured: string | undefined, env: NodeJS.Pro
   const usable = (value: string | undefined): string | undefined => {
     if (!value) return undefined;
     const parsed = parseProxyUrl(value);
-    return parsed.ok && !pointsAtSelf(parsed.url, selfPorts) ? value : undefined;
+    return parsed.ok && !pointsAtSelf(parsed.url, selfPorts) ? proxyHref(parsed.url) : undefined;
   };
   const fromEnv = ["1", "true"].includes(envValue(env, "CLAUDERIPPLE_PROXY_FROM_ENV")?.toLowerCase() ?? "");
   const https = usable(configured) ?? (fromEnv ? usable(envValue(env, "HTTPS_PROXY")) ?? usable(envValue(env, "ALL_PROXY")) : undefined);
@@ -87,19 +109,55 @@ export function agentOptions(proxy: UpstreamProxyEnv | undefined): { keepAlive: 
   return { keepAlive: true, maxSockets: MAX_SOCKETS, ...(proxy ? { proxyEnv: proxy } : {}) };
 }
 
-/**
- * True when `e` is a failure to reach the proxy itself rather than the upstream behind it: the
- * socket error carries the port it dialled, and that is the proxy's. Such an error says nothing
- * about whether the upstream is stuck, so it must not count toward the router's health verdict.
- */
-export function isProxyConnectError(e: unknown, proxy: UpstreamProxyEnv | undefined): boolean {
-  if (!proxy) return false;
-  const { port } = e as { port?: unknown };
-  if (typeof port !== "number") return false;
-  return [proxy.HTTPS_PROXY, proxy.HTTP_PROXY].some((value) => {
-    const parsed = value ? parseProxyUrl(value) : undefined;
-    return parsed?.ok === true && port === Number(parsed.url.port || (parsed.url.protocol === "https:" ? 443 : 80));
+/** The proxy settings each of the router's agents was built with; an agent not here dials direct. */
+const agentProxies = new WeakMap<object, UpstreamProxyEnv>();
+
+/** `agent`, remembered as one built with `proxy` (see `dialedProxy`). */
+export function proxiedAgent<A extends object>(agent: A, proxy: UpstreamProxyEnv | undefined): A {
+  if (proxy) agentProxies.set(agent, proxy);
+  return agent;
+}
+
+/** Node's NO_PROXY rule (ProxyConfig.shouldUseProxy, Node 24.15), so the verdict here is the agent's own. */
+function bypassed(noProxy: string | undefined, hostname: string, port: number): boolean {
+  if (!noProxy) return false;
+  const host = hostname.toLowerCase();
+  const hostWithPort = `${host}:${port}`;
+  return noProxy.split(",").map((entry) => entry.trim().toLowerCase()).some((entry) => {
+    if (entry === "*" || entry === host || entry === hostWithPort) return true;
+    if (entry.startsWith(".") && host.endsWith(entry.slice(1))) return true;
+    if (entry.startsWith("*.") && host.endsWith(entry.slice(1))) return true;
+    const [start, end] = entry.split("-").map((part) => part.trim());
+    if (start && end && isIPv4(host) && isIPv4(start) && isIPv4(end)) {
+      const n = (ip: string): number => ip.split(".").reduce((sum, octet) => sum * 256 + Number(octet), 0);
+      return n(host) >= n(start) && n(host) <= n(end);
+    }
+    return false;
   });
+}
+
+/**
+ * The proxy a request made on `agent` to `host:port` goes through, or undefined when it is dialled
+ * directly: the agent carries no proxy, it has none for this scheme, or NO_PROXY exempts the host.
+ *
+ * Read from the agent the request was actually given, so a proxy setting changed while the request
+ * was in flight does not change the answer. A failure of a request that went through a proxy says
+ * nothing about whether the upstream or this process is stuck (the proxy may be closed, refuse the
+ * tunnel, be unresolvable off the corporate network, or never answer), so it must not count toward
+ * the router's health verdict; a direct one counts as it always has.
+ */
+export function dialedProxy(agent: object | undefined, protocol: "http:" | "https:", host: string, port: number): string | undefined {
+  const proxy = agent ? agentProxies.get(agent) : undefined;
+  const url = protocol === "https:" ? proxy?.HTTPS_PROXY : proxy?.HTTP_PROXY;
+  if (!url || bypassed(proxy?.NO_PROXY, host.replace(/^\[|\]$/g, ""), port)) return undefined;
+  return url;
+}
+
+/** The Proxy-Authorization value for a proxy URL with credentials, built as Node builds it; undefined without. */
+export function proxyAuthorization(proxyUrl: string): string | undefined {
+  const url = new URL(proxyUrl);
+  if (!url.username && !url.password) return undefined;
+  return `Basic ${Buffer.from(`${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`).toString("base64")}`;
 }
 
 const dispatchers = new Map<string, EnvHttpProxyAgent>();
@@ -121,7 +179,20 @@ export function fetchVia(proxy: UpstreamProxyEnv | undefined, url: string, init:
     });
     dispatchers.set(key, dispatcher);
   }
-  return undiciFetch(url, { ...init, dispatcher } as Parameters<typeof undiciFetch>[1]) as unknown as Promise<Response>;
+  return (undiciFetch(url, { ...init, dispatcher } as Parameters<typeof undiciFetch>[1]) as unknown as Promise<Response>).catch((e: unknown) => {
+    throw withoutUrlCredentials(e);
+  });
+}
+
+/** The error with the credentials taken out of its message and its cause's: callers quote both. */
+function withoutUrlCredentials(e: unknown): unknown {
+  for (let error = e, depth = 0; error instanceof Error && depth < 4; error = error.cause, depth++) {
+    const clean = redactUrlCredentials(error.message);
+    if (clean !== error.message) {
+      try { error.message = clean; } catch { /* a read-only message (DOMException) carries no URL */ }
+    }
+  }
+  return e;
 }
 
 /**

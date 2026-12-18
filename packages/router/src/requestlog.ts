@@ -149,7 +149,7 @@ export class RequestLog {
     // watermark, so a restart counts no hour twice.
     const watermark = this.history.watermark;
     const rotatedHour = usageHourOfFile(`${file}.1`);
-    const replay = rotatedHour !== null && (watermark === null || rotatedHour > watermark)
+    const replay = rotatedHour !== null && (watermark === null || rotatedHour > watermark || this.history.needsRateReplay(rotatedHour))
       ? [...this.readRecords(`${file}.1`), ...persisted]
       : persisted;
     this.history.replay(replay);

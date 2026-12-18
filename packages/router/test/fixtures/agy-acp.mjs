@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { pathToFileURL } from "node:url";
 
 // A file:// URL as agy writes it: `file:///C:/Users/me/a.md` on Windows (never `file://C:\Users\me\a.md`), `file:///tmp/a.md` elsewhere.
 const fileUrl = (file) => `file://${/^[A-Za-z]:/.test(file) ? "/" : ""}${file.replace(/\\/g, "/")}`;
@@ -321,7 +322,15 @@ async function plainAgent() {
   // The CLI's arguments. Started as `agy.exe` (a copy of node.exe preloading this file, fake-agy.ts),
   // node has resolved the first one ("acp") against the cwd into argv[1].
   const argv = process.env.RIPPLE_TEST_AGY_NODE_EXE ? [path.basename(process.argv[1] ?? ""), ...process.argv.slice(2)] : process.argv.slice(2);
-  log({ event: "start", argv, cwd: process.cwd() });
+  // "linger": a process slow to go (it ignores SIGTERM and outlives its input, until SIGKILL), and each start
+  // logs which earlier agy processes of this test still run (`othersAlive`).
+  if (fs.existsSync(path.join(state, "linger"))) {
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 60_000);
+    const earlier = fs.existsSync(path.join(state, "log.jsonl")) ? fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((e) => e.event === "start").map((e) => e.pid) : [];
+    const othersAlive = earlier.filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
+    log({ event: "start", argv, cwd: process.cwd(), othersAlive });
+  } else log({ event: "start", argv, cwd: process.cwd() });
   // `acp`, and only the router's own folders with `--add-dir`: its guard folder (guard.ts, `guard` for a
   // process with the worker tools, `guard-solo` for one without) holding its hook file, then the folder
   // of the person's Claude skills (skills.ts) holding `.agents/skills`.
@@ -443,6 +452,29 @@ async function plainAgent() {
           fail(id, { code: -32603, message: "Plan mode is not available right now" });
           break;
         }
+        // agy asks before a command while a mode switch is still unanswered (once: the marker file goes): the
+        // router decides it by the mode it asked for, before agy confirms the switch.
+        if (fs.existsSync(path.join(state, "permission-on-set-mode"))) {
+          fs.rmSync(path.join(state, "permission-on-set-mode"));
+          const reqId = nextRequest++;
+          const modeId = params.modeId;
+          permissions.set(reqId, (res) => {
+            log({ midSwitchPermission: res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled" });
+            current.mode = modeId;
+            answer(id, {});
+            update({ sessionUpdate: "current_mode_update", currentModeId: current.mode });
+          });
+          send({ id: reqId, method: "session/request_permission", params: { sessionId: current.id, toolCall: { toolCallId: "mid1", title: "Run echo mid", kind: "execute", rawInput: { CommandLine: "echo mid" } },
+            options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
+          break;
+        }
+        // agy "updates itself" while the router sets its mode (once: the marker file names the binary to touch).
+        if (fs.existsSync(path.join(state, "replace-agy-on-set-mode"))) {
+          const binary = fs.readFileSync(path.join(state, "replace-agy-on-set-mode"), "utf8");
+          fs.rmSync(path.join(state, "replace-agy-on-set-mode"));
+          const later = new Date(fs.statSync(binary).mtimeMs + 3_600_000);
+          fs.utimesSync(binary, later, later);
+        }
         current.mode = params.modeId;
         answer(id, {});
         update({ sessionUpdate: "current_mode_update", currentModeId: current.mode });
@@ -529,6 +561,15 @@ async function plainAgent() {
             }, wait);
             break;
           }
+          // "reject-steer-once" (once): agy refuses the steer while its running prompt has an answer it has not read
+          // yet, in the words agy used on 2026-12-15 13:40:31, then speaks (it read the answer) and takes the next.
+          if (fs.existsSync(path.join(state, "reject-steer-once"))) {
+            fs.rmSync(path.join(state, "reject-steer-once"));
+            log({ steerRejected: text });
+            fail(id, { code: -32603, message: `Can't add this prompt to session ${current.id}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again` });
+            setTimeout(() => { if (running === first) chunk(" (answer read)"); }, 100);
+            break;
+          }
           // "reject-steer-late" (once): the running prompt ends first, then agy refuses the steer as busy
           // all the same (it had not let go of the first yet).
           if (fs.existsSync(path.join(state, "reject-steer-late"))) {
@@ -571,6 +612,10 @@ async function plainAgent() {
           log({ promptFailed: text });
           fail(id, { code: -32603, message: "Internal error: the prompt failed" });
           break;
+        }
+        // Delay only the throwaway transcript summary, not the waiting conversation or its /compact.
+        if (text.startsWith("Conversation to summarize:") && fs.existsSync(path.join(state, "slow-summary"))) {
+          await new Promise((resolve) => setTimeout(resolve, 650));
         }
         // `/compact <instructions>` is agy's /compact too.
         const scenario = /^\/compact\b/.test(text) ? "/compact" : text.trim().split("\n").at(-1).trim();
@@ -624,6 +669,10 @@ async function plainAgent() {
             if (fs.existsSync(path.join(state, "compact-calls"))) current.db?.call({ model: current.model, input: 3613, cached: 12120, answer: 500, thoughts: 38 });
             update({ sessionUpdate: "usage_update", used: 16271, size: sizes[current.model] });
             done({ inputTokens: 3613, cachedReadTokens: 12120, outputTokens: 538, totalTokens: 16271 });
+            break;
+          case "empty answer":
+            // agy ends its turn without writing any answer text.
+            done({ inputTokens: 3, outputTokens: 0 });
             break;
           case "tool":
             update({ sessionUpdate: "tool_call", toolCallId: "t1", title: "Edit notes.txt", kind: "edit", status: "pending" });
@@ -749,7 +798,13 @@ async function plainAgent() {
             const ask = (toolCallId, command) => new Promise((resolve) => {
               update({ sessionUpdate: "tool_call", toolCallId, title: `Run ${command}`, name: "run_command", kind: "execute", status: "pending", rawInput: { CommandLine: command, Cwd: current.cwd } });
               const reqId = nextRequest++;
-              permissions.set(reqId, (res) => resolve(res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"));
+              // "answer-unread" (a marker file): agy takes a moment to read the answer it was written, as on 2026-12-15
+              // 13:40:31, so a steer sent right after it is refused while the prompt still waits.
+              permissions.set(reqId, (res) => {
+                const chosen = res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled";
+                if (fs.existsSync(path.join(state, "answer-unread"))) setTimeout(() => resolve(chosen), 400);
+                else resolve(chosen);
+              });
               send({ id: reqId, method: "session/request_permission", params: { sessionId: current.id, toolCall: { toolCallId, title: `Run ${command}`, kind: "execute", rawInput: { CommandLine: command } },
                 options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
             });
@@ -855,6 +910,48 @@ async function plainAgent() {
           case "edit on cancel":
           case "steps on cancel":
             break;
+          case "long command": {
+            // As agy did on 2026-12-15 (TabRipple, brain 547851ae step 956/957): a command that goes to the
+            // background with a notification timeout, agy's answer saying it waits, then nothing over ACP for
+            // longer than the watchdog until the command reports ($RIPPLE_TEST_AGY_LONG_MS, default 1500 ms).
+            const input = { CommandLine: "python3 bench.py --wait-lock-seconds 1800", WaitMsBeforeAsync: 1500, NotificationTimeoutSeconds: 3600 };
+            update({ sessionUpdate: "tool_call", toolCallId: "lc1", title: "Run python3 bench.py", kind: "execute", status: "in_progress", rawInput: input });
+            fs.appendFileSync(path.join(state, "long-command-runs"), "run\n");
+            chunk("The benchmark waits for the screen lock; I will report when it finishes.");
+            setTimeout(() => {
+              if (running?.id !== id) return;
+              update({ sessionUpdate: "tool_call_update", toolCallId: "lc1", kind: "execute", status: "completed", rawOutput: { output: "benchmark done", exitCode: 0 } });
+              chunk("\n\nBenchmark finished.");
+              done();
+            }, Number(process.env.RIPPLE_TEST_AGY_LONG_MS ?? 1500));
+            break;
+          }
+          case "tool then silent":
+            // A command that changes things runs to completion, then agy says nothing until the watchdog.
+            update({ sessionUpdate: "tool_call", toolCallId: "ts1", title: "Run npm run build", kind: "execute", status: "in_progress" });
+            fs.appendFileSync(path.join(state, "tool-then-silent-runs"), "run\n");
+            update({ sessionUpdate: "tool_call_update", toolCallId: "ts1", kind: "execute", status: "completed" });
+            // "tool-then-silent-ok": agy then goes on and answers (a rerun the person made on purpose).
+            if (fs.existsSync(path.join(state, "tool-then-silent-ok"))) {
+              chunk(info());
+              done({ inputTokens: 12, outputTokens: 2 });
+            }
+            break;
+          case "Then go on with the task from where you were and finish your answer.":
+            // The router's note for a resend after it cut a turn (`resendTask`): agy goes on and answers, or, while
+            // "recovery-silent" exists, says nothing again (the continuation is cut on the router's side too).
+            if (fs.existsSync(path.join(state, "recovery-silent"))) break;
+            chunk(info());
+            done({ inputTokens: 12, outputTokens: 2 });
+            break;
+          case "long command with a report": {
+            // A command that finished with an exit code, whose output mentions "still running" (a log it printed),
+            // then agy says nothing for longer than the watchdog (a hang that is not the command).
+            const input = { CommandLine: "grep running service.log", WaitMsBeforeAsync: 1500, NotificationTimeoutSeconds: 3600 };
+            update({ sessionUpdate: "tool_call", toolCallId: "lr1", title: "Run grep running service.log", kind: "execute", status: "in_progress", rawInput: input });
+            update({ sessionUpdate: "tool_call_update", toolCallId: "lr1", kind: "execute", status: "completed", rawOutput: { output: "the build is still running\n", exitCode: 0 } });
+            break;
+          }
           case "crash":
             chunk("partial");
             process.stdout.write("", () => process.exit(1));
@@ -1232,6 +1329,11 @@ async function plainAgent() {
             })();
             break;
           }
+          case "relay screenshot retry":
+          case "relay screenshot":
+          case "relay simulator":
+          case "relay shell":
+          case "relay monitor":
           case "relay list":
           case "relay send":
           case "relay wait":
@@ -1291,35 +1393,50 @@ async function plainAgent() {
                 let permitted = "";
                 for (let n = 0; n < calls; n++) {
                   const callId = `call_${n + 1}`;
-                  const args = { session_id: "local_target", message: `hello ${n + 1}` };
-                  permitted = await askToCall(callId, "send_to_session", args);
+                  const [tool, args] = scenario.startsWith("relay screenshot") ? ["browser_action", { action: "screenshot", tabId: "tab-a" }]
+                    : scenario === "relay simulator" ? ["simulator", { action: "screenshot" }]
+                    : scenario === "relay shell" ? ["background_shell", { command: "echo ok", description: "Build" }]
+                    : scenario === "relay monitor" ? ["monitor_events", { command: "echo ready", description: "Watch build" }]
+                    : ["send_to_session", { session_id: "local_target", message: `hello ${n + 1}` }];
+                  permitted = await askToCall(callId, tool, args);
                   if (permitted !== "allow") {
                     results.push(`not allowed (${permitted})`);
                     continue;
                   }
-                  update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, "send_to_session", args, "in_progress") });
+                  update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, tool, args, "in_progress") });
                   if (scenario === "relay abandon" && n === 0) {
                     // agy gives up on the first call's connection while the app still runs it.
                     const gone = new AbortController();
-                    const first = rpc("tools/call", { name: "send_to_session", arguments: args }, gone.signal).catch(() => undefined);
+                    const first = rpc("tools/call", { name: tool, arguments: args }, gone.signal).catch(() => undefined);
                     await new Promise((r) => setTimeout(r, 300));
                     gone.abort();
                     await first;
                     log({ relayAbandoned: callId });
-                    update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, "send_to_session", args, "failed") });
+                    update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, tool, args, "failed") });
                     results.push("abandoned");
                     continue;
                   }
-                  let called = await rpc("tools/call", { name: "send_to_session", arguments: args });
+                  let called = await rpc("tools/call", { name: tool, arguments: args });
                   let text = called.result?.content?.[0]?.text ?? JSON.stringify(called.error ?? null);
                   log({ relayResult: called.result ?? called.error });
+                  if (scenario === "relay screenshot retry" && /^Still waiting/.test(text)) {
+                    const retry = { call_id: /call_id "([^"]+)"/.exec(text)[1] };
+                    // Lose the first final HTTP response. Announce the retry over ACP before polling again.
+                    do {
+                      called = await rpc("tools/call", { name: "wait_for_app", arguments: retry });
+                    } while (/^Still waiting/.test(called.result?.content?.[0]?.text));
+                    await askToCall("retry_1", "wait_for_app", retry);
+                    called = await rpc("tools/call", { name: "wait_for_app", arguments: retry });
+                    text = called.result?.content?.[0]?.text ?? "";
+                    log({ relayResult: called.result });
+                  }
                   while (scenario === "relay wait" && /^Still waiting/.test(text)) {
                     const waitId = /call_id "([^"]+)"/.exec(text)[1];
                     called = await rpc("tools/call", { name: "wait_for_app", arguments: { call_id: waitId } });
                     text = called.result?.content?.[0]?.text ?? "";
                     log({ relayResult: called.result });
                   }
-                  update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, "send_to_session", args, "completed"), rawOutput: text, content: [{ type: "content", content: { type: "text", text } }] });
+                  update({ sessionUpdate: "tool_call_update", ...mcpCall(callId, tool, args, "completed"), rawOutput: text, content: [{ type: "content", content: { type: "text", text } }] });
                   results.push(`${called.result?.isError ? "error" : "ok"} :: ${text}`);
                 }
                 if (!running || running.id !== turnId) return;
@@ -1391,6 +1508,18 @@ async function plainAgent() {
             fs.mkdirSync(dir, { recursive: true });
             fs.writeFileSync(path.join(dir, "vip_real_01_phone_wide.png"), "PNG");
             chunk(`Done: ![phone](${path.join(dir, "vip_real_01_phone_wide.png")})`);
+            done({ inputTokens: 5, outputTokens: 3 });
+            break;
+          }
+          case "standalone video": {
+            chunk(`Watch:\n\n[clip](${pathToFileURL(path.join(current.cwd, "clip.webm")).href})\n\nDone.`);
+            done({ inputTokens: 5, outputTokens: 3 });
+            break;
+          }
+          case "video comparison": {
+            const clip = pathToFileURL(path.join(current.cwd, "comparison.mp4")).href;
+            chunk(`- Video: [comparison.mp4](${clip.slice(0, -2)}`);
+            chunk(`${clip.slice(-2)})\n- Sheet: [sheet](${path.join(current.cwd, "sheet.png")})\n- Stats: [stats](${path.join(current.cwd, "stats.txt")})\n\nDone.`);
             done({ inputTokens: 5, outputTokens: 3 });
             break;
           }
@@ -1661,9 +1790,32 @@ async function plainAgent() {
             })();
             break;
           }
-          default:
-            chunk(info());
+          default: {
+            const asksSummary = text.includes("Write a handover note for this conversation.") || text.startsWith("That was not the handover note.");
+            // As agy did on 2026-12-15/16 (TabRipple): told the transcript and the summary request, it starts on
+            // the work instead (reads a file) and writes no summary. "summary-works-first": the first such
+            // prompt only; "summary-works": every one.
+            const worksFirst = asksSummary && fs.existsSync(path.join(state, "summary-works-first"));
+            if (worksFirst || (asksSummary && fs.existsSync(path.join(state, "summary-works")))) {
+              if (worksFirst) fs.rmSync(path.join(state, "summary-works-first"));
+              update({ sessionUpdate: "tool_call", toolCallId: `sw${current.prompts.length}`, title: "Read export-public.py", kind: "read", status: "in_progress" });
+              update({ sessionUpdate: "tool_call_update", toolCallId: `sw${current.prompts.length}`, kind: "read", status: "completed" });
+              chunk("Let me check the exported files first.");
+              done({ inputTokens: 12, outputTokens: 2 });
+              break;
+            }
+            // "summary-unclosed-first": the first such prompt only is answered with a `<summary>` that is opened and never closed.
+            if (text.includes("Write a handover note for this conversation.") && fs.existsSync(path.join(state, "summary-unclosed-first"))) {
+              fs.rmSync(path.join(state, "summary-unclosed-first"));
+              chunk("Starting the note.\n<summary>\nHalf a note that never closes");
+              done({ inputTokens: 12, outputTokens: 2 });
+              break;
+            }
+            // The router's summary request (a throwaway compaction, or one in the conversation's session) is
+            // answered as agy answers it: one `<summary>` block, the session's `info` line after it.
+            chunk(asksSummary ? `<summary>\nThe handover note.\n</summary>\n${info()}` : info());
             done({ inputTokens: 12, outputTokens: 2 });
+          }
         }
         break;
       }
@@ -1671,4 +1823,6 @@ async function plainAgent() {
         if (id !== undefined) fail(id, { code: -32601, message: `Method not found: ${method}` });
     }
   }
+  // "linger": its input closed, the process stays until a SIGKILL.
+  if (fs.existsSync(path.join(state, "linger"))) await new Promise(() => {});
 }

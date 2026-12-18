@@ -71,6 +71,43 @@ test("desktop records preserve Monitor and cron work after the main answer ends"
   assert.equal(tasks.history[0]?.state, "done");
 });
 
+test("a Monitor that ran out its time is over: its expiry notice carries no <status>, and the monitor does not stay running for hours", () => {
+  // The Claude app's own words (ccdfa6cd, 2026-12-11): a Monitor started 11:14 read "running" on the phone at 17:41
+  // although its expiry notice had arrived 30 minutes after its start.
+  const tasks = new BackgroundTasks();
+  const accept = (value: unknown) => tasks.accept(JSON.stringify(value));
+  accept({ type: "assistant", timestamp: "2026-12-11T02:14:50.000Z", message: { content: [{ type: "tool_use", id: "monitor", name: "Monitor", input: { command: "tail -n 0 -F router.log | grep x", description: "log watch" } }] } });
+  accept({ type: "user", timestamp: "2026-12-11T02:14:51.513Z", toolUseResult: { taskId: "bk4qhtqax" }, message: { content: [{ type: "tool_result", tool_use_id: "monitor", content: "Monitor started (task bk4qhtqax, expires in 30m unless the source ends first)" }] } });
+  accept({ type: "assistant", timestamp: "2026-12-11T02:15:00.000Z", message: { stop_reason: "end_turn", content: [{ type: "text", text: "Watching" }] } });
+  assert.deepEqual(tasks.list.map(task => [task.id, task.kind]), [["bk4qhtqax", "monitor"]]);
+  // An event the monitor delivered is not its end.
+  accept({ type: "attachment", timestamp: "2026-12-11T02:20:00.000Z", attachment: { type: "queued_command", prompt: "<task-notification>\n<task-id>bk4qhtqax</task-id>\n<summary>Monitor event: \"log watch\"</summary>\n<event>AGY agy-x -> 200</event>\n</task-notification>" } });
+  assert.equal(tasks.count, 1);
+  // The queued notice (an attachment while a turn runs) and the user line both end it.
+  accept({ type: "attachment", timestamp: "2026-12-11T02:44:51.513Z", attachment: { type: "queued_command", prompt: "<task-notification>\n<task-id>bk4qhtqax</task-id>\n<summary>Monitor event: \"log watch\"</summary>\n<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>\n</task-notification>" } });
+  assert.equal(tasks.count, 0);
+  assert.deepEqual(tasks.history.map(task => [task.id, task.state, task.endedAt]), [["bk4qhtqax", "done", Date.parse("2026-12-11T02:44:51.513Z")]]);
+  const again = new BackgroundActivity();
+  launch(again, "m", "Monitor", { description: "Watch", command: "tail -f x" }, { taskId: "w" });
+  again.notice("<task-notification><task-id>w</task-id><summary>Monitor event: \"Watch\"</summary><event>[Monitor expired after 3m 55s with 2 events delivered. Re-arm it if you still need the watch.]</event></task-notification>", 40);
+  assert.equal(again.active.length, 0);
+  assert.equal(again.history[0]?.state, "done");
+});
+
+test("a worker whose notification says completed is not running, however many background commands it once started", () => {
+  const tasks = new BackgroundTasks();
+  const accept = (value: unknown) => tasks.accept(JSON.stringify(value));
+  accept({ type: "assistant", timestamp: "2026-12-11T03:09:57.000Z", message: { content: [{ type: "tool_use", id: "agent", name: "Agent", input: { description: "Fix", prompt: "p" } }] } });
+  accept({ type: "user", timestamp: "2026-12-11T03:09:57.690Z", toolUseResult: { isAsync: true, status: "async_launched", agentId: "ace" }, message: { content: [{ type: "tool_result", tool_use_id: "agent", content: "Async agent launched successfully.\nagentId: ace" }] } });
+  // The worker's own `until ! pgrep …` wait is a line of its transcript, not of the session's: it counts for nothing here.
+  accept({ type: "assistant", isSidechain: true, timestamp: "2026-12-11T03:11:00.000Z", message: { content: [{ type: "tool_use", id: "wait", name: "Bash", input: { command: "until ! pgrep -f x; do sleep 5; done", run_in_background: true } }] } });
+  accept({ type: "user", isSidechain: true, timestamp: "2026-12-11T03:11:01.000Z", toolUseResult: { backgroundTaskId: "bwait" }, message: { content: [{ type: "tool_result", tool_use_id: "wait", content: "started" }] } });
+  assert.deepEqual(tasks.list.map(task => task.id), ["ace"]);
+  accept({ type: "user", timestamp: "2026-12-11T03:16:01.967Z", message: { content: "<task-notification>\n<task-id>ace</task-id>\n<status>completed</status>\n<summary>Agent \"Fix\" is waiting on its own background work</summary>\n</task-notification>" } });
+  assert.equal(tasks.count, 0);
+  assert.equal(tasks.history[0]?.state, "done");
+});
+
 test("worker overview deduplicates aliases, preserves running lists and separates failed, done and stopped workers", () => {
   const items: TimelineItem[] = ["running", "done", "failed", "stopped"].map((state, index) => ({ type: "subagent", key: `s${index}`, ver: "1", toolUseId: `w${index}`, sub: `sub-${index}`, description: state, model: null, status: state as "running" | "done" | "failed" | "stopped", steps: 0 }));
   const view = activityOverview(items, [{ id: "engine-id", sub: "sub-0", kind: "agent", label: "running", startedAt: 1 }], [{ id: "duplicate", sub: "sub-2", kind: "agent", label: "failed", state: "failed", startedAt: 1 }]);

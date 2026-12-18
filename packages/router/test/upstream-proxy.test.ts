@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { proxyNodeProblem, fetchVia, isLoopbackHost, isProxyConnectError, parseProxyUrl, proxyKey, upstreamProxyEnv } from "../src/upstream-proxy.ts";
+import { proxyNodeProblem, fetchVia, dialedProxy, isLoopbackHost, parseProxyUrl, proxiedAgent, proxyKey, redactUrlCredentials, upstreamProxyEnv } from "../src/upstream-proxy.ts";
 
 const OWN = [8790, 8791, 8792];
 
@@ -84,12 +84,26 @@ test("validate accepts an http(s) proxy and says why it refuses the rest", () =>
   assert.match(check(42)[0] ?? "", /must be a string/);
 });
 
-test("a failure to reach the proxy itself is told from one reaching the upstream", () => {
-  const proxy = upstreamProxyEnv("http://127.0.0.1:7897", {}, OWN);
-  assert.equal(isProxyConnectError({ code: "ECONNREFUSED", address: "127.0.0.1", port: 7897 }, proxy), true);
-  assert.equal(isProxyConnectError({ code: "ECONNREFUSED", address: "160.79.104.10", port: 443 }, proxy), false);
-  assert.equal(isProxyConnectError({ code: "ECONNRESET" }, proxy), false);
-  assert.equal(isProxyConnectError({ code: "ECONNREFUSED", port: 7897 }, undefined), false);
+test("a request counts as proxied only when its own agent dials the proxy for that host", async () => {
+  const https = await import("node:https");
+  const env = upstreamProxyEnv("http://proxy.test:443", { NO_PROXY: "bypass.test,.corp.test,*.wild.test,10.0.0.1-10.0.0.9,ported.test:8443" }, OWN)!;
+  const agent = proxiedAgent(new https.Agent({ proxyEnv: env }), env);
+  assert.equal(dialedProxy(agent, "https:", "api.anthropic.com", 443), "http://proxy.test:443");
+  assert.equal(dialedProxy(agent, "http:", "plain.test", 80), "http://proxy.test:443");
+  for (const [host, port] of [["bypass.test", 443], ["a.corp.test", 443], ["x.wild.test", 443], ["10.0.0.5", 443], ["ported.test", 8443], ["localhost", 443], ["127.0.0.1", 443], ["[::1]", 443]] as const) {
+    assert.equal(dialedProxy(agent, "https:", host, port), undefined, `${host}:${port} is dialled directly`);
+  }
+  assert.equal(dialedProxy(agent, "https:", "ported.test", 443), "http://proxy.test:443", "a port-scoped exemption is only for that port");
+  assert.equal(dialedProxy(new https.Agent(), "https:", "api.anthropic.com", 443), undefined, "an agent built without a proxy dials direct");
+  assert.equal(dialedProxy(undefined, "https:", "api.anthropic.com", 443), undefined);
+  // The same verdict as Node's own, where this Node exposes it.
+  const symbol = Object.getOwnPropertySymbols(agent).find((s) => String(s) === "Symbol(kProxyConfig)");
+  const config = symbol ? (agent as unknown as Record<symbol, { shouldUseProxy(host: string, port: number): boolean }>)[symbol] : undefined;
+  if (config) {
+    for (const [host, port] of [["api.anthropic.com", 443], ["bypass.test", 443], ["a.corp.test", 443], ["x.wild.test", 443], ["10.0.0.5", 443], ["10.0.0.10", 443], ["ported.test", 8443], ["ported.test", 443]] as const) {
+      assert.equal(dialedProxy(agent, "https:", host, port) !== undefined, config.shouldUseProxy(host, port), `${host}:${port}`);
+    }
+  }
 });
 
 test("every 127.x address counts as this machine, not just 127.0.0.1", () => {
@@ -123,4 +137,61 @@ test("a Node that ignores the proxy option is refused rather than silently going
   for (const ok of ["24.5.0", "24.5.1", "24.10.0", "25.0.0", "26.9.0"]) assert.equal(proxyNodeProblem(ok), null, ok);
   // This test runs on a Node the project supports, so a saved proxy validates here.
   assert.equal(proxyNodeProblem(), null);
+});
+
+test("a proxy's credentials are taken out of any message that quotes its URL", () => {
+  // Node 24.15's ERR_PROXY_TUNNEL message, as measured with an authenticating proxy answering 407.
+  const tunnel = "Failed to establish tunnel to example.invalid:443 via http://user:s3cret@127.0.0.1:60719: HTTP/1.1 407 Proxy Authentication Required";
+  assert.equal(redactUrlCredentials(tunnel), "Failed to establish tunnel to example.invalid:443 via http://127.0.0.1:60719: HTTP/1.1 407 Proxy Authentication Required");
+  // The CLI quotes a foreign HTTPS_PROXY as written, a bare "@" in its password included.
+  assert.equal(redactUrlCredentials("left HTTPS_PROXY=HTTPS://corp:p@ss@proxy.corp:8443/ (not ClaudeRipple's)"), "left HTTPS_PROXY=HTTPS://proxy.corp:8443/ (not ClaudeRipple's)");
+  assert.equal(redactUrlCredentials("two: http://a:1@x.test and https://b@y.test/p?q=c@d"), "two: http://x.test and https://y.test/p?q=c@d");
+  assert.equal(redactUrlCredentials("no URL here, user@example.com stays"), "no URL here, user@example.com stays");
+});
+
+test("fetchVia's failure through an authenticating proxy does not quote its password", async () => {
+  const http = await import("node:http");
+  const proxy = http.createServer();
+  proxy.on("connect", (_req, socket) => { socket.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"); });
+  await new Promise<void>((ok) => proxy.listen(0, "127.0.0.1", ok));
+  try {
+    const env = upstreamProxyEnv(`http://user:s3cret@127.0.0.1:${(proxy.address() as { port: number }).port}`, {}, OWN);
+    const error = await fetchVia(env, "https://upstream.test/", { signal: AbortSignal.timeout(3000) }).then(() => null, (e: Error) => e);
+    assert.ok(error);
+    const text = [error.message, (error.cause as Error | undefined)?.message ?? ""].join(" ");
+    assert.doesNotMatch(text, /s3cret/);
+  } finally {
+    proxy.closeAllConnections(); proxy.close();
+  }
+});
+
+test("a saved proxy reaches the agent normalised, since Node ignores an upper-case scheme or a space", () => {
+  for (const saved of ["HTTP://Proxy.Test:3128", "  http://proxy.test:3128  ", "http://proxy.test:3128/"]) {
+    const got = upstreamProxyEnv(saved, {}, OWN);
+    assert.equal(got?.HTTPS_PROXY, "http://proxy.test:3128", saved);
+    assert.equal(got?.HTTP_PROXY, "http://proxy.test:3128", saved);
+  }
+  // Credentials keep their percent-encoding: Node decodes them for the Proxy-Authorization header.
+  assert.equal(upstreamProxyEnv("HTTPS://us%40er:p%40ss@Proxy.Test", {}, OWN)?.HTTPS_PROXY, "https://us%40er:p%40ss@proxy.test");
+  assert.equal(upstreamProxyEnv(undefined, { CLAUDERIPPLE_PROXY_FROM_ENV: "1", HTTPS_PROXY: "HTTP://env.test:2" }, OWN)?.HTTPS_PROXY, "http://env.test:2");
+});
+
+test("a normalised proxy is the one Node's agent really dials", async () => {
+  const https = await import("node:https");
+  const net = await import("node:net");
+  let asked = "";
+  const proxy = net.createServer((socket) => socket.once("data", (chunk) => { asked = chunk.toString("latin1").split("\r\n")[0] ?? ""; socket.destroy(); }));
+  await new Promise<void>((ok) => proxy.listen(0, "127.0.0.1", ok));
+  try {
+    const env = upstreamProxyEnv(`  HTTP://127.0.0.1:${(proxy.address() as { port: number }).port}  `, {}, OWN);
+    const agent = new https.Agent({ proxyEnv: env! });
+    await new Promise<void>((done) => {
+      const request = https.request({ host: "upstream.test", port: 443, path: "/", agent });
+      request.on("error", () => done());
+      request.end();
+    });
+    assert.equal(asked, "CONNECT upstream.test:443 HTTP/1.1");
+  } finally {
+    proxy.close();
+  }
 });

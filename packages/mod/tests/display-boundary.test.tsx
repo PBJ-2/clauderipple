@@ -153,7 +153,7 @@ for (const failedKey of ['lang', 'settings', 'phoneQueue', 'judgeDown', 'jev', '
     })
     on('ui.log', () => ({ value: undefined }))
     on('ui.close', () => { closed++; return { value: undefined } })
-    const site = failedKey === 'requests' ? { component: 'Pane' as const, requestId: 'ripple-log', props: PROPS } : { component: 'AbovePrompt' as const, props: { bodyColumns: 100, maxRows: 30, scroll: { offset: 0, bodyRows: 30 }, isWorking: false, hasSurvey: false, view: {} } }
+    const site = failedKey === 'requests' ? { component: 'Pane' as const, requestId: 'ripple-log', props: PROPS } : { component: 'AbovePrompt' as const, props: { bodyColumns: 100, maxRows: 30, scroll: { offset: 0, bodyRows: 30 }, isWorking: false, hasSurvey: false, isCollapsed: false, view: {} } }
     // The band asks for what is drawn under it; the engine alone answers with its own (empty) drawing.
     on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'engine', ref: 0 }))
     const ui = await $.ui.mount({ plugin: 'ripple', surface: 'desktop', ...site })

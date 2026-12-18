@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { CommandCodeUsage, commandCodeWindowsFromBody, planCredits } from "../src/providers/command-code/usage.ts";
 import { commandCodeReady } from "../src/providers/command-code/index.ts";
@@ -217,7 +217,9 @@ test("Command Code CLI mode is ready only with the executable and a CLI login or
   const home = await mkdtemp(join(tmpdir(), "clauderipple-cc-ready-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const cfg = { type: "command-code" as const, transport: "cli" as const, cli: "/opt/cc/commandcode" };
-  const lookup = { isExecutableFile: async (file: string) => file === "/opt/cc/commandcode" };
+  // The lookup resolves the configured path first (onto the current drive on Windows).
+  const installed = resolve("/opt/cc/commandcode");
+  const lookup = { isExecutableFile: async (file: string) => file === installed };
 
   // Found but never signed in: /api/mod-options and Health must not offer it (the quota read is empty, not "spent").
   const unsigned = await commandCodeReady(cfg, { home, lookup });

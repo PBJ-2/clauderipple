@@ -188,14 +188,13 @@ export type ElicitAnswer = { action: "accept"; content: Record<string, string | 
  */
 export function parseAnswers(text: string, questions: readonly string[]): Map<string, { answer: string; notes?: string }> {
   const found: { question: string; start: number; at: number }[] = [];
-  let from = 0;
+  // The app may serialize answers in selection order rather than question order.
   for (const question of questions) {
     const marker = `"${question}"="`;
-    const at = text.indexOf(marker, from);
-    if (at < 0) continue;
-    found.push({ question, start: at + marker.length, at });
-    from = at + marker.length;
+    const at = text.indexOf(marker);
+    if (at >= 0) found.push({ question, start: at + marker.length, at });
   }
+  found.sort((a, b) => a.at - b.at);
   const out = new Map<string, { answer: string; notes?: string }>();
   for (let i = 0; i < found.length; i++) {
     const { question, start } = found[i]!;

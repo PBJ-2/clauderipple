@@ -76,3 +76,65 @@ test("a proxy that is the router's own listener is ignored", () => withCleanEnv(
     assert.equal(r.inside.outboundProxy(), undefined);
   } finally { r.done(); }
 }));
+
+test("a plain-http provider reached through an authenticating proxy is named in the request line, with the proxy's credentials", async () => {
+  const net = await import("node:net");
+  const tls = await import("node:tls");
+  const http = await import("node:http");
+  // A forward proxy for plain http: it answers itself, noting the request line and the credentials it got.
+  let line = "";
+  let auth: string | undefined;
+  const forward = http.createServer((req, res) => {
+    line = `${req.method} ${req.url}`;
+    auth = req.headers["proxy-authorization"];
+    req.resume();
+    req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "msg_1", type: "message", role: "assistant", content: [], model: "x", usage: {} })));
+  });
+  await new Promise<void>((resolve) => forward.listen(0, "127.0.0.1", resolve));
+  const listenPort = await new Promise<number>((resolve) => {
+    const probe = net.createServer();
+    probe.listen(0, "127.0.0.1", () => { const { port } = probe.address() as { port: number }; probe.close(() => resolve(port)); });
+  });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cr-outbound-plain-"));
+  const ca = createCa({ cn: "clauderipple outbound plain test" });
+  fs.writeFileSync(path.join(home, "ca.pem"), ca.certPem);
+  fs.writeFileSync(path.join(home, "ca.key"), ca.keyPem);
+  const cfg: Config = {
+    ...DEFAULTS,
+    listen: { host: "127.0.0.1", port: listenPort },
+    upstreamProxy: `http://us%40er:p%40ss@127.0.0.1:${(forward.address() as { port: number }).port}`,
+    providers: { relay: { type: "anthropic-compatible", url: "http://relay.test:8080/anthropic", headers: { "x-api-key": "k" } } },
+    routes: { "claude-opus-4-8": { provider: "relay", model: "some-model" } },
+    direct: [],
+  };
+  const proxy = new Proxy({
+    config: () => cfg,
+    log: new Logger(path.join(home, "router.log"), 1e6, 1, false),
+    certs: new CertStore(home),
+    health: new UpstreamHealth(() => 100, () => {}),
+    home,
+    requests: new RequestLog(path.join(home, "requests.jsonl")),
+  });
+  // The saved setting wins over any proxy variable of this process, so no clean environment is needed.
+  await proxy.listen();
+  try {
+    const socket = net.connect(listenPort, "127.0.0.1");
+    await new Promise<void>((resolve) => socket.once("connect", resolve));
+    socket.write("CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n");
+    await new Promise<void>((resolve) => socket.once("data", () => resolve()));
+    const secure = tls.connect({ socket, servername: "api.anthropic.com", ca: ca.certPem });
+    await new Promise<void>((resolve) => secure.once("secureConnect", resolve));
+    const body = JSON.stringify({ model: "claude-opus-4-8", max_tokens: 1, messages: [{ role: "user", content: "hi" }] });
+    secure.write(`POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    const first = await new Promise<Buffer>((resolve) => secure.once("data", resolve));
+    secure.destroy();
+    assert.match(first.toString("latin1"), /^HTTP\/1\.1 200/);
+    assert.equal(line, "POST http://relay.test:8080/anthropic/v1/messages");
+    assert.equal(auth, `Basic ${Buffer.from("us@er:p@ss").toString("base64")}`);
+  } finally {
+    proxy.close();
+    forward.closeAllConnections();
+    forward.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

@@ -181,6 +181,16 @@ const OFFICIAL_RATES: Record<string, OfficialRates> = {
     fast: [{ from: 0, input: 4, output: 20, read: 0.20 }, { from: 272_001, input: 8, output: 30, read: 0.40 }],
   },
 };
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra (2026-12-13): same four tiers as 6.2.
+OFFICIAL_RATES["gpt-6.3-astra"] = OFFICIAL_RATES["gpt-6.2-astra"]!;
+// https://ai.google.dev/gemini-api/docs/pricing (2026-12-13), Standard, implicit cache reads.
+// Only the price lookup shares these ids; the Antigravity rows keep their own provider and model.
+const GEMINI_4 = new Map<string, Omit<RateTier, "from">>([
+  ["gemini-4-neon", { input: 3, read: 0.15, output: 15 }],
+  ["gemini-4-carbon", { input: 4, read: 0.20, output: 20 }],
+  ["gemini-4-hydrogen", { input: 1.5, read: 0.075, output: 7.5 }],
+]);
+
 const RATES_TABLE = new Map(Object.entries(OFFICIAL_RATES).map(([model, rates]) => [normalizeAaBase(model), rates] as const));
 
 /** The rate tier a request falls in, and whether it is the base one (Standard, short context). */
@@ -324,9 +334,15 @@ export function priceOf(provider: string, model: string, promptTokens: number, s
   const claude = claudePrice(model, promptTokens);
   if (claude) return claude;
   const key = normalizeAaBase(model);
+  const official = rateTierOf(key, promptTokens, servedTier);
+  // Complete published prices must work before the first dataset refresh, including offline.
+  const published = key === "gpt-6-3-astra" ? official?.tier : GEMINI_4.get(key.replace(/^agy-/, ""));
+  if (published) return {
+    input: published.input, output: published.output, cacheRead: published.read, cacheWrite: published.input,
+    cacheReadOfficial: true, cacheWriteOfficial: false,
+  };
   const listed = aaPrices.get(key) ?? pagePriceOf(key, promptTokens);
   if (!listed) return null;
-  const official = rateTierOf(key, promptTokens, servedTier);
   if (official) {
     const input = official.base ? listed.priceIn : official.tier.input;
     return {

@@ -41,7 +41,7 @@ export { parseUpdateCheck, type UpdateCheck } from "./cli-control.ts";
 import { fileURLToPath } from "node:url";
 import type { Config, Provider, ProviderCredential, ProviderModel } from "./config.ts";
 import { withFileLock, writeJsonAtomic } from "./locked-file.ts";
-import { fetchVia, type UpstreamProxyEnv } from "./upstream-proxy.ts";
+import { fetchVia, redactUrlCredentials, type UpstreamProxyEnv } from "./upstream-proxy.ts";
 import { adminPort, headerValueProblem, homeDir, outboundProxy, searchProviderFor, ssidProblem, validate } from "./config.ts";
 export { adminPort } from "./config.ts";
 import { accountDisplayName, agentRenames, generatedAgents, savedWorkerAgents } from "./agents.ts";
@@ -159,6 +159,11 @@ export type AdminDeps = {
   compactPick?: (session: string, model: string | null) => void;
   /** The Antigravity agent's current step in a session's main turn, if one is running (`/api/requests?session=` `live`). */
   agentProgress?: (session: string) => { line: string; at: number; step?: { kind: string; target?: string; summary?: string } } | undefined;
+  /**
+   * The session's workers on the Antigravity agent, by Claude Code agent id: each running turn's step,
+   * agy's tool calls and its live usage, an ended turn's tool count a short while (`/api/requests?session=` `workers`).
+   */
+  agentWorkers?: (session: string) => Record<string, { turn: string; at: number; tools: number; ended?: true; line?: string; step?: { kind: string; target?: string; summary?: string }; writing?: true; usage?: { input: number; cached: number; output: number } }> | undefined;
   /** Coordinates Antigravity main-session worker delegation with the ClaudeRipple mod (`/api/mod/worker-jobs`). */
   workerBridge?: WorkerBridge;
   /** Optional: chatgpt providers' latest rate-limit snapshot and credential status. */
@@ -217,7 +222,7 @@ export type AdminDeps = {
   /** Test seam for Claude Code's keychain and credential-file readers. */
   claudeCodeCredentialReaders?: ClaudeCodeCredentialReaders;
   /** Test seam for the local CLI side effects. Production uses the installed CLI runtime. */
-  runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string }>;
+  runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string; stdout?: string }>;
   /** The end-to-end chain probe behind /api/connection-probe; tests pass a stub. */
   chainProbe?: (opts: Parameters<typeof chainProbe>[0]) => Promise<ProbeResult>;
   /** Test seam for a CLI run that must outlive this router (the update). */
@@ -1485,6 +1490,11 @@ function cliReply(result: { ok: boolean; output: string }): { ok: boolean; outpu
   return result.ok ? { ok: true, output: result.output } : { ok: false, output: result.output, error: cliFailureReason(result.output) };
 }
 
+/** A CLI result with the credentials taken out of every URL it quotes, for routes that report proxy settings. */
+function withoutCliCredentials<T extends { ok: boolean; output: string; stdout?: string }>(result: T): T {
+  return { ...result, output: redactUrlCredentials(result.output), ...(result.stdout === undefined ? {} : { stdout: redactUrlCredentials(result.stdout) }) };
+}
+
 /** The log line for such a route, with the reason when it failed. */
 function cliLogLine(what: string, result: { ok: boolean; output: string }): string {
   return `admin: ${what} via GUI -> ${result.ok ? "ok" : `failed: ${cliFailureReason(result.output)}`}`;
@@ -1556,7 +1566,7 @@ function claudeAuthStore(deps: AdminDeps): ClaudeCodeAuthStore {
   return store;
 }
 
-async function probeAnthropicApiKey(apiKey: string, probeFetch: (url: string, init: RequestInit) => Promise<Response> = fetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
+async function probeAnthropicApiKey(apiKey: string, probeFetch: (url: string, init: RequestInit) => Promise<Response> = proxiedFetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
   // The key's own model list where it answers; a key that cannot list is still tested below.
   const listed = await fetchClaudeModels("https://api.anthropic.com", { "x-api-key": apiKey }, probeFetch).catch(() => []);
   const models: ModelEntry[] = listed.length ? listed.map(({ line: _line, createdAt: _createdAt, ...model }) => model) : CLAUDE_MODEL_FALLBACK;
@@ -1813,7 +1823,18 @@ function withPresetOverrides(models: ModelEntry[], presetId: string | undefined)
 /** The proxy the router's own outbound traffic uses now; set by startAdmin from the live config. */
 let currentProxy: () => UpstreamProxyEnv | undefined = () => undefined;
 
+/**
+ * A provider check goes out the way that provider's turns do, so a green test means the real path
+ * works and a red one that it does not. Anthropic-shaped turns (api.anthropic.com, an
+ * anthropic-compatible URL) leave on the router's own agents, through the outbound proxy; every
+ * other provider (OpenAI-compatible, Google, Grok, ChatGPT) calls the global fetch, directly.
+ */
 async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  return fetch(url, { ...init, signal: AbortSignal.timeout(8_000) });
+}
+
+/** `fetchWithTimeout` for a provider whose turns go through the outbound proxy (see there). */
+async function proxiedFetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
   return fetchVia(currentProxy(), url, { ...init, signal: AbortSignal.timeout(8_000) });
 }
 
@@ -1836,7 +1857,7 @@ function presetProbeModel(presetId: string | undefined): string | undefined {
   return preset.fallbackModels.find((model) => (model.wire ?? preset.wire ?? "chat") === "chat")?.id;
 }
 
-async function probeProvider(body: ProbeRequest, probeFetch: (url: string, init: RequestInit) => Promise<Response> = fetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
+async function probeProvider(body: ProbeRequest, probeFetch: (url: string, init: RequestInit) => Promise<Response> = body.type === "anthropic-compatible" ? proxiedFetchWithTimeout : fetchWithTimeout): Promise<{ ok: boolean; auth: ProbeAuth; models: ModelEntry[]; error?: string }> {
   const source = headerValue(body.headers);
   let models: ModelEntry[] = [];
   let modelsError: string | undefined;
@@ -1933,8 +1954,11 @@ const MEASURE_TIMEOUT_MS = 20_000;
 /** Models measured at once. One job is one provider and one key, so this is also its burst. */
 const MEASURE_CONCURRENCY = 4;
 
-async function measureFetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
-  return fetchVia(currentProxy(), url, { ...init, signal: AbortSignal.timeout(MEASURE_TIMEOUT_MS) });
+/** A measurement goes out the way the provider's turns do (see `fetchWithTimeout`). */
+function measureFetchFor(type: Provider["type"]): (url: string, init: RequestInit) => Promise<Response> {
+  return (url, init) => type === "anthropic-compatible"
+    ? fetchVia(currentProxy(), url, { ...init, signal: AbortSignal.timeout(MEASURE_TIMEOUT_MS) })
+    : fetch(url, { ...init, signal: AbortSignal.timeout(MEASURE_TIMEOUT_MS) });
 }
 
 /** Drop finished jobs past their TTL. Run on each measure request, so no timer keeps the process up. */
@@ -2238,7 +2262,7 @@ async function runMeasureJob(jobId: string, providerName: string, models: string
   // No ladder from the provider, its preset or the config: find out per model whether it takes
   // effort at all (`discoverLadder`), rather than leave it stripped.
   const discover = effortUndeclared(provider);
-  const fetchImpl = deps.measureFetch ?? measureFetchWithTimeout;
+  const fetchImpl = deps.measureFetch ?? measureFetchFor(provider.type);
   const headers = "headers" in provider ? provider.headers : undefined;
   const sessionHeader = "sessionHeader" in provider ? provider.sessionHeader : undefined;
   const preset = "preset" in provider ? provider.preset : undefined;
@@ -3161,7 +3185,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           ...(typeof probe.preset === "string" && probe.preset ? { preset: probe.preset } : {}),
           ...(typeof probe.probeModel === "string" ? { probeModel: probe.probeModel } : {}),
           ...(probe.wire === "chat" || probe.wire === "responses" ? { wire: probe.wire } : {}),
-        }, deps.probeModelFetch ?? fetchWithTimeout);
+        }, deps.probeModelFetch);
         // A provider being added gets the same blank-only fill as one already saved: Hive's `/models`
         // names its models and nothing else, and the form saves what the probe returns. A window the
         // vendor did report is kept, and one the catalogue cannot match is left blank.
@@ -3811,7 +3835,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           const cfg = deps.config();
           running = (deps.chainProbe ?? chainProbe)({ host: cfg.listen.host, port: cfg.listen.port, caPem: certPaths(homeDir()).caPem, upstream: cfg.upstream, timeoutMs: PROBE_TIMEOUT_MS })
             .then((result) => {
-              const entry = { ...result, checkedAt: Date.now() };
+              // The probe's failure text can quote the router's 502, which names the outbound proxy.
+              const entry = { ...result, detail: redactUrlCredentials(result.detail), checkedAt: Date.now() };
               probeCache.set(deps, entry);
               return entry;
             })
@@ -3825,7 +3850,8 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         // Claude's own connection and back, through the CLI that owns the settings it changes
         // (`direct on|off`). This router keeps running either way; Claude has to be reopened.
         if (method === "GET") {
-          const r = await (deps.runCli ?? runCli)(["doctor", "--json"], 30_000);
+          // Redacted as read: the CLI reports Claude's proxy settings as they are, a foreign proxy's password included.
+          const r = withoutCliCredentials(await (deps.runCli ?? runCli)(["doctor", "--json"], 30_000));
           const state = parseConnectionState(r.output);
           if (!state) {
             sendJson(res, 502, { error: "could not read the connection state", output: r.output.slice(-2000) });
@@ -3856,15 +3882,26 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 400, { error: "expected {direct: boolean}" });
           return;
         }
-        const r = await (deps.runCli ?? runCli)(["direct", direct ? "on" : "off", "--json"], 90_000);
+        // A refusal quotes the HTTPS_PROXY it would not touch, as it is written in settings.json.
+        const r = withoutCliCredentials(await (deps.runCli ?? runCli)(["direct", direct ? "on" : "off", "--json"], 90_000));
         deps.log.info(cliLogLine(`direct ${direct ? "on" : "off"}`, r));
-        // The CLI exits 0 when it declines to switch, so its own verdict decides, not the exit code.
-        const verdict = r.ok ? parseDirectResult(r.output) : null;
-        if (verdict && !verdict.ok) {
+        // The CLI exits 0 when it declines to switch, so its own verdict decides, not the exit code. It
+        // is read from stdout alone: a Node warning on stderr comes after it in the combined output.
+        if (!r.ok) {
+          sendJson(res, 500, cliReply(r));
+          return;
+        }
+        const verdict = parseDirectResult(r.stdout ?? r.output);
+        if (!verdict) {
+          // A run whose verdict cannot be read may have declined: it is never reported as a switch.
+          sendJson(res, 502, { ok: false, output: r.output, error: "could not read the result of the switch" });
+          return;
+        }
+        if (!verdict.ok) {
           sendJson(res, 409, { ok: false, output: r.output, error: verdict.detail || "the switch was refused" });
           return;
         }
-        sendJson(res, r.ok ? 200 : 500, { ...cliReply(r), ...(verdict && !verdict.changed ? { changed: false, detail: verdict.detail } : {}) });
+        sendJson(res, 200, { ...cliReply(r), ...(verdict.changed ? {} : { changed: false, detail: verdict.detail }) });
         return;
       }
       if (pathname === "/api/update" && (method === "GET" || method === "POST")) {
@@ -3997,10 +4034,13 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         // mod's band polls this already and shows it while the turn runs. Only that session's line,
         // only to a query naming the session.
         const live = session ? deps.agentProgress?.(session) : undefined;
+        // So are its workers' agy turns, for their cards (2026-12-17), by agent id: only this session's.
+        const workers = session ? deps.agentWorkers?.(session) : undefined;
         sendJson(res, 200, {
           requests: deps.requests.list(n, filter).map(labelAccount),
           ...(query.get("includeFailed") === "1" ? { failedRequests: deps.requests.list(n, { ...filter, failedOnly: true }).map(labelAccount) } : {}),
           ...(live ? { live } : {}),
+          ...(workers ? { workers } : {}),
         });
         return;
       }

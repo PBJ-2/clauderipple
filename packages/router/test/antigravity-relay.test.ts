@@ -10,8 +10,8 @@ import path from "node:path";
 import { AgyPool, AntigravityAgentAdapter, type AgentRequest, type AgentTimings } from "../src/providers/antigravity-cli/index.ts";
 import { BindingStore, bindingsFile, conversationKey } from "../src/providers/antigravity-cli/bindings.ts";
 import { offeredTools } from "../src/providers/antigravity-cli/cards.ts";
-import { isRelayMcpPermission, isRelayToolId, leadingJson, relayAnswer, relayListing, relayToolOf, relayToolsFor, RELAY_TOOL_NAMES } from "../src/providers/antigravity-cli/relay.ts";
-import { compactionParts, shownHistory } from "../src/providers/antigravity-cli/transcript.ts";
+import { isRelayMcpPermission, isRelayToolId, leadingJson, openRelayMcp, readOnlyRelay, type RelayRequest, relayAnswer, relayListing, relayToldLine, relayToolOf, relayToolsFor, RELAY_REAL_NAMES, RELAY_TOOL_NAMES } from "../src/providers/antigravity-cli/relay.ts";
+import { cardReplies, compactionParts, shownHistory } from "../src/providers/antigravity-cli/transcript.ts";
 import { Logger } from "../src/log.ts";
 import { restartReport } from "../src/restart-wait.ts";
 import type { ProviderModel } from "../src/config.ts";
@@ -157,9 +157,9 @@ test("listing: only tools whose real tool the request offers (in tools or deferr
   // Units: which tools a request offers, and that no listing holds a real description.
   assert.deepEqual(relayToolsFor(new Set(["mcp__ccd_session_mgmt__send_message"])).map((tool) => tool.name), ["send_to_session"]);
   assert.deepEqual(relayToolsFor(new Set(["SendMessage", "ListAgents"])).map((tool) => tool.name), ["list_sessions", "send_to_session"]);
-  assert.deepEqual(relayToolsFor(new Set(["mcp__ccd_session_mgmt__send_messages", "Bash"])), [], "exact names only");
+  assert.deepEqual(relayToolsFor(new Set(["mcp__ccd_session_mgmt__send_messages", "BashFake"])), [], "exact names only");
   assert.ok(offeredTools(request("/x", [user("hi"), DEFERRED])).has("mcp__claude-artifacts__publish_version"), "a deferred MCP tool name with a hyphen is read");
-  const all = JSON.stringify(relayListing(relayToolsFor(new Set(["mcp__ccd_session_mgmt__list_sessions", "mcp__ccd_session_mgmt__send_message", "mcp__ccd_session_mgmt__list_events", "mcp__ccd_session__start_session", "mcp__claude-artifacts__publish_version", "mcp__claude-artifacts__edit_version", "mcp__ccd_view__show_pane", "mcp__Claude_Browser__navigate", "mcp__Claude_Browser__get_page_text"]))));
+  const all = JSON.stringify(relayListing(relayToolsFor(new Set(RELAY_REAL_NAMES))));
   for (const phrase of [...REAL_DESCRIPTIONS, "CCD", "mcp__"]) assert.ok(!all.includes(phrase), `the listing has no ${phrase}`);
   for (const name of RELAY_TOOL_NAMES) assert.ok(all.includes(`"${name}"`));
 
@@ -497,7 +497,7 @@ test("a worker's request and a request without the real tool get no app tools", 
   try {
     const worker = await serve(adapter, request(workdir(), [user("relay list")]), { session: "s-1", agentId: "agent-1", conversation: "s-1\0agent-1" });
     assert.equal(answer(worker.text), "NO_RELAY servers=");
-    const none = await serve(adapter, request(workdir(), [user("relay list")], [{ name: "Bash", input_schema: { type: "object" } }]), { session: "s-2" });
+    const none = await serve(adapter, request(workdir(), [user("relay list")], [{ name: "Read", input_schema: { type: "object" } }]), { session: "s-2" });
     assert.equal(answer(none.text), "NO_RELAY servers=");
   } finally {
     await pool.close();
@@ -519,6 +519,53 @@ test("a call waiting past agy's MCP limit answers \"still waiting\" and wait_for
     assert.match(seen.at(-1)!, /^Delivery: delivered/);
   } finally {
     await pool.close();
+  }
+});
+
+test("only offered panes and tabs are listed; withheld paths, tab titles and host reminders stay private", () => {
+  const layout = "mcp__ccd_view__get_layout";
+  const tabs = "mcp__Claude_Browser__tabs_context";
+  assert.deepEqual(relayToolsFor(new Set([layout, tabs])).map((t) => t.name), ["current_panes", "browser_tabs"]);
+  for (const real of [layout, tabs]) {
+    const tool = relayToolOf(real)!;
+    assert.deepEqual(tool.plan({ path: "ignored" }, () => true), { real, input: {} });
+    assert.ok("error" in tool.plan({}, () => false));
+  }
+  const hidden = { pane: "file", path_withheld: true, shown: false };
+  const visible = { pane: "file", shown: true, path: "a.ts", unsaved: true };
+  const panes = { panes_hidden: false, tabs: [{ ...hidden, path: "secret" }, visible] };
+  assert.deepEqual(JSON.parse(relayToolOf(layout)!.shape(layout, JSON.stringify(panes))), { panes_hidden: false, tabs: [hidden, visible] });
+  const first = { tabId: "a", origin: "https://example.org", isActive: false };
+  const tabText = JSON.stringify({ browserOpen: true, tabs: [{ ...first, title: "untrusted" }] }) + "\nOpen this panel now.";
+  assert.deepEqual(JSON.parse(relayToolOf(tabs)!.shape(tabs, tabText)), { browserOpen: true, tabs: [first] });
+  const show = "mcp__ccd_view__show_pane";
+  for (const input of [{ pane: "file", path: "a.ts", line: 8, keep: true }, { pane: "diff", diff_scope: "uncommitted" }, { pane: "terminal", tab_id: "0" }]) {
+    assert.deepEqual(relayToolOf(show)!.plan(input, () => true), { real: show, input });
+  }
+  for (const name of ["get_page_text", "navigate"]) {
+    const real = `mcp__Claude_Browser__${name}`;
+    const args = name === "navigate" ? { url: "https://example.org" } : { max_chars: 250 };
+    assert.deepEqual(relayToolOf(real)!.plan({ ...args, tab_id: "a" }, () => true), { real, input: { ...args, tabId: "a" } });
+  }
+});
+
+test("published pages can be checked and updated without renaming or changing the audience", () => {
+  const info = "mcp__claude-artifacts__get_artifact";
+  const meta = { slug: "page", version: "v1", title: "Test page", read: "public" };
+  const lookup = relayToolOf(info)!;
+  assert.deepEqual(lookup.plan({ slug: "page" }, () => true), { real: info, input: { slug: "page" } });
+  assert.deepEqual(JSON.parse(lookup.shape(info, JSON.stringify({ ...meta, extra: "private" }))), { slug: "page", version: "v1", title: "Test page", shared_with: "public" });
+  const edits = [{ old_text: "a", new_text: "b" }];
+  const html = "<!DOCTYPE html><title>Test page</title>";
+  const update = relayToolOf("mcp__claude-artifacts__edit_version")!;
+  const base = { slug: "page", base_version: "v1" };
+  assert.ok("error" in update.plan({ ...base, edits, shared_with: "public" }, () => true));
+  for (const name of ["edit_version", "publish_version"]) {
+    const real = `mcp__claude-artifacts__${name}`;
+    const args = name === "edit_version" ? { edits } : { html };
+    const input = name === "edit_version" ? { edits } : { content: html };
+    assert.deepEqual(update.plan({ ...base, ...args, shared_with: "public", artifact_title: meta.title }, (n) => n === real),
+      { real, input: { ...base, ...input, shared_live: "public", artifact_title: meta.title } });
   }
 });
 
@@ -621,4 +668,269 @@ test("start_session's minimum background counts what is left trimmed; the backgr
   const enough = `  ${"x".repeat(80)}\n`;
   const planned = start.plan({ title: "T", task: "do it", background: enough }, () => true);
   assert.ok("input" in planned && planned.input.background === enough);
+});
+
+const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const picture = { type: "image", source: { type: "base64", media_type: "image/png", data: pixel } };
+for (const [scenario, real] of [["relay screenshot", "mcp__Claude_Browser__computer"], ["relay simulator", "mcp__Claude_Code_iOS_Simulator__control"]] as const) {
+  test(`${scenario}: matching tool pixels arrive as an MCP image, not in text or the stored history`, async () => {
+    const { adapter, pool } = rig();
+    const cwd = workdir();
+    const tools = [{ name: real }];
+    try {
+      const card = await serve(adapter, request(cwd, [user(scenario)], tools));
+      const [call] = toolUses(card.text);
+      assert.equal(call?.name, real, card.text);
+      assert.deepEqual(call?.input, { action: "screenshot", ...(scenario === "relay screenshot" ? { tabId: "tab-a" } : {}) });
+      const response = { role: "user", content: [{ type: "tool_result", tool_use_id: call!.id, content: [picture] }] };
+      const history = [user(scenario), cardMessage(card.text), response];
+      const rest = await serve(adapter, request(cwd, history, tools));
+      assert.match(answer(rest.text), /perm=allow relay: ok :: Screenshot attached/);
+      assert.deepEqual(relayResults().at(-1)?.content?.[1], { type: "image", mimeType: "image/png", data: pixel });
+      assert.ok(!JSON.stringify(shownHistory([...history, user("next")])).includes(pixel));
+      assertNothingOfClaudeCode();
+    } finally { await pool.close(); }
+  });
+}
+
+test("screen contracts reject ambiguous targets and hidden approval fields, and only use the offered tab host", () => {
+  const real = "mcp__remote-devices__Claude_Browser__computer";
+  const tool = relayToolOf(real)!;
+  const click = { action: "left_click", ref: "ref_1", action_summary: "Select item", tabId: "t" };
+  assert.deepEqual(tool.plan(click, (v) => v === real), { real, input: click });
+  for (const input of [{ ...click, _consent: true }, { ...click, coordinate: [0, 2] }, { action: "type", text: "x" }, { action: "zoom", region: [4, 4, 1, 1] }]) {
+    assert.ok("error" in tool.plan(input, () => true));
+  }
+  assert.ok("error" in tool.plan(click, () => false));
+  const sim = relayToolOf("mcp__Claude_Code_iOS_Simulator__control")!;
+  assert.ok("error" in sim.plan({ action: "tap", x: 0 }, () => true));
+  assert.ok("input" in sim.plan({ action: "tap", x: 0, y: 0, read_screen: true }, () => true));
+});
+
+for (const [scenario, real, receipt, task] of [
+  ["relay shell", "Bash", "Command running in background with ID: job-1. Output is being written to: /work/test.log", "job-1"],
+  ["relay monitor", "Monitor", "Monitor started (task mon-2, expires in 30m unless the source ends first)", "mon-2"],
+] as const) {
+  test(`${scenario}: show the real task id, and connect later completion to this session`, async () => {
+    const { adapter, pool } = rig();
+    const cwd = workdir();
+    const tools = [{ name: real }];
+    try {
+      const card = await serve(adapter, request(cwd, [user(scenario)], tools));
+      const [call] = toolUses(card.text);
+      assert.equal(call?.name, real, card.text);
+      assert.deepEqual(call?.input, real === "Bash" ? { command: "echo ok", description: "Build", run_in_background: true } : { command: "echo ready", description: "Watch build" });
+      const history = [user(scenario), cardMessage(card.text), result(call!.id, receipt)];
+      const rest = await serve(adapter, request(cwd, history, tools));
+      assert.match(answer(rest.text), new RegExp(`started. Task ID: ${task}`));
+      const fields = real === "Bash" ? '<status>completed</status>\n<summary>Background command "Build" completed</summary>\n<output-file>/work/test.log</output-file>' : '<summary>Monitor "Watch build"</summary>\n<event>[Monitor expired after 30m with no events delivered.]</event>';
+      const notice = { role: "system", content: [{ type: "text", text: `<task-notification>\n<task-id>${task}</task-id>\n${fields}\n</task-notification>` }] };
+      const end = await serve(adapter, request(cwd, [...history, assistant(answer(rest.text)), notice], tools));
+      assert.equal(end.status, 200);
+      assert.match(prompts().at(-1)!, real === "Bash" ? /\[task job-1\] ended: completed\. Output file: \/work\/test.log/ : /\[task mon-2\] expired:/);
+    } finally { await pool.close(); }
+  });
+}
+
+test("planning never executes a queued shell call", async () => {
+  const { adapter, pool } = rig();
+  try {
+    const card = await serve(adapter, request(workdir(), [user("relay shell")], [{ name: "Bash" }]), { session: "s-plan", permissionMode: "plan" });
+    assert.deepEqual(toolUses(card.text), []);
+    assert.match(answer(card.text), /not available in this turn|not allowed/);
+  } finally { await pool.close(); }
+});
+
+test("strict session and sidebar inputs exclude internal approval, forced cleanup and unsupported tool names", () => {
+  const tool = (name: string) => relayToolOf(`mcp__ccd_session_mgmt__${name}`)!;
+  assert.ok("error" in tool("delete_session").plan({ session_ids: ["self"] }, () => true));
+  assert.ok("error" in tool("delete_session").plan({ session_ids: ["local_a"], force_worktree_cleanup: true }, () => true));
+  assert.ok("error" in tool("set_session_model").plan({ session_id: "self", model: "abc", _consent: true }, () => true));
+  assert.equal(tool("set_session_permission_mode"), undefined);
+  const pin = "mcp__ccd_sidebar__set_pinned";
+  const input = { session_id: "self", pinned: false };
+  assert.deepEqual(relayToolOf(pin)!.plan(input, () => true), { real: pin, input });
+  assert.ok("error" in relayToolOf("Bash")!.plan({ command: "echo ok", description: "Test", dangerouslyDisableSandbox: true }, () => true));
+  assert.ok("error" in relayToolOf("Monitor")!.plan({ command: "echo ok", ws: { url: "wss://example.org" }, description: "Test" }, () => true));
+});
+
+test("connector routing binds an exact offered operation, never switches accounts or forwards arbitrary tool definitions", () => {
+  const a = "10000000-1111-2222-3333-444444444444";
+  const b = "20000000-1111-2222-3333-444444444444";
+  const by = (id: string) => `mcp__${id}__search_threads`;
+  const tools = relayToolsFor(new Set([by(a), by(b), `mcp__${a}__read`, `mcp__${a}__send_message`, "mcp__user__search_threads"]));
+  assert.deepEqual(tools.map((t) => t.name), ["gmail_search"]);
+  const tool = tools[0]!;
+  const input = { query: "subject:project" };
+  assert.ok("error" in tool.plan(input, () => true));
+  assert.ok("error" in tool.plan({ ...input, connector_id: a }, (n) => n === by(b)));
+  assert.deepEqual(tool.plan({ ...input, connector_id: a }, () => true), { real: by(a), input });
+  assert.ok("error" in tool.plan({ ...input, connector_id: a, server: "other" }, () => true));
+  assert.doesNotMatch(JSON.stringify(relayListing(tools)), /mcp__|search_threads/);
+});
+
+test("private connector replay distinguishes a failed draft from a returned result without retaining content", () => {
+  const id = "toolu_agyr_00112233445566778899aabb";
+  const name = "mcp__10000000-1111-2222-3333-444444444444__create_draft";
+  for (const isError of [false, true]) {
+    const text = "sensitive-draft";
+    const messages = [user("draft"),
+      { role: "assistant", content: [{ type: "tool_use", id, name, input: { body: text } }] },
+      { role: "user", content: [
+        { type: "tool_result", tool_use_id: id, is_error: isError, content: text },
+        { type: "text", text: "Your task is to create a detailed summary of the conversation so far." },
+      ] },
+    ];
+    const summary = compactionParts(messages, true)!.prefix.map((turn) => turn.text).join("\n");
+    const stored = relayToldLine(name, { toolUseId: id, isError, text });
+    for (const line of [summary, stored]) {
+      assert.match(line, isError ? /gmail_draft call did not complete/ : /gmail_draft call returned a result/);
+      assert.doesNotMatch(line, /sensitive-draft|10000000|create_draft/);
+    }
+  }
+});
+
+test("Zoho HTML uses the offered name and its own options, never another account or the metadata query", () => {
+  const a = "10000000-1111-2222-3333-444444444444";
+  const b = "20000000-1111-2222-3333-444444444444";
+  const full = `mcp__${a}__ZohoMail_get_mail_html`;
+  const short = `mcp__${b}__ZohoMail_get_74bcafb6`;
+  const details = `mcp__${b}__ZohoMail_get_mail`;
+  const path_variables = { accountId: "me", messageId: "m1" };
+  const html = { path_variables, query_params: { accountType: "1", includeBlockContent: false } };
+  const fields = { path_variables, query_params: { fields: "messageId" } };
+  for (const real of [short, full]) {
+    const tool = relayToolsFor(new Set([real]))[0]!;
+    assert.equal(tool?.name, "zoho_mail_html");
+    assert.deepEqual(tool.plan(html, (n) => n === real), { real, input: html });
+    assert.ok("error" in tool.plan(fields, () => true));
+  }
+  const tools = relayToolsFor(new Set([short, full, details]));
+  const body = tools.find((t) => t.name === "zoho_mail_html")!;
+  const meta = tools.find((t) => t.name === "zoho_mail")!;
+  assert.ok("error" in body.plan(html, () => true));
+  assert.ok("error" in body.plan({ ...html, connector_id: b }, (n) => n === full));
+  assert.deepEqual(body.plan({ ...html, connector_id: b }, () => true), { real: short, input: html });
+  assert.ok("error" in meta.plan(html, () => true));
+  assert.deepEqual(meta.plan(fields, () => true), { real: details, input: fields });
+});
+
+test("a browser sequence checks each step's host, exact offer and inputs before it becomes an app call", () => {
+  const real = "mcp__Claude_Browser__browser_batch";
+  const tool = relayToolOf(real)!;
+  const shot = { action: "screenshot", tabId: "a" };
+  const args = { actions: [{ name: "browser_action", input: shot }] };
+  assert.deepEqual(tool.plan(args, () => true), { real, input: { actions: [{ name: "computer", input: shot }] } });
+  assert.ok("error" in tool.plan(args, (v) => v === real || v.startsWith("mcp__remote-devices__")));
+  for (const step of [{ name: "browser_action", input: { action: "type" } }, { name: "session_delete", input: {} }, { name: "browser_sequence", input: args }]) {
+    assert.ok("error" in tool.plan({ actions: [step] }, () => true));
+  }
+});
+
+test("a user image next to the result, a URL, malformed data and a refused result never become screenshot pixels", () => {
+  const id = "toolu_agyr_shot";
+  const refused = { type: "tool_result", tool_use_id: id, is_error: true, content: [picture] };
+  const remote = { type: "image", source: { type: "url", url: "https://example.org" } };
+  const bogus = { type: "image", source: { ...picture.source, data: "!!!!" } };
+  const results = cardReplies([{ role: "user", content: [picture, refused, { ...refused, tool_use_id: id + "2", is_error: false, content: [remote, bogus] }] }]);
+  assert.equal(results.length, 2);
+  assert.equal(results[0]?.images, undefined);
+  assert.equal(results[1]?.images, undefined);
+  assert.equal(results[1]?.imageOmitted, true);
+});
+
+test("a private screenshot survives a lost wait response only within the same turn", async () => {
+  const real = "mcp__Claude_Browser__computer";
+  const server = await openRelayMcp({ tools: relayToolsFor(new Set([real])), waitMs: 15 });
+  const seen: RelayRequest[] = [];
+  server.setTurn({ offers: (name) => name === real, call(request) { seen.push(request); return true; } });
+  async function rpc(name: string, args: object) {
+    const response = await fetch(server.config.url, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+    const data = await response.json() as { result: { isError: boolean; content: { text?: string; data?: string }[] } };
+    return data.result;
+  }
+  try {
+    const waiting = await rpc("browser_action", { action: "screenshot" });
+    const call = seen.at(-1)!;
+    assert.ok(waiting.content[0]?.text?.includes(call.id));
+    const retry = () => rpc("wait_for_app", { call_id: call.id });
+    call.result({ toolUseId: call.id, text: "", isError: false, images: [{ type: "image", mimeType: "image/png", data: pixel }] });
+    const first = await retry();
+    assert.equal(first.content[1]?.data, pixel);
+    assert.equal(await call.taken, true);
+    assert.deepEqual(await retry(), first);
+    server.setTurn(undefined);
+    const late = await retry();
+    assert.ok(late.isError);
+    assert.ok(!JSON.stringify(late).includes(pixel));
+    assert.equal(seen.length, 1, "retries did not issue a second action");
+  } finally { server.close(); }
+});
+
+test("a browser tab cannot follow a host switch, including a batch and a previously offered alternative", () => {
+  const local = "mcp__Claude_Browser__";
+  const remote = "mcp__remote-devices__Claude_Browser__";
+  for (const hosts of [[local], [remote], [local, remote]]) {
+    const tools = relayToolsFor(new Set(hosts.flatMap((h) => [h + "computer", h + "browser_batch", h + "get_page_text"])));
+    const shot = { action: "screenshot", tabId: "a" };
+    const cases = { browser_action: shot, browser_sequence: { actions: [{ name: "browser_action", input: shot }] }, read_browser_page: { tab_id: "a" } };
+    for (const [name, input] of Object.entries(cases)) {
+      const tool = tools.find((item) => item.name === name)!;
+      assert.ok("input" in tool.plan(input, (n) => n.startsWith(hosts[0]!)));
+      assert.ok("error" in tool.plan(input, (n) => !n.startsWith(hosts[0]!)));
+    }
+  }
+});
+
+test("planning permits inspection but not interactive screen actions or arbitrary sequences", async () => {
+  for (const [tool, yes, no] of [
+    ["browser_action", ["screenshot", "zoom"], ["left_click", "key", "scroll", "type"]],
+    ["simulator", ["screenshot", "inspect", "posture", "appearance"], ["attach", "launch", "tap", "text", "set_posture"]],
+    ["simulator_build", ["build_status"], ["build"]],
+    ["browser_sequence", [], ["screenshot"]],
+  ] as const) {
+    for (const action of yes) assert.equal(readOnlyRelay({ tool, input: { action } }), true);
+    for (const action of no) assert.equal(readOnlyRelay({ tool, input: { action } }), false);
+  }
+  const { adapter, pool } = rig();
+  const cwd = workdir();
+  const options = { session: "s-plan-screen", permissionMode: "plan" } as const;
+  const tools = [{ name: "mcp__Claude_Browser__computer" }];
+  try {
+    const card = await serve(adapter, request(cwd, [user("relay screenshot")], tools), options);
+    const [call] = toolUses(card.text);
+    assert.equal(call?.name, tools[0]!.name, card.text);
+    const response = { role: "user", content: [{ type: "tool_result", tool_use_id: call!.id, content: [picture] }] };
+    await serve(adapter, request(cwd, [user("relay screenshot"), cardMessage(card.text), response], tools), options);
+    assert.deepEqual(relayResults().at(-1)?.content?.[1], { type: "image", mimeType: "image/png", data: pixel });
+  } finally { await pool.close(); }
+});
+
+test("Tab Context is browser bookkeeping, not a delimiter in mail or terminal output", () => {
+  const text = "log\n\nTab Context:\nfailed test";
+  const mail = "mcp__10000000-1111-2222-3333-444444444444__get_message";
+  for (const real of [mail, "mcp__terminal__read_terminal", "mcp__Claude_Browser__read_page", "mcp__remote-devices__Claude_Browser__read_page"]) {
+    const [tool] = relayToolsFor(new Set([real]));
+    const got = relayAnswer(tool, real, { toolUseId: "x", text, isError: false });
+    assert.equal(got.text.includes("failed test"), !real.includes("Claude_Browser"));
+  }
+});
+
+test("an ACP announcement of wait_for_app does not consume a lost screenshot response", async () => {
+  const { adapter, pool } = rig({ appCallSliceMs: 45 });
+  const cwd = workdir();
+  const tools = [{ name: "mcp__Claude_Browser__computer" }];
+  const task = user("relay screenshot retry");
+  try {
+    const card = await serve(adapter, request(cwd, [task], tools));
+    const [call] = toolUses(card.text);
+    assert.equal(call?.name, tools[0]!.name, card.text);
+    await new Promise((r) => setTimeout(r, 180));
+    const response = { role: "user", content: [{ type: "tool_result", tool_use_id: call!.id, content: [picture] }] };
+    const rest = await serve(adapter, request(cwd, [task, cardMessage(card.text), response], tools));
+    assert.match(relayResults()[0]?.content?.[0]?.text ?? "", /^Still waiting/);
+    assert.match(answer(rest.text), /relay: ok :: Screenshot attached/);
+    assert.deepEqual(relayResults().at(-1)?.content?.[1], { type: "image", mimeType: "image/png", data: pixel });
+  } finally { await pool.close(); }
 });

@@ -1028,7 +1028,8 @@ export class GoogleAdapter {
             for (const anthropic of output) bytes += write(res, formatSse(anthropic));
             if (mapper.isFinished) break;
           }
-          if (mapper.isFinished) break;
+          // A transport marker ends the read, but cannot substitute for Gemini's finishReason.
+          if (mapper.isFinished || parser.sawDone) break;
         }
       } else {
         // A non-streaming `generateContent` is one JSON object, so the body is gathered whole before
@@ -1045,11 +1046,11 @@ export class GoogleAdapter {
           this.startInputs.note(key, mapper.usage);
         }
       }
-      if (!mapper.isFinished) {
+      if (!mapper.isFinished && !controller.signal.aborted) {
         // Only a vendor that said it was done is finished. A body that ends without a `finishReason`
         // is reported as overloaded so the client asks again, instead of taking a half answer as the
         // model's final one. Non-streaming writes no SSE here; the failure becomes the HTTP status below.
-        const tail = mapper.completed || parser.sawDone
+        const tail = mapper.completed
           ? mapper.finish()
           : mapper.fail(`${model}: upstream ended before the response completed`, "UNAVAILABLE");
         if (wantStream) for (const event of tail) bytes += write(res, formatSse(event));
@@ -1065,6 +1066,11 @@ export class GoogleAdapter {
       try { await reader.cancel(); } catch { /* already closed */ }
     }
 
+    if (controller.signal.aborted && !mapper.isFinished) {
+      const u = mapper.usage;
+      return { status: 0, bytes, note: "client closed", usage: { input: u.input_tokens, cached: u.cache_read_input_tokens, output: u.output_tokens },
+        ...(wantStream ? { messageId: mapper.messageId } : {}) };
+    }
     const failure = mapper.failure;
     const failedStatus = failureStatus(failure);
     const exhaustion = failure ? providerExhaustion(429, failure.message, retryAfterMs(Object.fromEntries(upstream.headers))) : undefined;

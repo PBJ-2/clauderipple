@@ -478,6 +478,7 @@ test("direct on then off: only our values leave, other keys stay, and everything
   assert.equal(on.ok, true);
   assert.equal(on.restartClaude, true);
   assert.equal(on.mode, "direct");
+  assert.equal(on.changed, undefined, "a switch that moved something does not say it moved nothing");
   const s = JSON.parse(fs.readFileSync(ctx.settings, "utf8"));
   // Claude's own model choice, the mod and unrelated keys stay; the routed slot goes with the proxy.
   assert.deepEqual(s, { ...ctx.settingsObj, env: { ANTHROPIC_MODEL: "claude-opus-5-5", CLAUDE_CODE_PLUGIN_DIRS: "/mod", KEEP: "1" } });
@@ -491,6 +492,8 @@ test("direct on then off: only our values leave, other keys stay, and everything
   // Twice is harmless and keeps what the first one saved.
   const again = directOn(ctx.home);
   assert.match(again.detail, /already/);
+  assert.equal(again.ok, true);
+  assert.equal(again.changed, false, "nothing moved, so no reopening of Claude is owed");
   assert.deepEqual(JSON.parse(fs.readFileSync(directStatePath(ctx.home), "utf8")).cli, saved.cli);
 
   const { ops, calls } = fakeSupervisor({});

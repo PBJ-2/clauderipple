@@ -51,7 +51,7 @@ async function withAdmin(
     restartState?: NonNullable<AdminDeps["restartState"]>;
     notePermissionMode?: NonNullable<AdminDeps["notePermissionMode"]>;
     instance?: NonNullable<AdminDeps["instance"]>;
-    runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string }>;
+    runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string; stdout?: string }>;
     chainProbe?: (opts: unknown) => Promise<{ ok: boolean; detail: string; ms: number }>;
     startCliDetached?: (args: string[], log: string) => void;
     claudeOAuthFetch?: (url: string, init: RequestInit) => Promise<Response>;
@@ -2640,6 +2640,37 @@ test("GET /api/requests?session= carries that session's live Antigravity agent s
   });
 });
 
+test("GET /api/requests?session= carries that session's agy worker turns by agent id, and no other query does (2026-12-17)", async () => {
+  await withAdmin(makeCfg(), async ({ home }) => {
+    const requests = new RequestLog(path.join(home, "logs", "requests.jsonl"));
+    const cfg = makeCfg({ admin: { port: 0 } });
+    const progress = new AgentProgress();
+    const turn = {};
+    progress.workerBegin("s-a", "agent-1", turn, () => ({ input: 10, cached: 990, output: 25 }));
+    progress.workerStep("s-a", "agent-1", turn, { line: "📖 Read a.ts", step: { kind: "read", target: "a.ts" } });
+    progress.workerTools("s-a", "agent-1", turn, 2);
+    progress.workerBegin("s-b", "agent-2", {});
+    const extra = await startAdmin({ config: () => cfg, configFile: path.join(home, "extra-config.json"), log: new Logger(null, 1_000_000, 1, false), stats: () => ({ inFlight: 0, messagesInFlight: 0, started: 0, completed: 0, failed: 0 }), health: () => 0, version: "test", requests,
+      agentProgress: (session) => progress.get(session), agentWorkers: (session) => progress.workers(session) });
+    try {
+      const body = async (query: string): Promise<{ live?: unknown; workers?: Record<string, Record<string, unknown>> }> => (await (await fetch(`${base()}:${extra.port}/api/requests?kind=messages&${query}`)).json()) as { live?: unknown; workers?: Record<string, Record<string, unknown>> };
+      const own = await body("session=s-a");
+      assert.deepEqual(Object.keys(own.workers ?? {}), ["agent-1"], "only this session's workers");
+      const worker = own.workers!["agent-1"]!;
+      assert.equal(worker.line, "📖 Read a.ts");
+      assert.deepEqual(worker.step, { kind: "read", target: "a.ts" });
+      assert.equal(worker.tools, 2);
+      assert.deepEqual(worker.usage, { input: 10, cached: 990, output: 25 });
+      assert.equal(typeof worker.turn, "string");
+      assert.equal(own.live, undefined, "a worker's step is never the band's line");
+      assert.equal((await body("n=60")).workers, undefined, "the log of every session carries none");
+      assert.equal((await body("session=s-c")).workers, undefined, "a session with no worker turn carries none");
+    } finally {
+      extra.close();
+    }
+  });
+});
+
 test("GET /api/requests/summary?from=&to= answers any period from hourly usage", async () => {
   await withAdmin(makeCfg(), async ({ home }) => {
     const records = new RequestLog(path.join(home, "logs", "requests.jsonl"));
@@ -5060,9 +5091,10 @@ test("a Claude login without an account pool reports the app login's limits, wha
 test("/api/direct reads the connection state and switches it through the CLI", async () => {
   const calls: string[][] = [];
   const doctor = `{"mode":"direct","desktop":{"proxy":"none"},"cli":{"proxy":"none"},"problems":[]}`;
+  const switched = JSON.stringify({ ok: true, mode: "direct", restartClaude: true, detail: "switched" });
   const runCli = async (args: string[]) => {
     calls.push(args);
-    return args[0] === "doctor" ? { ok: true, output: `a note first\n${doctor}` } : { ok: true, output: "switched" };
+    return args[0] === "doctor" ? { ok: true, output: `a note first\n${doctor}` } : { ok: true, output: switched };
   };
   await withAdmin(makeCfg(), async ({ port }) => {
     const read = await fetch(`${base()}:${port}/api/direct`);
@@ -5072,7 +5104,7 @@ test("/api/direct reads the connection state and switches it through the CLI", a
     for (const [direct, word] of [[true, "on"], [false, "off"]] as const) {
       const res = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct }) });
       assert.equal(res.status, 200, word);
-      assert.deepEqual(await res.json(), { ok: true, output: "switched" });
+      assert.deepEqual(await res.json(), { ok: true, output: switched });
       assert.deepEqual(calls.at(-1), ["direct", word, "--json"]);
     }
   }, { runCli });
@@ -5123,6 +5155,80 @@ test("/api/direct goes by the CLI's own verdict, since it exits 0 when it declin
     const done = await (await post()).json() as { ok: boolean; changed?: boolean };
     assert.deepEqual([done.ok, done.changed], [true, undefined]);
   }, { runCli });
+});
+
+test("a provider test goes through the outbound proxy only where that provider's turns do", async () => {
+  // A CONNECT proxy that only notes what it was asked for and refuses it.
+  const asked: string[] = [];
+  const proxy = http.createServer();
+  proxy.on("connect", (req, socket) => { asked.push(req.url ?? ""); socket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const saved = process.env.CLAUDERIPPLE_PROXY_FROM_ENV;
+  delete process.env.CLAUDERIPPLE_PROXY_FROM_ENV;
+  try {
+    await withAdmin(makeCfg({ upstreamProxy: `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}` }), async ({ port }) => {
+      const probe = async (body: object) => {
+        const res = await fetch(`${base()}:${port}/api/providers/probe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        assert.equal(res.status, 200);
+        return await res.json() as { ok: boolean };
+      };
+      // Live OpenAI-compatible and Google API-key turns call the global fetch, directly.
+      assert.equal((await probe({ type: "openai-compatible", url: "https://openai.invalid/v1", headers: { authorization: "Bearer k" } })).ok, false);
+      assert.equal((await probe({ type: "google", url: "https://google.invalid", apiKey: "k" })).ok, false);
+      assert.deepEqual(asked, [], "a direct provider's test does not use the proxy");
+      // Anthropic-compatible turns leave on the router's agents, through the proxy.
+      assert.equal((await probe({ type: "anthropic-compatible", url: "https://relay.invalid/anthropic", headers: { "x-api-key": "k" } })).ok, false);
+      assert.deepEqual(asked, ["relay.invalid:443"]);
+    });
+  } finally {
+    if (saved !== undefined) process.env.CLAUDERIPPLE_PROXY_FROM_ENV = saved;
+    proxy.closeAllConnections();
+    proxy.close();
+  }
+});
+
+test("/api/direct reads the CLI's verdict from stdout, and an unreadable one is never a success", async () => {
+  const answers: { ok: boolean; output: string; stdout?: string }[] = [];
+  const runCli = async () => answers.shift()!;
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const post = () => fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct: true }) });
+    // runCli appends stderr after stdout: a Node warning there once hid a refusal, which then read as done.
+    const refusal = JSON.stringify({ ok: false, mode: "ripple", restartClaude: true, detail: "left HTTPS_PROXY (not ClaudeRipple's)" });
+    const warning = "(node:4242) ExperimentalWarning: something\n(Use `node --trace-warnings ...` to show where the warning was created)";
+    answers.push({ ok: true, output: `${refusal}\n${warning}`, stdout: `${refusal}\n` });
+    const refused = await post();
+    assert.equal(refused.status, 409);
+    assert.match(((await refused.json()) as { error: string }).error, /left HTTPS_PROXY/);
+    // Without a separate stdout (a test seam, an older caller) the last verdict line still decides.
+    answers.push({ ok: true, output: `${refusal}\n${warning}` });
+    assert.equal((await post()).status, 409);
+    // No verdict at all: the switch may not have happened, so it is not reported as one.
+    answers.push({ ok: true, output: "switched", stdout: "switched" });
+    const unreadable = await post();
+    assert.equal(unreadable.status, 502);
+    assert.equal(((await unreadable.json()) as { ok: boolean }).ok, false);
+  }, { runCli });
+});
+
+test("/api/direct and /api/connection-probe never pass on a proxy's password", async () => {
+  const foreign = "http://corp:s3cret@proxy.corp:3128";
+  const runCli = async (args: string[]) => args[0] === "doctor"
+    ? { ok: true, output: JSON.stringify({ mode: "mixed", desktop: { proxy: "none" }, cli: { proxy: foreign }, problems: [] }) }
+    : { ok: true, output: JSON.stringify({ ok: false, mode: "ripple", restartClaude: true, detail: `left HTTPS_PROXY=${foreign} (not ClaudeRipple's)` }) };
+  const chainProbe = async () => ({ ok: false, detail: `router answered 502: Failed to establish tunnel to api.anthropic.com:443 via ${foreign}: HTTP/1.1 407`, ms: 3 });
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const state = await (await fetch(`${base()}:${port}/api/direct`)).text();
+    assert.match(state, /proxy\.corp:3128/);
+    assert.doesNotMatch(state, /s3cret/);
+    const refused = await fetch(`${base()}:${port}/api/direct`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ direct: true }) });
+    assert.equal(refused.status, 409);
+    const text = await refused.text();
+    assert.match(text, /left HTTPS_PROXY=http:\/\/proxy\.corp:3128/);
+    assert.doesNotMatch(text, /s3cret/);
+    const probe = await (await fetch(`${base()}:${port}/api/connection-probe`)).text();
+    assert.match(probe, /407/);
+    assert.doesNotMatch(probe, /s3cret/);
+  }, { runCli, chainProbe });
 });
 
 test("/api/connection-probe runs the chain probe once per window and reports the last model request apart from it", async () => {

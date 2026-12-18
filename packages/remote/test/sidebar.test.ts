@@ -6,7 +6,8 @@ import path from "node:path";
 import { APP_UNREAD_GRACE_MS, DesktopSidebar, PHONE_GROUP, UNGROUPED, windowsSidebarRoot } from "../src/sidebar.ts";
 import { SidebarStorage } from "../src/sidebar-storage.ts";
 import { sessionGroup, sidebarSections, sidebarState } from "../web/sidebar.ts";
-import type { Attention, SessionSummary } from "../src/protocol.ts";
+import { clientFeatures, clientSessions } from "../src/client-compat.ts";
+import { APP_VIEW, type Attention, type SessionSummary } from "../src/protocol.ts";
 
 const account = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", org = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
 const id = "cccccccc-cccc-cccc-cccc-cccccccccccc", other = "dddddddd-dddd-dddd-dddd-dddddddddddd";
@@ -149,6 +150,43 @@ test("hidden routines do not leak into No group; visible routines keep their own
   sections[2]!.shown = true; f.write("claude_desktop_config.json", f.config); f.advance();
   assert.equal(f.sidebar.read().groups[0]?.name, "sidebar:routines");
   assert.equal(f.sidebar.join([summary(other)], s => s)[0]?.group, "sidebar:routines");
+});
+
+test("scheduled completions stay out of review after reconnect and restart, not ordinary unread chats with the same title", t => {
+  const f = fixture(t);
+  const sections: Record<string, unknown>[] = f.config.preferences.epitaxyPrefs["dframe-code-sections"][`${account}/${org}`]!.sections;
+  sections.unshift({ id: "routines", kind: "routines", order: -1 });
+  f.write("claude_desktop_config.json", f.config);
+  f.session(id, 100, { title: "Daily report", scheduledTaskId: "job" });
+  f.session(other, 200, { title: "Daily report" });
+  fs.writeFileSync(path.join(f.storage, "000001.log"), wal({ state: { unreadIds: [`local_${id}`, `local_${other}`] } }));
+  const finished = { reason: "finished", at: 100 } as const;
+  for (const sidebar of [f.sidebar, new DesktopSidebar({ root: f.root })]) {
+    const [run, chat] = sidebar.join([{ ...summary(id), attention: finished }, summary(other)], v => v);
+    assert.ok(run && chat);
+    for (const flags of [[], ["appStateV1"], ["appStateV1", "activityV1", "liveThinkingV1", "queueSending"]]) {
+      const features = clientFeatures(flags);
+      const rows = clientSessions([run, chat], features);
+      assert.deepEqual(rows.map(sessionGroup), ["done", "review"]);
+      assert.deepEqual(rows.map(s => s.id), [id, other]);
+      assert.ok(!("scheduledRun" in rows[0]!));
+      assert.deepEqual([rows[0]!.unread, rows[0]!.attention], [false, null]);
+      const pinned: SessionSummary = { ...run, group: "sidebar:pinned", stateSource: "app", attention: null };
+      const projected: SessionSummary = clientSessions([{ ...run, [APP_VIEW]: pinned }], features)[0]!;
+      assert.equal(sessionGroup(projected), "done");
+      assert.equal(projected.group, flags.length ? "sidebar:pinned" : "sidebar:routines");
+      const bucket = (fields: Partial<SessionSummary>): ReturnType<typeof sessionGroup> => sessionGroup(clientSessions([{ ...run, ...fields }], features)[0]!);
+      assert.equal(bucket({ attention: { ...finished, marked: true } }), "review");
+      assert.equal(bucket({ attention: { reason: "question", at: 100 } }), "input");
+      assert.equal(bucket({ state: "waiting", pending: 1 }), "input");
+      assert.equal(bucket({ state: "error" }), "failed");
+      assert.equal(bucket({ state: "running" }), "working");
+      assert.equal(bucket({ background: true }), "working");
+      assert.equal(bucket({ state: "stopped", attention: null }), "done");
+    }
+    assert.deepEqual([run.unread, run.attention], [true, finished], "the host and push paths retain the actual dot");
+    assert.equal(sidebar.unreadActivity(id), 100);
+  }
 });
 
 test("SST internal sequence, Snappy literal blocks and WAL deletion select the latest key", t => {

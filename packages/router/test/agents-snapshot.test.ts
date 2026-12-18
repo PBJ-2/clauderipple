@@ -41,10 +41,14 @@ test("a second lookup on an unchanged folder and config lists nothing and stats 
   fs.rmSync(dir, { recursive: true });
 });
 
-test("a file added, a sync that writes, and a config change are all seen on the very next lookup", () => {
+/** A folder's mtime on Windows moves in steps of the system clock (about 16 ms): a change made inside the step of the last lookup would not move it. */
+const nextClockStep = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 50));
+
+test("a file added, a sync that writes, and a config change are all seen on the very next lookup", async () => {
   const dir = tmp();
   const cfg = cfgWith({ p: { type: "anthropic-compatible", url: "http://127.0.0.1:9", models: [{ id: "model-a" }] } });
   assert.equal(withAgentAliases(cfg, dir).aliases.late, undefined);
+  await nextClockStep();
   fs.writeFileSync(path.join(dir, "late.md"), agent("late", "late-model"));
   assert.equal(withAgentAliases(cfg, dir).aliases.late, "late-model", "a new file in the folder");
 
@@ -54,6 +58,7 @@ test("a file added, a sync that writes, and a config change are all seen on the 
   const edited = cfgWith({ p: { type: "anthropic-compatible", url: "http://127.0.0.1:9", models: [{ id: "model-a" }] } }, { aliases: { late: "explicit" } });
   assert.equal(withAgentAliases(edited, dir).aliases.late, "explicit", "an explicit alias still wins, whatever the snapshot");
 
+  await nextClockStep();
   fs.rmSync(path.join(dir, "late.md"));
   assert.equal(withAgentAliases(cfg, dir).aliases.late, undefined, "a removed file");
   fs.rmSync(dir, { recursive: true });

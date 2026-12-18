@@ -700,7 +700,7 @@ async function recovery(): Promise<void> {
     const r = sub === "on" ? directOn(homeDir()) : await directOff(recoveryDeps(), { force: flag("force") });
     out(r, () => {
       console.log(`${r.ok ? "✓" : "✗"} ${r.detail}`);
-      if (r.ok) console.log("\n! Your call: quit and reopen Claude Desktop yourself, and start new Claude Code sessions; both read this at start.\n  ClaudeRipple does not close, open or restart Claude Desktop or Claude Code for you.");
+      if (r.ok && r.changed !== false) console.log("\n! Your call: quit and reopen Claude Desktop yourself, and start new Claude Code sessions; both read this at start.\n  ClaudeRipple does not close, open or restart Claude Desktop or Claude Code for you.");
     });
     return;
   }

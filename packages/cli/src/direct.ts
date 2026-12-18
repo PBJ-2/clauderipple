@@ -157,7 +157,8 @@ export function directOn(home: string, desktopService: DesktopServiceDeps = {}):
   const after = currentAppProxy();
   const desktopLeft = after.egressProxyUrl === proxyUrl || (after.ours && appProxyOwner(after, home, proxyUrl) !== "other");
   const complete = mode === "direct" && settingsEnv().HTTPS_PROXY !== proxyUrl && !desktopLeft;
-  return { ok: complete, mode, restartClaude: true, detail: complete ? [detail, ...notes].join(" ") : "일부 프록시 설정이 남아 직접 연결로 전환하지 못했습니다. 저장된 복구 정보와 클라이언트 설정을 확인해 주세요." };
+  // A repeated `direct on` moved nothing: say so, as `direct off` does, so nobody is asked to reopen Claude for it.
+  return { ok: complete, mode, restartClaude: true, detail: complete ? [detail, ...notes].join(" ") : "일부 프록시 설정이 남아 직접 연결로 전환하지 못했습니다. 저장된 복구 정보와 클라이언트 설정을 확인해 주세요.", ...(complete && !changed ? { changed: false as const } : {}) };
 }
 
 export async function directOff(deps: RecoveryDeps, opts: { force?: boolean } = {}): Promise<DirectResult> {
