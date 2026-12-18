@@ -537,7 +537,7 @@ interface DesktopStream {
    * A thinking block streams as `thinking` events (an agy turn's progress arrives as unsigned thinking,
    * and a phone watching would see nothing for minutes otherwise); its transcript line takes its key too. */
   message: string | null;
-  blocks: Map<number, { kind: "text" | "thinking"; key: string; text: string; sent: number; uuid?: string }>;
+  blocks: Map<number, { kind: "text" | "thinking"; key: string; text: string; sent: number; uuid?: string; /** The row key its words actually went out under: the mod's when the mod published the block first (MessageKeys.fromRC). */ published?: string }>;
   /** Assistant lines Remote Control has announced (uuid → message id) that the tail has not written yet.
    * A message's words go out only after the earlier messages' lines, or they would stand above them. */
   awaiting: Map<string, string>;
@@ -5171,7 +5171,10 @@ export class Sessions {
         // What the last message could not send yet comes with its transcript line instead.
         this.flushDesktopStream(id);
         for (const [, block] of abandoned) {
-          try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text: "", ...(!stream.legacyProgress && { desktopLive: true as const }) } : { kind: "assistant", msg: block.key, model: "", text: "", tools: [] }); }
+          // The row the words stand in: the mod's, when it published first and Remote Control joined its row.
+          const row = block.published ?? block.key;
+          this.desktop?.keysFor(this.records.get(id)?.sdkSessionId ?? id).retire(block.key);
+          try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: row, block: 0, text: "", ...(!stream.legacyProgress && { desktopLive: true as const }) } : { kind: "assistant", msg: row, model: "", text: "", tools: [] }); }
           catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); }
         }
         stream.message = typeof message === "string" && message ? message : null;
@@ -5267,6 +5270,7 @@ export class Sessions {
       const joined = this.desktop?.keysFor(r.sdkSessionId ?? id).fromRC(index, block.kind, block.text, block.key);
       const msg = joined?.key ?? block.key, text = joined?.text ?? block.text.slice(block.sent);
       block.sent = block.text.length;
+      block.published = msg;
       if (!text) continue;
       // Runs from a timer: a failed write is logged, never thrown (the transcript still brings the words).
       try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg, block: 0, text, delta: true, ...(!stream.legacyProgress && { desktopLive: true as const }) } : { kind: "delta", msg, text }); }

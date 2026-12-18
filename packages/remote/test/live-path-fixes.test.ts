@@ -2,7 +2,10 @@
 // drain after a mod-completed turn, and the live-text keys and ordering of an answer.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { bridgeFixture, bridgeId, tick } from "./bridge-fixture.ts";
+import fs from "node:fs";
+import { approval, bridgeFixture, bridgeId, line, tick } from "./bridge-fixture.ts";
+import { reduce, timelineItems } from "../web/timeline.ts";
+import type { SessionEvent } from "../src/protocol.ts";
 import { ActivityStore } from "../src/activity-projection.ts";
 import type { ActivityPush } from "../src/desktop-observation.ts";
 
@@ -88,4 +91,46 @@ for (const rc of [true, false]) test(`H4: after a mod-completed turn releases me
   report("idle", { status: { turnId: "next", phase: "idle", startedAt: f.now(), phaseAt: f.now() } });
   await tick(); await tick();
   assert.deepEqual(f.sessions.modInbox.pending(bridgeId).map(offer => offer.itemId), ["q2"]);
+});
+
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const stream = (event: Record<string, unknown>, parent: string | null = null) => ({ type: "stream_event", uuid: `s-${Math.random()}`, session_id: bridgeId, parent_tool_use_id: parent, event });
+const start = (id: string, model = "claude-opus-5-5") => stream({ type: "message_start", message: { id, model } });
+const textBlock = (index: number) => stream({ type: "content_block_start", index, content_block: { type: "text", text: "" } });
+const words = (index: number, text: string) => stream({ type: "content_block_delta", index, delta: { type: "text_delta", text } });
+const durable = (uuid: string, id: string, content: unknown[]) => ({ type: "assistant", uuid, session_id: bridgeId, parent_tool_use_id: null, message: { id, model: "claude-opus-5-5", content } });
+const transcript = (uuid: string, id: string, block: Record<string, unknown>) => line({ type: "assistant", uuid, sessionId: bridgeId, message: { id, model: "claude-opus-5-5", role: "assistant", content: [block] } });
+const shownText = (events: SessionEvent[]) => timelineItems(reduce(events)).flatMap(item => item.type === "assistant" && typeof item.text === "string" && item.text.trim() ? [item.text] : []);
+
+async function opened(t: import("node:test").TestContext) {
+  const appended: SessionEvent[] = [];
+  const f = bridgeFixture(t, { onEvent: (_id, event) => { if (event) appended.push(event); } });
+  f.sessions.log(bridgeId);
+  f.sessions.watchAttached(new Set([bridgeId]));
+  await tick(); await tick();
+  return { f, appended };
+}
+
+test("M6: words of a failed request that the mod published first leave no row above the retry's answer", async t => {
+  const { f, appended } = await opened(t);
+  const report = reporter(f);
+  // An earlier message shows Remote Control names lines in this session.
+  f.emitEphemeral(start("msg_0"));
+  f.emit(durable("tool-line", "msg_0", [{ type: "tool_use", id: "toolu_a", name: "Bash", input: {} }]));
+  fs.appendFileSync(f.file, transcript("tool-line", "msg_0", { type: "tool_use", id: "toolu_a", name: "Bash", input: {} }));
+  await f.sessions.pollDesktop();
+  report("requesting");
+  // The mod publishes the answer's words first; Remote Control then streams the same block and joins the mod's row.
+  report("responding", { live: [{ turnId: "turn", step: 0, index: 0, offset: 0, text: "끊긴", kind: "text", startedAt: f.now() }] });
+  f.emitEphemeral(start("msg_1"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "끊긴 답"));
+  await wait(80);
+  assert.deepEqual(shownText(appended), ["끊긴 답"]);
+  // The request failed: no line for msg_1, and the retry streams as a new message.
+  f.emitEphemeral(start("msg_2"));
+  f.emitEphemeral(textBlock(0));
+  f.emitEphemeral(words(0, "다시 쓴 답"));
+  await wait(80);
+  assert.deepEqual(shownText(appended), ["다시 쓴 답"], "the abandoned words are gone, the retry's words stay");
 });

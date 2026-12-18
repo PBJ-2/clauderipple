@@ -427,6 +427,12 @@ export class MessageKeys {
     return { key: block.key, text: added };
   }
 
+  /** The request behind RC block `key` was given up: nothing may join its row again, so a later mod fragment or line
+   * of that block cannot revive the words the abandonment just emptied. */
+  retire(key: string): void {
+    for (const block of this.live.values()) if (block.rcKey === key) block.done = true;
+  }
+
   final(message: string, uuid: string, kind: string, text: string, at: number | null): void {
     if (!text) return;
     const prefix = text.slice(0, 256);
