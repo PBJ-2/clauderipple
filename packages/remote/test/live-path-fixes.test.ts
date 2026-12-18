@@ -265,3 +265,28 @@ for (const rc of [true, false]) for (const sameMillisecond of [false, true]) tes
   await tick(); await tick();
   assert.deepEqual(f.sessions.modInbox.pending(bridgeId).map(offer => offer.itemId), ["q2"]);
 });
+
+test("R2 M7: a missing earlier line's timeout expires only the lines that are overdue, not the ones announced since", async t => {
+  const { f, appended } = await opened(t);
+  const t0 = f.now();
+  await toolStep(f);
+  const report = reporter(f);
+  report("requesting");
+  report("responding", { live: [{ turnId: "turn", step: 1, index: 0, offset: 0, text: "답변", kind: "text", startedAt: f.now() }] });
+  assert.deepEqual(kinds(appended), [], "held behind the first line");
+  // A later step announces its own line, 2 s on; the first line never came.
+  f.setNow(t0 + 2_000);
+  f.emitEphemeral(start("msg_2"));
+  f.emitEphemeral(stream({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_b", name: "Bash", input: {} } }));
+  f.emit(durable("tool-line-2", "msg_2", [{ type: "tool_use", id: "toolu_b", name: "Bash", input: { command: "pwd" } }]));
+  f.emitEphemeral(stream({ type: "content_block_stop", index: 0 }));
+  f.emitEphemeral(stream({ type: "message_stop" }));
+  await wait(80);
+  // The first line is overdue now (3 s), the second is not (1 s): the words still wait for the second.
+  f.setNow(t0 + 3_000);
+  await wait(250);
+  assert.deepEqual(kinds(appended), [], "the line announced a second ago is still awaited");
+  fs.appendFileSync(f.file, transcript("tool-line-2", "msg_2", { type: "tool_use", id: "toolu_b", name: "Bash", input: { command: "pwd" } }));
+  await wait(250);
+  assert.deepEqual(kinds(appended), ["tool:toolu_b", "delta:답변"], "the second line, then the words");
+});

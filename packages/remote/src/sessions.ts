@@ -541,6 +541,9 @@ interface DesktopStream {
   /** Assistant lines Remote Control has announced (uuid → message id) that the tail has not written yet.
    * A message's words go out only after the earlier messages' lines, or they would stand above them. */
   awaiting: Map<string, string>;
+  /** When each awaited line was announced (uuid → host clock), so a wait that ran out drops the lines that are overdue
+   * and no others (STREAM_ORDER_WAIT_MS counts from a line's own announcement). */
+  announced: Map<string, number>;
   /** Keys whose transcript line is in the log: no delta may follow it, or the words would show twice. */
   written: Set<string>;
   timer: ReturnType<typeof setTimeout> | null;
@@ -1685,9 +1688,9 @@ export class Sessions {
     }, data => log.image(data), (src, hash) => {
       const seen = log.lineSeen(src, hash);
       // A line the log already holds never reaches the callback above, so its echo is retired here.
-      if (seen) { this.bridgeEchoes.delete(src); stream?.awaiting.delete(src); }
+      if (seen) { this.bridgeEchoes.delete(src); stream?.awaiting.delete(src); stream?.announced.delete(src); }
       return seen;
-    }, src => stream?.awaiting.delete(src));
+    }, src => { stream?.awaiting.delete(src); stream?.announced.delete(src); });
     if (r.transcriptOffset !== before) {
       this.saveCursor(r);
       if (r.desktopBridge) {
@@ -2124,6 +2127,20 @@ export class Sessions {
     return [...stream.awaiting.values()].some(message => message !== stream.message || stream.ended);
   }
 
+  /** Drops the awaited lines of earlier messages that have waited out STREAM_ORDER_WAIT_MS since their own announcement,
+   * and says whether any earlier line is still awaited (one announced since keeps its full wait). `ended`: a message
+   * that ended leaves its own lines behind words that come after it too (streamBarrier). */
+  private expireOverdueLines(stream: DesktopStream, ended: boolean): boolean {
+    const now = this.now();
+    let waiting = false;
+    for (const [uuid, message] of [...stream.awaiting]) {
+      if (message === stream.message && !(ended && stream.ended)) continue;
+      if (now - (stream.announced.get(uuid) ?? now) >= STREAM_ORDER_WAIT_MS) { stream.awaiting.delete(uuid); stream.announced.delete(uuid); }
+      else waiting = true;
+    }
+    return waiting;
+  }
+
   /** The mod's fragment into the log under its row key; false when the write failed (the transcript still brings the words). */
   private publishLive(id: string, session: string, producer: string, block: LiveFragment, stream: DesktopStream | undefined): boolean {
     const delta = this.desktop?.keysFor(session).fragment(block, producer, stream?.blocks.get(block.index));
@@ -2151,11 +2168,9 @@ export class Sessions {
     if (!force && this.streamBarrier(stream) && !this.shuttingDown) {
       if (r) { try { this.tailBridge(r); } catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${id}: ${String(error)}`); } }
       if (this.streamBarrier(stream)) {
-        const now = this.now();
-        stream.modHeldSince ??= now;
-        if (now - stream.modHeldSince < STREAM_ORDER_WAIT_MS) { this.holdModLive(id); return; }
-        // The lines did not come: let the words go rather than hold them for good.
-        stream.awaiting.clear();
+        stream.modHeldSince ??= this.now();
+        // The lines that did not come in time are given up, and only they: a line announced since keeps its own wait.
+        if (this.expireOverdueLines(stream, true)) { this.holdModLive(id); return; }
       }
     }
     stream.modHeldSince = null;
@@ -5243,7 +5258,7 @@ export class Sessions {
   private desktopStream(id: string): DesktopStream {
     let stream = this.desktopStreams.get(id);
     if (!stream) {
-      stream = { message: null, blocks: new Map(), awaiting: new Map(), written: new Set(), timer: null, heldSince: null, lines: false, legacyProgress: false, ended: false, modHeld: [], modTimer: null, modHeldSince: null };
+      stream = { message: null, blocks: new Map(), awaiting: new Map(), announced: new Map(), written: new Set(), timer: null, heldSince: null, lines: false, legacyProgress: false, ended: false, modHeld: [], modTimer: null, modHeldSince: null };
       this.desktopStreams.set(id, stream);
     }
     return stream;
@@ -5335,8 +5350,9 @@ export class Sessions {
     const stream = this.desktopStream(id);
     stream.lines = true;
     if (!this.log(id).hasLine(uuid)) {
+      if (!stream.awaiting.has(uuid)) stream.announced.set(uuid, this.now());
       stream.awaiting.set(uuid, message.id);
-      if (stream.awaiting.size > 256) stream.awaiting.delete(stream.awaiting.keys().next().value!);
+      if (stream.awaiting.size > 256) { const oldest = stream.awaiting.keys().next().value!; stream.awaiting.delete(oldest); stream.announced.delete(oldest); }
     }
     const content = Array.isArray(message.content) ? message.content : [];
     // A line holds one block: the first streamed block of its kind that no line has claimed is its own.
@@ -5365,14 +5381,12 @@ export class Sessions {
     if (earlier()) {
       try { this.tailBridge(r); } catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${id}: ${String(error)}`); }
       if (earlier()) {
-        const now = this.now();
-        stream.heldSince ??= now;
-        if (now - stream.heldSince < STREAM_ORDER_WAIT_MS) {
+        stream.heldSince ??= this.now();
+        // The lines that did not come in time are given up, and only they: a line announced since keeps its own wait.
+        if (this.expireOverdueLines(stream, false)) {
           stream.timer = setTimeout(() => { stream.timer = null; this.flushDesktopStream(id); }, 120);
           return;
         }
-        // The lines did not come: let the words go rather than hold them for good.
-        for (const [uuid, message] of stream.awaiting) if (message !== stream.message) stream.awaiting.delete(uuid);
       }
     }
     stream.heldSince = null;
