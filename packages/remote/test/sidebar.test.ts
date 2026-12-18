@@ -379,3 +379,29 @@ test("a record the Claude app is starting is listed before its row only until th
   assert.equal(awaitsAppRow({ starting: true, named: true, createdAt: 0 }, APP_ROW_WAIT_MS), false, "named and no row since: the app session is gone");
   assert.equal(awaitsAppRow({ starting: false, named: false, createdAt: 0 }, 0), false);
 });
+
+test("a row the list filters would hide still shows while it works or holds an approval or a question", t => {
+  const f = fixture(t);
+  withRoutines(f);
+  const [olderRun, newerRun, idleOlder, oldWorking, oldIdle, sideWaiting, tombWaiting] = [uuid(41), uuid(42), uuid(43), uuid(44), uuid(45), uuid(46), uuid(47)];
+  f.session(olderRun, 500, { scheduledTaskId: "task-a", createdAt: 10 });
+  f.session(newerRun, 400, { scheduledTaskId: "task-a", createdAt: 20 });
+  f.session(idleOlder, 300, { scheduledTaskId: "task-a", createdAt: 5 });
+  f.session(oldWorking, 1, {}); f.session(oldIdle, 1, {});
+  f.session(sideWaiting, 1, { spawnedFrom: { sessionId: `local_${id}`, sideSession: true, userFork: true, btw: true } });
+  f.session(tombWaiting, 1, {});
+  fs.writeFileSync(path.join(f.dir, `deleted_${tombWaiting}`), "1");
+  f.write(`claude-code-sessions/${account}/${org}/scheduled-tasks.json`, { scheduledTasks: [{ id: "task-a", displayName: "매일 점검" }] });
+  fs.writeFileSync(path.join(f.storage, "000002.log"), storeLog("dframe-store", { state: { codeActivityDays: 7 } }, 2n));
+  const sidebar = new DesktopSidebar({ root: f.root, now: () => 10 * 86_400_000 });
+  const waiting = (cli: string): SessionSummary => ({ ...summary(cli), state: "waiting", pending: 1 });
+  const asking = (cli: string): SessionSummary => ({ ...summary(cli), attention: { reason: "question", at: 1 } });
+  const running = (cli: string): SessionSummary => ({ ...summary(cli), state: "running" });
+  const listed = sidebar.join([waiting(olderRun), summary(newerRun), asking(idleOlder), running(oldWorking), summary(oldIdle), waiting(sideWaiting), waiting(tombWaiting)], v => v);
+  assert.deepEqual(listed.map(s => s.id).sort(), [olderRun, newerRun, idleOlder, oldWorking].sort(),
+    "the older run with an approval, the one with a question and the old working row stay; the idle old row, the side chat and the tombstone do not");
+  const group = (cli: string) => listed.find(s => s.id === cli)?.group;
+  assert.equal(group(olderRun), "sidebar:routines", "a run is filed in the Routines section");
+  assert.equal(group(idleOlder), "sidebar:routines");
+  assert.equal(group(oldWorking), UNGROUPED, "a row the age filter hid is filed in the plain sessions section");
+});

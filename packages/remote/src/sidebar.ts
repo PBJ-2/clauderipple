@@ -104,6 +104,10 @@ function inUse(s: SessionSummary, now: number): boolean {
     s.attention?.reason === "permission" || now - Math.max(s.updatedAt, s.createdAt) < HOST_ONLY_LISTED_MS;
 }
 
+/** A session that works now or waits on the person: a turn starting or running, an approval, or a question. */
+const engaged = (s: SessionSummary): boolean => s.state === "running" || s.state === "starting" || s.state === "waiting" || s.pending > 0 ||
+  s.attention?.reason === "permission" || s.attention?.reason === "question";
+
 /** Whether the engine or the host says a permission request is open: a registry or bridge state of waiting, an approval the host holds. */
 const approvalOpen = (s: Pick<SessionSummary, "state" | "pending" | "attention">): boolean => s.state === "waiting" || s.pending > 0 || s.attention?.reason === "permission";
 
@@ -359,7 +363,12 @@ export class DesktopSidebar {
       // After a /clear in the Code tab and before the next turn, the app's row names no CLI id: the record that follows
       // the app session keeps its row (the person sees the session, never zero rows), while a bare transcript of the
       // conversation it left is not listed as the session (c8cf8856).
-      const row = sidebar.sessions.get(cliId(s.id)) ?? (standsFor(s.id) ? sidebar.cleared.get(cliId(s.id)) : undefined);
+      const found = sidebar.sessions.get(cliId(s.id)) ?? (standsFor(s.id) ? sidebar.cleared.get(cliId(s.id)) : undefined);
+      // A row the list rules fold away (an older scheduled run, a row past the activity filter) still shows while it
+      // works or asks the person for something: hiding it would leave an approval nobody can see (red team 2026-12-18).
+      // It is filed where it would stand without the rule. A side chat, a tombstone, an archived row stay out.
+      const kept = found?.hidden && !found.archived && (found.dropped === "routine_run" || found.dropped === "inactive") && engaged(s);
+      const row = kept ? { ...found, hidden: false, group: found.dropped === "routine_run" ? "sidebar:routines" : UNGROUPED } : found;
       if (row?.hidden) return [];
       // The host keeps one record per CLI session id; an app session that has moved on from one
       // (2026-10-13: 클로드리플 and 클로드리플2 each listed twice, the old half stuck at "42 min").
