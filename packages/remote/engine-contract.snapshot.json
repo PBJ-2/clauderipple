@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "engineVersion": "2.1.345",
- "fullHash": "081d9b501f8b3b0e811e2c832045c8eeedd41d94d1cc87f17992c573adac6ef6",
+ "engineVersion": "2.1.352",
+ "fullHash": "61cf6f6270b97cbc45a89b9f07f7c669c37f0215924029bebbd1ecae53a7869e",
  "consumes": {
   "calls": [
    "agent.list",
@@ -17,6 +17,7 @@
    "env.get",
    "fs.exists",
    "fs.read",
+   "fs.stat",
    "fs.write",
    "http.fetch",
    "mcp.call",
@@ -28,6 +29,7 @@
    "prompt.submit",
    "session.cwd",
    "session.id",
+   "session.info",
    "session.messages",
    "session.model",
    "session.root",
@@ -191,6 +193,12 @@
     "()#f914c27264": "(string, FsReadTextOptions) => Promise<string>"
    }
   },
+  "$.fs.stat": {
+   "role": "both",
+   "members": {
+    "()": "(string, FsStatOptions?) => Promise<FsStat>"
+   }
+  },
   "$.fs.write": {
    "role": "both",
    "members": {
@@ -257,6 +265,12 @@
    "role": "both",
    "members": {
     "()": "() => Promise<string>"
+   }
+  },
+  "$.session.info": {
+   "role": "both",
+   "members": {
+    "()": "() => Promise<SessionInfo>"
    }
   },
   "$.session.messages": {
@@ -924,6 +938,23 @@
     "as": "?: \"text\"",
     "length": "?: number",
     "offset": "?: number"
+   }
+  },
+  "FsStat": {
+   "role": "in",
+   "members": {
+    "isLink": ": false | true",
+    "kind": ": \"dir\" | \"file\" | \"other\"",
+    "mtimeMs": ": number",
+    "realPath": "?: string",
+    "size": ": number",
+    "version": "?: number"
+   }
+  },
+  "FsStatOptions": {
+   "role": "out",
+   "members": {
+    "resolve": ": false | true"
    }
   },
   "HttpInit": {
@@ -1758,6 +1789,22 @@
     "sessionId": ": string"
    }
   },
+  "SessionInfo": {
+   "role": "in",
+   "members": {
+    "agentType": "?: string",
+    "configRoot": "?: string",
+    "dataRules": "?: \"hipaa\" | \"zdr\" | string & {  }[]",
+    "isHosted": "?: false | true",
+    "isScreenReader": "?: false | true",
+    "isWorkspaceRemote": "?: false | true",
+    "platform": "?: \"linux\" | \"macos\" | \"unknown\" | \"windows\" | \"wsl\"",
+    "promptId": "?: string",
+    "scratchpadDir": "?: string",
+    "state": "?: SessionState",
+    "transcriptPath": ": string"
+   }
+  },
   "SessionLoadInput": {
    "role": "in",
    "members": {
@@ -1923,6 +1970,13 @@
    "role": "out",
    "members": {
     "cwd": ": string"
+   }
+  },
+  "SessionState": {
+   "role": "in",
+   "members": {
+    "status": ": \"busy\" | \"idle\" | \"waiting\"",
+    "waitingFor": "?: \"dialog open\" | \"goal proposal\" | \"input needed\" | \"permission prompt\" | \"sandbox request\" | \"worker request\""
    }
   },
   "SessionStopInput": {
@@ -2869,14 +2923,14 @@
     "role": "out",
     "members": {
      "doc": "Get detailed metadata for a single CCD session by ID, or for this session with \"self\". Returns the same fields as a list_sessions entry, `live` and `pid` apart (including the sidebar `group` and `pinned`, which the ccd_sidebar tools change when available, `link`, `remoteControlActive` an…#6905eb96",
-     "doc:session_id": "The sessionId to look up (from list_sessions / search_session_transcripts), or the literal string \"self\" for this session.",
+     "doc:session_id": "The sessionId to look up (from list_sessions / search_session_transcripts), or the literal string \"self\" for this session. Also takes the claude.ai id or link of a Remote Control session and answers with its sessionId, which the other tools need.",
      "session_id": ": string"
     }
    },
    "mcp__ccd_session_mgmt__list_sessions": {
     "role": "out",
     "members": {
-     "doc": "List the user's other CCD sessions (active and optionally archived). Returns a JSON array, most recent first, without this session. Use it for \"what other sessions do I have\" or \"which need me\" (`state`), to find a session by title/branch/PR/sidebar section, or — after a PR you opened ha…#89810282",
+     "doc": "List the user's other CCD sessions (active and optionally archived). Titles change unseen, so always call it again each time the user names a session. Returns a JSON array, most recent first, without this session. Use it for \"what other sessions do I have\" or \"which need me\" (`state`), t…#5d9462f9",
      "doc:group": "Only sessions in this custom sidebar group, which the sidebar calls a section (id or exact name).",
      "doc:include_archived": "Include sessions already archived. Default false. A stopped session is listed either way: `live` is true while the app holds its Claude Code process (`pid`), idle or working, even if an SSH link to it is down.",
      "doc:limit": "Max sessions to return (most recent first). Default 20. In a row, `state` follows the mark on its sidebar row: \"needs_input\" (an approval or a question waits for the user, in it or its side chat, even while `isRunning`), \"failed\", \"working\" (background work too), \"unread\" (finished, not …#7436bc57",
