@@ -1691,9 +1691,11 @@ export class DesktopSessions {
       try {
         this.stepImport(job.run, Infinity);
         this.completeJob(id, job);
-      } catch { this.drop(id); }
+      } catch { this.replace(id); }
     }
-    return this.adopt(id, dir, now) ?? this.importWithCursor(id, dir, now, true).log;
+    const log = this.adopt(id, dir, now) ?? this.importWithCursor(id, dir, now, true).log;
+    this.restore(id, log);
+    return log;
   }
 
   /** One transcript line's events into `log`, a person's message under the id the phone sent it with. */
@@ -1793,11 +1795,10 @@ export class DesktopSessions {
   private stepImport(run: ImportRun, budgetMs: number): boolean {
     const { id, source, log, state, clock, keys } = run;
     const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
-    const image = this.convertedImage(log);
-    return run.scanner.step(line => {
+        return run.scanner.step(line => {
       // The whole conversation is rebuilt here, and a bridge reconnect may already have copied an
       // old block into it: convert each uuid once, as the live tail does (#126).
-      const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, image, { state, resolve, keys }, (src, hash) => log.lineSeen(src, hash));
+      const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys }, (src, hash) => log.lineSeen(src, hash));
       clock.at = parsed.at ?? clock.at;
       for (const body of parsed.bodies) this.appendConverted(id, log, body);
     }, budgetMs);
@@ -1857,11 +1858,10 @@ export class DesktopSessions {
     if (!cursor || !source || stat.ino !== cursor.ino || stat.size < cursor.offset || edgeBytes(fd, cursor.offset) !== cursor.edge) return false;
     const { log, cursor: { state, clock } } = cached as Imported & { cursor: ImportCursor };
     const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
-    const image = this.convertedImage(log);
-    try {
+        try {
       clock.importing = true;
       cursor.offset = scanLines(fd, stat.size, line => {
-        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, image, { state, resolve, keys: cursor.keys ?? this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
+        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys: cursor.keys ?? this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
         clock.at = parsed.at ?? clock.at;
         for (const body of parsed.bodies) this.appendConverted(id, log, body);
       }, cursor.offset);
@@ -2001,6 +2001,7 @@ export class DesktopSessions {
     for (const id of this.tailDeliveries.keys()) if (!next.has(id)) this.tailDeliveries.delete(id);
     for (const id of this.agentMaps.keys()) if (!next.has(id)) this.agentMaps.delete(id);
     for (const id of [...this.imported.keys()]) if (!next.has(id)) this.drop(id);
+    for (const id of [...this.salvaged.keys()]) if (!next.has(id)) this.discardSalvage(id);
     for (const [key, cached] of this.subImports) if (!next.has(key.slice(0, key.indexOf("::")))) { this.dispose(cached); this.subImports.delete(key); }
   }
 
@@ -2062,7 +2063,7 @@ export class DesktopSessions {
     try {
       const stat = fs.fstatSync(fd);
       // A preview whose background import gave up is rebuilt, with another try at the whole.
-      if (this.imported.get(id)?.preview?.cancelled) this.drop(id);
+      if (this.imported.get(id)?.preview?.cancelled) this.replace(id);
       const cached = this.imported.get(id);
       if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs && this.childrenUnchanged(id, cached.children)) {
         // A delivered message's sender record may have been written since: its row is updated in the same log.
@@ -2072,13 +2073,13 @@ export class DesktopSessions {
       // A transcript that only grew is read from where the last pass stopped (same log, same epoch);
       // one that was replaced, shortened or rewritten is rebuilt, with a new epoch.
       if (cached && this.extendSnapshot(id, cached, fd, stat)) return cached.log;
-      if (cached) this.drop(id);
+      if (cached) this.replace(id);
       this.temp ??= fs.mkdtempSync(path.join(os.tmpdir(), "ripple-desktop-"));
       // A big transcript: its end now, the whole of it in the background (see SYNC_IMPORT_MAX).
       if (stat.size > SYNC_IMPORT_MAX) return this.preview(id, fd, stat).log;
       const dir = fs.mkdtempSync(path.join(this.temp, "snapshot-"));
       const { log, cursor } = this.importWithCursor(id, dir, this.opts.now ?? Date.now, false);
-      this.imported.set(id, { size: stat.size, mtime: stat.mtimeMs, log, dir, cursor, children: new Map([...cursor.state].map(([toolUseId, child]) => [toolUseId, { ...child }])) });
+      this.install(id, { size: stat.size, mtime: stat.mtimeMs, log, dir, cursor, children: new Map([...cursor.state].map(([toolUseId, child]) => [toolUseId, { ...child }])) });
       return log;
     } finally { fs.closeSync(fd); }
   }
@@ -2105,50 +2106,64 @@ export class DesktopSessions {
    * is then sent its tail (`opts.onImported`). The preview's conversion starts mid-conversation, so a result whose
    * call came before its start reads without it until then.
    */
-  /** The ids of the blobs a log's own conversion stored (a transcript's pictures and files), as opposed to the ones
-   * handed to it from outside (a phone's upload): the second kind is carried over when a preview is replaced. */
-  private converted = new WeakMap<EventLog, Set<string>>();
-  private convertedImage(log: EventLog): (data: string) => string {
-    let ids = this.converted.get(log);
-    if (!ids) { ids = new Set(); this.converted.set(log, ids); }
-    const known = ids;
-    return data => { const blob = log.image(data); known.add(blob); return blob; };
-  }
-
   /**
-   * What a preview holds that its replacement cannot rebuild: the blobs handed to it from outside, which a phone was
-   * given the ids of when they were acknowledged (red team 2026-12-18 H3). They move into the replacement's
-   * directory keeping their ids; a blob id is only a UUID, and the epoch bound into it matters to the minting, not to
-   * the reading.
+   * What a snapshot holds that its replacement cannot rebuild: the blobs a phone's upload was acknowledged with (their ids
+   * were handed out) and the answer still being written. Both are kept per session, outside any one snapshot, from the
+   * moment a snapshot is replaced until the replacement has taken them: a preview replaced by the whole log, a failed
+   * background import dropped and started again, a rewritten transcript rebuilt (red team round 2 R2-H3). A blob keeps its
+   * id: a blob id is only a UUID, and the epoch bound into it matters to the minting, not to the reading. A blob the
+   * conversion stored under the same id counts too, if the phone was acknowledged with it (round 2 H3).
    */
-  private carryBlobs(from: Imported, to: Imported): void {
-    const made = this.converted.get(from.log);
-    const source = path.join(from.dir, "blobs"), target = path.join(to.dir, "blobs");
-    let names: string[];
-    try { names = fs.readdirSync(source); } catch { return; }
-    for (const name of names) {
-      const blob = name.slice(0, -".txt".length);
-      // A picture the transcript holds too has the id the conversion gave it: an upload of the same bytes is the same id,
-      // so what was acknowledged to a phone is told apart by the log's record of its uploads, not by who stored it (H3).
-      if (!name.endsWith(".txt") || !UUID.test(blob) || made?.has(blob) && !from.log.uploadedBlobs().has(blob)) continue;
+  private salvaged = new Map<string, { dir: string; blobs: string[]; live: EventBody[] }>();
+
+  private salvage(id: string, from: Imported): void {
+    const held = this.salvaged.get(id) ?? { dir: "", blobs: [], live: [] };
+    try { held.live.push(...from.log.unfinishedLive()); }
+    catch (error) { this.opts.log?.(`[import] the live answer could not be kept: ${error instanceof Error ? error.message : String(error)}`); }
+    for (const blob of from.log.uploadedBlobs()) {
+      if (!UUID.test(blob) || held.blobs.includes(blob)) continue;
       try {
-        fs.mkdirSync(target, { recursive: true });
-        try { fs.renameSync(path.join(source, name), path.join(target, name)); }
-        catch { fs.copyFileSync(path.join(source, name), path.join(target, name)); }
-        to.log.markUploaded(blob);
-      } catch (error) { this.opts.log?.(`[import] a photo uploaded to the preview could not be kept: ${error instanceof Error ? error.message : String(error)}`); }
+        held.dir ||= fs.mkdtempSync(path.join(this.temp ??= fs.mkdtempSync(path.join(os.tmpdir(), "ripple-desktop-")), "salvage-"));
+        const file = path.join(from.dir, "blobs", `${blob}.txt`);
+        try { fs.renameSync(file, path.join(held.dir, `${blob}.txt`)); } catch { fs.copyFileSync(file, path.join(held.dir, `${blob}.txt`)); }
+        held.blobs.push(blob);
+      } catch (error) { this.opts.log?.(`[import] a photo uploaded to the snapshot could not be kept: ${error instanceof Error ? error.message : String(error)}`); }
     }
+    if (held.blobs.length || held.live.length) this.salvaged.set(id, held);
   }
 
-  /**
-   * The unfinished live answer the preview was shown, whole, in the log that replaces it (red team 2026-12-18 M5). The
-   * session's MessageKeys went on remembering how many characters of each block were delivered, so the next fragment
-   * brings only its suffix: without its start in the new log a phone would read " world" for "Hello world". A block
-   * the whole log already finished is hidden by its final line, whatever is appended here.
-   */
-  private carryLive(from: Imported, to: Imported): void {
-    try { for (const body of from.log.unfinishedLive()) to.log.append(body); }
+  /** Gives what `salvage` kept to the log that replaces the snapshot, before anything is published under its epoch. */
+  private restore(id: string, to: EventLog): void {
+    const held = this.salvaged.get(id);
+    if (!held) return;
+    this.salvaged.delete(id);
+    for (const blob of held.blobs) {
+      try { to.putImage(blob, fs.readFileSync(path.join(held.dir, `${blob}.txt`), "utf8")); to.markUploaded(blob); }
+      catch (error) { this.opts.log?.(`[import] a photo uploaded to the snapshot could not be kept: ${error instanceof Error ? error.message : String(error)}`); }
+    }
+    if (held.dir) fs.rmSync(held.dir, { recursive: true, force: true });
+    // A block the whole log already finished is hidden by its final line, whatever is appended here.
+    try { for (const body of held.live) to.append(body); }
     catch (error) { this.opts.log?.(`[import] the live answer could not be carried over: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+
+  private discardSalvage(id: string): void {
+    const held = this.salvaged.get(id);
+    if (!held) return;
+    this.salvaged.delete(id);
+    if (held.dir) fs.rmSync(held.dir, { recursive: true, force: true });
+  }
+
+  /** `drop` for a snapshot that a new one takes the place of: what it held is kept for the new one. */
+  private replace(id: string): void {
+    const cached = this.imported.get(id);
+    if (cached) this.salvage(id, cached);
+    this.drop(id);
+  }
+
+  private install(id: string, cached: Imported): void {
+    this.restore(id, cached.log);
+    this.imported.set(id, cached);
   }
 
   private preview(id: string, fd: number, stat: fs.Stats): Imported {
@@ -2164,7 +2179,7 @@ export class DesktopSessions {
     finally { fs.closeSync(run.fd); }
     try { cached.preview = this.startJob(id); }
     catch (error) { this.dispose(cached); throw error; }
-    this.imported.set(id, cached);
+    this.install(id, cached);
     return cached;
   }
 
@@ -2224,10 +2239,10 @@ export class DesktopSessions {
         current = stat.size === full.size && stat.mtimeMs === full.mtime || this.extendSnapshot(id, full, fd, stat);
       } finally { fs.closeSync(fd); }
     } catch { current = false; }
-    if (current) { this.carryBlobs(preview, full); this.carryLive(preview, full); }
+    this.salvage(id, preview);
     this.dispose(preview);
     if (!current) { this.dispose(full); this.imported.delete(id); return true; }
-    this.imported.set(id, full);
+    this.install(id, full);
     return true;
   }
 

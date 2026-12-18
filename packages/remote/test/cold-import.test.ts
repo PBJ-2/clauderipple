@@ -317,6 +317,43 @@ test("an unfinished live answer written to the preview is whole in the log that 
   assert.equal(said, "Hello world");
 });
 
+test("R2-H3: an upload acknowledged by a preview survives the retry that replaces the failed preview", { timeout: 60_000 }, async t => {
+  // The finalization failed (L13), so the next read drops the preview and builds another: the acknowledged photo and the
+  // answer in progress went down with the first one, because only a successful finalization carried them.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cold-import-"));
+  const projects = path.join(root, "projects");
+  fs.mkdirSync(path.join(projects, "project"), { recursive: true });
+  transcript(path.join(projects, "project", `${id}.jsonl`), 12);
+  let calls = 0, broken = true;
+  const desktop = new DesktopSessions({ projects, summarize, excluded: () => new Set(), processes: () => "", log: () => {}, held: () => { if (++calls > 1 && broken) throw new Error("synthetic finalization failure"); return []; } });
+  t.after(() => { desktop.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const first = desktop.log(id);
+  const photo = Buffer.from("synthetic photo bytes").toString("base64");
+  const blob = upload(first, photo);
+  first.append({ kind: "delta", msg: "live-block", text: "Hello" });
+  await desktop.whenImported(id);
+  broken = false;
+  const second = desktop.log(id);
+  assert.notEqual(second, first);
+  assert.equal(second.blob(blob), photo, "the acknowledged id resolves in the replacement preview");
+  assert.equal(all(second).filter(event => event.kind === "delta" && event.msg === "live-block").map(event => (event as { text: string }).text).join(""), "Hello");
+  await desktop.whenImported(id);
+  const full = desktop.log(id);
+  assert.equal(full.blob(blob), photo, "and in the whole log after it");
+});
+
+test("R2-H3: an upload acknowledged before a rewrite of the transcript is kept by the log that rebuilds it", { timeout: 60_000 }, async t => {
+  const f = fixture(t, 12);
+  const first = f.desktop.log(id);
+  const photo = Buffer.from("synthetic photo bytes").toString("base64");
+  const blob = upload(first, photo);
+  // Rewritten, not grown: the snapshot cannot be extended and is rebuilt.
+  fs.writeFileSync(f.file, fs.readFileSync(f.file).subarray(2_000_000));
+  const second = f.desktop.log(id);
+  assert.notEqual(second, first);
+  assert.equal(second.blob(blob), photo);
+});
+
 test("H3: an upload of a picture the transcript already holds is carried, though the conversion made the same id", { timeout: 60_000 }, async t => {
   // Content addressing gives the upload and the conversion's copy of the same picture one id, and the carry skipped every id
   // the conversion made: the id the phone was given no longer resolved after the replacement.
