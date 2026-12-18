@@ -135,6 +135,8 @@ async function fixture(t: TestContext, extra: Partial<ServerOptions> = {}, deskt
   const fake = scriptedQuery();
   const peers: Peer[] = [];
   const diagnostics: string[] = [];
+  /** The timing lines (`[attach]`, `[ready]`), apart from the diagnostics most tests expect none of. */
+  const timings: string[] = [];
   let server: HostServer | undefined;
   let closing = false;
   const sessions = new Sessions({ dir, router, permissions, queryFn: queryFn ?? fake.queryFn, coalesceMs: 5, ...(desktopProjects ? { desktopProjects, desktopProcesses: desktopProcesses ?? (() => ""), ...(extra.now ? { now: extra.now } : {}) } : {}),
@@ -152,7 +154,7 @@ async function fixture(t: TestContext, extra: Partial<ServerOptions> = {}, deskt
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   server = new HostServer({ listen: "127.0.0.1", port: 0, token, webDir, sessions, router,
-    hostName: "test-host", version: "test-version", recentCli: async () => [], log: line => diagnostics.push(line), ...extra,
+    hostName: "test-host", version: "test-version", recentCli: async () => [], log: line => (/^\[(attach|ready)\] /.test(line) ? timings : diagnostics).push(line), ...extra,
   });
   await server.listen();
   const port = server.address().port;
@@ -174,7 +176,7 @@ async function fixture(t: TestContext, extra: Partial<ServerOptions> = {}, deskt
     await waitFor(() => sessions.list().find(session => session.id === id)?.state === "idle");
     return id;
   };
-  return { dir, cwd, sessions, fake, server, port, diagnostics, connect, auth, create };
+  return { dir, cwd, sessions, fake, server, port, diagnostics, timings, connect, auth, create };
 }
 
 test("idle refresh reservation refuses in-flight commands and blocks new turns and queued polling", async t => {
@@ -1987,6 +1989,7 @@ test("a phone opening a big Claude app transcript gets its end at once, then the
   assert.equal(first.tail?.hasOlder, true, "older history is still being read: the phone may page later");
   const newest = first.events.at(-1);
   assert.ok(newest?.kind === "assistant" && typeof newest.text === "string" && newest.text.startsWith(`${lines.length - 2} `));
+  assert.ok(f.timings.some(line => line.startsWith(`[attach] ${id} cold-preview `)), f.timings.join("\n"));
   // The whole import takes the preview's place: the phone is sent the tail of the whole log, a new epoch.
   const second = (await peer.take("events", msg => msg.epoch !== first.epoch)).msg;
   assert.equal(second.tail?.hasOlder, true);
@@ -1998,6 +2001,7 @@ test("a phone opening a big Claude app transcript gets its end at once, then the
   const other = await f.auth();
   other.send({ t: "attach", session: id });
   assert.equal((await other.take("events")).msg.epoch, second.epoch);
+  assert.ok(f.timings.some(line => line.startsWith(`[attach] ${id} warm `)), f.timings.join("\n"));
 });
 
 test("a reconnect that missed >=2 MiB is replayed exactly, so the phone keeps the rows it has", { timeout: TEST_TIMEOUT }, async t => {
@@ -2013,6 +2017,7 @@ test("a reconnect that missed >=2 MiB is replayed exactly, so the phone keeps th
   assert.ok(frames.length > 4, "more than the old 4-frame limit");
   assert.ok(frames.every(frame => frame.bytes <= FRAME_CAP && !Object.hasOwn(frame.msg, "tail")));
   assert.deepEqual(frames.flatMap(frame => frame.msg.events), expected.filter(event => event.seq > 1));
+  assert.ok(f.timings.some(line => line.startsWith(`[attach] ${id} warm `) && line.includes("resume from=1")), f.timings.join("\n"));
 });
 
 test("a reconnect gap over the replay bound gets the tail marked as a continuation of the phone's epoch, and history fills the gap", { timeout: TEST_TIMEOUT }, async t => {
@@ -2044,6 +2049,7 @@ test("a reconnect gap over the replay bound gets the tail marked as a continuati
     before = history.events[0]!.seq;
   }
   assert.deepEqual([...rows.values()].sort((a, b) => a.seq - b.seq), expected);
+  assert.ok(f.timings.some(line => line.includes("tail keepThrough=1")), f.timings.join("\n"));
 });
 
 test("sequential socket create retries ack the same session and start one query", { timeout: TEST_TIMEOUT }, async t => {

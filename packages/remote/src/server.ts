@@ -110,6 +110,8 @@ interface Client {
   authed: boolean;
   /** the phone's own id from hello: one push subscription per device */
   clientId: string;
+  /** when the socket (direct or relayed channel) opened, for the `[ready]` timing */
+  openedAt: number;
   /** last time this client said the app is visible; 0 once it said hidden */
   visibleAt: number;
   lastRx: number;
@@ -616,7 +618,14 @@ export class HostServer {
     // Starts the background restatement of a refusal recorded under older rules; returns at once. What it
     // finds is served in place by the log's reads, and reaches this phone as a live event when appended.
     this.opts.sessions.repairFiles(session);
+    const started = performance.now();
+    // Optional calls: a test double of Sessions may not have them.
+    const warm = this.opts.sessions.logWarm?.(session) ?? false;
     const log = this.opts.sessions.log(session);
+    const opened = performance.now() - started;
+    const kind = warm ? "warm" : this.opts.sessions.previewing?.(session) ? "cold-preview" : "cold";
+    const report = (how: string, events: number, bytes: number) =>
+      this.opts.log?.(`[attach] ${session} ${kind} ${Math.round(opened)}ms ${how} events=${events} bytes=${bytes} lastSeq=${log.lastSeq}`);
     c.attached.set(session, c.attached.get(session) ?? { epoch: log.epoch, seq: 0 });
     this.syncWatches();
     if (epoch === log.epoch && afterSeq !== undefined && afterSeq > 0 && afterSeq <= log.lastSeq) {
@@ -639,15 +648,19 @@ export class HostServer {
         if (!hasVisible) {
           c.attached.set(session, { epoch: log.epoch, seq: log.lastSeq });
           this.send(c, { t: "events", session, epoch: log.epoch, events: [], more: false });
+          report("current", 0, 0);
           return;
         }
         this.pump(c, session);
+        report(`resume from=${afterSeq}`, log.lastSeq - afterSeq, gap);
         return;
       }
-      this.sendTail(c, session, log, afterSeq);
+      const sent = this.sendTail(c, session, log, afterSeq);
+      report(`tail keepThrough=${afterSeq}`, sent.events, sent.bytes);
       return;
     }
-    this.sendTail(c, session, log);
+    const sent = this.sendTail(c, session, log);
+    report("tail", sent.events, sent.bytes);
   }
 
   private retryPump(c: Client, session: string): void {
@@ -689,15 +702,15 @@ export class HostServer {
 
   /**
    * The newest page. `keepThrough`: the phone resumed this epoch from that seq and the gap was too big to replay, so the
-   * tail says it continues the phone's copy (the phone merges rather than replaces).
+   * tail says it continues the phone's copy (the phone merges rather than replaces). Returns what was sent.
    */
-  private sendTail(c: Client, session: string, log: ReturnType<Sessions["log"]>, keepThrough?: number): void {
-    if (c.ws.readyState !== c.ws.OPEN || !c.attached.has(session)) return;
+  private sendTail(c: Client, session: string, log: ReturnType<Sessions["log"]>, keepThrough?: number): { events: number; bytes: number } {
+    if (c.ws.readyState !== c.ws.OPEN || !c.attached.has(session)) return { events: 0, bytes: 0 };
     if (c.ws.bufferedAmount >= HIGH_WATER) {
       // Later (from pump) without keepThrough: the cursor that phone sent may be stale by then; a plain tail is safe.
       c.pendingTail.add(session);
       this.retryPump(c, session);
-      return;
+      return { events: 0, bytes: 0 };
     }
     c.pendingTail.delete(session);
     const liveThinking = c.features.has("liveThinkingV1");
@@ -709,13 +722,14 @@ export class HostServer {
     const hasOlder = tail.hasOlder || !!this.opts.sessions.previewing?.(session);
     const msg: HostMsg = { t: "events", session, epoch: log.epoch, events: tail.events, more: false, tail: { hasOlder, ...(keepThrough !== undefined ? { keepThrough } : {}) } };
     this.send(c, msg);
+    return { events: tail.events.length, bytes: Buffer.byteLength(JSON.stringify(tail.events)) };
   }
 
   // ---- sockets --------------------------------------------------------------------------------
 
   /** A phone connected, directly or through the relay; it must say hello with the token within 10 s. */
   connected(ws: Peer): void {
-    const c: Client = { ws, authed: false, clientId: "", visibleAt: 0, lastRx: Date.now(), attached: new Map(), pumping: new Set(), pendingTail: new Set(), retries: new Map(), batches: new Map(), sessionsRetry: null, features: new Set() };
+    const c: Client = { ws, authed: false, clientId: "", openedAt: performance.now(), visibleAt: 0, lastRx: Date.now(), attached: new Map(), pumping: new Set(), pendingTail: new Set(), retries: new Map(), batches: new Map(), sessionsRetry: null, features: new Set() };
     this.clients.add(c);
     const helloTimer = setTimeout(() => { if (!c.authed) ws.close(4001, "hello"); }, 10_000);
     ws.on("message", (data) => {
@@ -793,7 +807,11 @@ export class HostServer {
         c.authed = true;
         c.clientId = clientId;
         c.features = clientFeatures(msg.features);
-        this.send(c, { t: "ready", host: this.hostInfo, sessions: this.listed(), groups: this.opts.sessions.groups() });
+        const hello = performance.now();
+        const sessions = this.listed();
+        this.send(c, { t: "ready", host: this.hostInfo, sessions, groups: this.opts.sessions.groups() });
+        const ready = performance.now();
+        this.opts.log?.(`[ready] ${clientId ? clientId.slice(0, 8) : "-"} hello->ready ${Math.round(ready - hello)}ms open->ready ${Math.round(ready - c.openedAt)}ms sessions=${sessions.length}`);
       } else {
         this.send(c, { t: "denied", reason: "token" });
         c.ws.close(4003, "denied");
