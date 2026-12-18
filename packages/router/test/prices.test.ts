@@ -270,3 +270,26 @@ test("the AA dataset a ModelScoreCatalog loads or refreshes is the one prices fo
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("Astra 6.3 uses published rates even without AA or with stale AA prices", () => {
+  for (const dataset of [null, aa([{ base: "gpt-6-3-astra", priceIn: 9, priceOut: 99 }])]) {
+    setAaPriceDataset(dataset);
+    for (const [size, served, input, cacheRead, output] of [
+      [272_000, "default", 8, 0.4, 40], [272_001, "default", 16, 0.8, 60],
+      [272_000, "priority", 16, 0.8, 80], [272_001, "priority", 32, 1.6, 120],
+    ] as const) {
+      assert.deepEqual(priceOf("chatgpt", "gpt-6.3-astra@high", size, served),
+        { input, output, cacheRead, cacheWrite: input, cacheReadOfficial: true, cacheWriteOfficial: false });
+    }
+  }
+});
+
+test("Gemini 4 API and Antigravity model ids share official token prices, not their usage rows", () => {
+  for (const [model, input, cacheRead, output] of [["neon", 3, 0.15, 15], ["carbon", 4, 0.2, 20], ["hydrogen", 1.5, 0.075, 7.5]] as const) {
+    for (const id of [`agy-gemini-4-${model}`, `gemini-4-${model}`, `agy-gemini-4-${model}@medium`]) {
+      assert.deepEqual(priceOf("antigravity", id, 400_000),
+        { input, output, cacheRead, cacheWrite: input, cacheReadOfficial: true, cacheWriteOfficial: false });
+    }
+  }
+  assert.equal(priceOf("antigravity", "agy-gemini-4-unknown", 100), null);
+});

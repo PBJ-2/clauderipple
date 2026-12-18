@@ -92,6 +92,7 @@ interface Fold {
   lastSeq: number;
   /** A main response has one current text/thinking segment, independent of turn activity. */
   streamingKey: string | null;
+  streamingSince: number;
   /** The session commands still waiting for their turn to end, as item indexes. */
   awaiting: number[];
   /** How many turns have finished. Turns are numbered only when the conversation's first page is
@@ -105,7 +106,7 @@ function newFold(atStart: boolean): Fold {
   return {
     atStart, items: atStart ? [{ type: "start", key: "start", ver: "1" }] : [], byKey: new Map(atStart ? [["start", 0]] : []),
     toolOwner: new Map(), seenUser: new Set(), state: null, figures: null, model: null, effort: null, turnStartedAt: null, lastSeq: 0,
-    streamingKey: null, awaiting: [], turns: 0, settledAt: null,
+    streamingKey: null, streamingSince: 0, awaiting: [], turns: 0, settledAt: null,
   };
 }
 
@@ -130,6 +131,7 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
   };
   const put = (item: Item): void => {
     if (item.type === "assistant" || item.type === "thinking") {
+      if (item.streaming && streamingKey !== item.key) fold.streamingSince = lastSeq;
       if (streamingKey !== item.key || !item.streaming) finishStream();
       streamingKey = item.streaming ? item.key : null;
     }
@@ -138,7 +140,7 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
     else items[at] = item;
   };
   /**
-   * A thinking or narration block's final. It touches only its own message's rows: its own row, the streamed
+   * A thinking, narration or late answer final. It touches only its own message's rows: its own row, the streamed
    * thinking row of the block (`replaces`, which a narration takes the slot of, so it stands where it was
    * written and not below the answer that streamed after it), or a new row. It never ends another
    * message's live row, and a new row goes before a live row at the tail rather than after it, because
@@ -227,7 +229,12 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
         const previous = byKey.has(key) ? items[byKey.get(key)!] : undefined;
         const results = new Map(previous?.type === "assistant" ? previous.tools.map(tc => [tc.id, tc.result]) : []);
         const tools: ToolView[] = e.tools.map(tc => ({ ...tc, ...(results.get(tc.id) ? { result: results.get(tc.id)! } : {}) }));
-        put({ type: "assistant", key, ver: `f${e.seq}`, text: e.text, ...(e.images ? { images: e.images } : {}), ...(e.files ? { files: e.files } : {}), streaming: false, tools, model: e.model, at: e.at });
+        // The transcript can confirm an earlier answer after another row has started streaming.
+        // Replace the known row only; a genuinely new answer still ends the preceding progress.
+        // A fresh tail omits superseded deltas, so there may be no previous row in this copy.
+        const late = streamingKey !== null && e.streamedFrom !== undefined && e.streamedFrom < fold.streamingSince;
+        const write = previous || late ? putFinal : put;
+        write({ type: "assistant", key, ver: `f${e.seq}`, text: e.text, ...(e.images ? { images: e.images } : {}), ...(e.files ? { files: e.files } : {}), streaming: false, tools, model: e.model, at: e.at });
         const idx = byKey.get(key)!;
         tools.forEach((tc, i) => toolOwner.set(tc.id, { item: idx, tool: i }));
         break;
@@ -305,7 +312,7 @@ function foldEvents(fold: Fold, events: readonly SessionEvent[]): void {
 }
 
 /** What the folded events and the unacknowledged messages show. The fold itself is not touched. */
-function viewOf(fold: Fold, outbox: readonly Outgoing[]): SessionView {
+function viewOf(fold: Fold, outbox: readonly Outgoing[], deferUnknownStream = false): SessionView {
   const items = fold.items.slice();
   const added = new Map<string, number>();
   for (const o of outbox) {
@@ -317,7 +324,10 @@ function viewOf(fold: Fold, outbox: readonly Outgoing[]): SessionView {
     if (at === undefined) { added.set(item.key, items.length); items.push(item); }
     else items[at] = item;
   }
-  if (fold.state !== "running" && fold.state !== "starting" && fold.streamingKey !== null) {
+  // A partial page may start inside a turn. Mobile checks the current host summary separately.
+  // Only defer the projection, never promote a final or change the state of the reusable fold.
+  const defer = deferUnknownStream && !fold.atStart && fold.state === null;
+  if (!defer && fold.state !== "running" && fold.state !== "starting" && fold.streamingKey !== null) {
     const index = fold.byKey.get(fold.streamingKey);
     const item = index === undefined ? undefined : items[index];
     if (index !== undefined && (item?.type === "assistant" || item?.type === "thinking")) items[index] = { ...item, streaming: false, ver: `${item.ver}s` };
@@ -345,12 +355,12 @@ export function reduce(events: readonly SessionEvent[], outbox: readonly Outgoin
 export class IncrementalTimeline {
   private fold: Fold | null = null;
   private seen: readonly SessionEvent[] = [];
-  view(events: readonly SessionEvent[], outbox: readonly Outgoing[] = [], atStart = false): SessionView {
+  view(events: readonly SessionEvent[], outbox: readonly Outgoing[] = [], atStart = false, deferUnknownStream = false): SessionView {
     let fold = this.fold;
     if (!fold || fold.atStart !== atStart || !extendsList(this.seen, events)) { fold = this.fold = newFold(atStart); this.seen = []; }
     if (events.length > this.seen.length) foldEvents(fold, this.seen.length ? events.slice(this.seen.length) : events);
     this.seen = events;
-    return viewOf(fold, outbox);
+    return viewOf(fold, outbox, deferUnknownStream);
   }
 }
 

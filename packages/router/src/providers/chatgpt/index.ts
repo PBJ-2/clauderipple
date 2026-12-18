@@ -1450,16 +1450,13 @@ export class ChatGptAdapter {
           sendEvents(outEvents);
           if (mapper.isFinished) break;
         }
-        if (mapper.isFinished) break;
+        // [DONE] ends the transport, not a Responses turn. The parser ignores everything after it.
+        if (mapper.isFinished || parser.sawDone) break;
       }
-      if (!mapper.isFinished) {
-        // Upstream ended without response.completed. This used to be finished as done-with-what-we-
-        // have, which gave the client an empty or cut-off turn it accepted as final (gpt-6-astra,
-        // 12 empty turns at a median 105s, 2026-09). Overloaded is what Claude Code retries.
-        const tail = parser.sawDone
-          ? mapper.finish()
-          : mapper.fail(`${model}: upstream stream ended before the response completed`, "server_is_overloaded");
-        sendEvents(tail);
+      if (!mapper.isFinished && !ac.signal.aborted) {
+        // Only response.completed / response.incomplete can settle a turn successfully. A fragment
+        // must remain retryable, never a final answer or a tool call with incomplete arguments.
+        sendEvents(mapper.fail(`${model}: upstream stream ended before the response completed`, "server_is_overloaded"));
       }
     } catch (e) {
       if (!ac.signal.aborted) {
@@ -1477,6 +1474,12 @@ export class ChatGptAdapter {
       }
     }
 
+    if (ac.signal.aborted && !mapper.isFinished) {
+      const u = mapper.usage;
+      return { status: 0, account: credential.ownerId, ...(borrowedLabelOf(credential) ?? {}), bytes, note: "client closed",
+        usage: { input: u.input_tokens, cached: u.cache_read_input_tokens, output: u.output_tokens },
+        ...(messageSent ? { messageId: mapper.messageId } : {}) };
+    }
     const failure = mapper.failure;
     const failedStatus = failure?.type === "invalid_request_error" ? 400 : failure?.type === "overloaded_error" ? 529 : failure?.type === "rate_limit_error" ? 429 : 502;
     const exhaustion = failure ? providerExhaustion(429, `${failure.code ?? ""} ${failure.message}`, retryAfterMs(Object.fromEntries(upstream.headers))) : undefined;

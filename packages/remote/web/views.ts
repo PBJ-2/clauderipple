@@ -5,7 +5,7 @@ import type { LinkStatus } from "./conn.ts";
 import type { OutboxEntry, PreservedItem } from "./outbox.ts";
 import type { PushAvail } from "./pushstate.ts";
 import { clock, duration, esc, folderName, icon, relTime, shortPath, toolIcon } from "./dom.ts";
-import { t, lang, reasonLine } from "./i18n.ts";
+import { t, lang, reasonLine, decisionLabel } from "./i18n.ts";
 import { activityLine, activitySummary } from "../src/tool-details.ts";
 import { workerModelLabel } from "./worker-label.ts";
 import { activityOverview, activityStateKey } from "./activity.ts";
@@ -430,10 +430,11 @@ export function item(it: TimelineItem, ui: UI): string {
     }
     case "permission": {
       if (it.decision === null) return `<div class="perm-done open">${icon.shield(16)}<span class="nm">${esc(it.tool)}</span><span class="sm">${esc(it.summary)}</span><span>${esc(t("state.waiting"))}</span></div>`;
-      const label = it.decision === "allow" ? t("perm.allowed") : it.decision === "allow_always" ? t("perm.allowedAlways") : it.decision === "deny" ? t("perm.denied") : t("perm.expired");
+      const question = it.requestKind === "question";
+      const label = decisionLabel(question, it.decision);
       // An expired request with its reason is a closed card, not a failure: muted, not red.
       const reason = it.decision === "expired" ? reasonLine(it.reason, { host: hostName(ui) }) : "";
-      const cls = it.decision === "allow_always" ? "allow" : it.decision === "expired" && reason ? "quiet" : it.decision;
+      const cls = it.decision === "allow_always" ? "allow" : (it.decision === "expired" && reason || question && it.decision === "deny") ? "quiet" : it.decision;
       if (it.requestKind === "plan") {
         const open = ui.expanded.has(it.id);
         const body = ui.expanded.get(it.id) ?? textOf(it.input);

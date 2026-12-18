@@ -33,10 +33,46 @@ export function isTaskToolId(id: unknown): boolean {
  * Any of the router's own tool_use ids: a question card (`toolu_agyq_`), a task card (`toolu_agyt_`), a
  * plan card (`toolu_agyp_`), a call of agy's relayed to Claude Code's own tool (`toolu_agyr_`, relay.ts),
  * a steer point (`toolu_agys_`), the images of agy's answer handed to the app (`toolu_agyf_`), agy's
- * workers started as Claude Code's own background agents (`toolu_agyw_`, workers.ts).
+ * workers started as Claude Code's own background agents (`toolu_agyw_`, workers.ts), a worker's report
+ * handed back to Claude Code (`toolu_agyh_`).
  */
 export function isRouterToolId(id: unknown): boolean {
-  return typeof id === "string" && /^toolu_agy[qtprsfw]_/.test(id);
+  return typeof id === "string" && /^toolu_agy[qtprsfwh]_/.test(id);
+}
+
+// ---- A worker's report handed back to Claude Code (§4d-iii "Worker reports (SubagentHandback)") --
+//
+// Claude Code 2.1.345 in the desktop app receives a subagent's report only as a `SubagentHandback`
+// tool call, offered in the subagent request's `tools`. agy cannot call it (Claude Code's tool
+// definitions never reach agy), so a worker turn that offers it ends on this call, carrying the
+// report as agy's answer text. Only when the request offers the tool as a real (non-deferred) entry
+// with an input schema taking `message`: headless `claude -p` does not offer it and gets plain text.
+
+const HANDBACK_MARK = "agyh_";
+
+/** The tool Claude Code's subagents report back with. */
+export const HANDBACK_TOOL = "SubagentHandback";
+
+export function handbackToolId(): string {
+  return `toolu_${HANDBACK_MARK}${crypto.randomBytes(12).toString("hex")}`;
+}
+
+export function isHandbackToolId(id: unknown): boolean {
+  return typeof id === "string" && id.startsWith(`toolu_${HANDBACK_MARK}`);
+}
+
+/**
+ * Whether the request offers `SubagentHandback` as a tool with an input schema taking `message`:
+ * present in `tools` (not only in a deferred list), with `input_schema.properties.message`. False
+ * otherwise, leaving the turn ending as plain text as before.
+ */
+export function offersHandback(json: { tools?: unknown }): boolean {
+  if (!Array.isArray(json.tools)) return false;
+  return (json.tools as { name?: unknown; input_schema?: { properties?: unknown } }[]).some((tool) => {
+    if (tool?.name !== HANDBACK_TOOL) return false;
+    const properties = tool.input_schema?.properties;
+    return !!properties && typeof properties === "object" && !Array.isArray(properties) && "message" in properties;
+  });
 }
 
 // ---- agy's images shown in the conversation (§4d-iii "Rendering") -----------------------------
@@ -51,10 +87,10 @@ const FILE_MARK = "agyf_";
 
 /** The app's tool that shows files in the conversation (offered by the desktop app; the phone draws its record). */
 export const SEND_FILE_TOOL = "SendUserFile";
-/** Image files the app draws inline; svg shows as a file card on the phone and is not counted toward the cap. */
-const RASTER = /\.(?:png|jpe?g|gif|webp)$/i;
+/** The desktop app's preview and player formats share the inline limit. */
+const INLINE_MEDIA = /\.(?:png|jpe?g|gif|webp|avif|bmp|mp4|webm|mov|m4v|ogv|mp3|m4a|aac|wav|flac|opus|ogg|oga)$/i;
 const VECTOR = /\.svg$/i;
-/** The most images of one answer handed over in one call. */
+/** Maximum per kind in one call. */
 export const SEND_FILE_MAX = 8;
 
 export function fileToolId(): string {
@@ -65,16 +101,18 @@ export function isFileToolId(id: unknown): boolean {
   return typeof id === "string" && id.startsWith(`toolu_${FILE_MARK}`);
 }
 
-/** Whether `file` is an image the app shows: a raster image, or an svg (not counted toward `SEND_FILE_MAX`). */
-export function imageKind(file: string): "raster" | "vector" | undefined {
-  return RASTER.test(file) ? "raster" : VECTOR.test(file) ? "vector" : undefined;
+/** The same two limits apply to streamed links and links recovered from agy's transcript. */
+export function mediaKind(file: string): "inline" | "vector" | undefined {
+  return INLINE_MEDIA.test(file) ? "inline" : VECTOR.test(file) ? "vector" : undefined;
 }
 
-/** The image files among `files` (absolute paths, in the answer's order): at most `SEND_FILE_MAX` raster images, svgs beside them. */
-export function imageFiles(files: readonly string[]): string[] {
-  const raster = files.filter((file) => RASTER.test(file)).slice(0, SEND_FILE_MAX);
-  const vector = files.filter((file) => VECTOR.test(file)).slice(0, SEND_FILE_MAX);
-  return files.filter((file) => raster.includes(file) || vector.includes(file));
+/** The files for a recovered answer's card, in link order. */
+export function mediaFiles(files: readonly string[]): string[] {
+  const counts = { inline: 0, vector: 0 };
+  return files.filter((file) => {
+    const kind = mediaKind(file);
+    return kind !== undefined && ++counts[kind] <= SEND_FILE_MAX;
+  });
 }
 
 /**
@@ -608,25 +646,43 @@ export function planReply(messages: unknown): { exitId: string; result: { text: 
 export const PERMISSION_MODES: ReadonlySet<string> = new Set(["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"]);
 
 /** How strict each of agy's modes is: a failed switch to a stricter one stops agy's turn (`modeNotChanged`). */
-export const MODE_STRICTNESS = { auto: 0, "accept-edits": 1, default: 2, plan: 3 } as const;
+export const MODE_STRICTNESS = { unsandboxed: 0, auto: 1, "accept-edits": 2, default: 3, plan: 4 } as const;
 
 /** What the person reads when agy's mode could not be changed to the stricter one their Claude Code mode asks for: agy's turn was stopped. */
 export function modeNotChanged(mode: keyof typeof MODE_STRICTNESS): string {
-  const name = mode === "plan" ? "plan mode" : mode === "default" ? "its mode that asks before edits and commands" : mode === "accept-edits" ? "its mode that asks before commands" : "auto mode";
+  const name = mode === "plan" ? "plan mode" : mode === "default" ? "its mode that asks before edits and commands" : mode === "accept-edits" ? "its mode that asks before commands" : mode === "unsandboxed" ? "its mode without the terminal sandbox" : "auto mode";
   return `Antigravity could not be switched into ${name} to match your Claude Code permission mode, so its turn was stopped before it did anything more. Send your message again to continue.`;
 }
 
 /**
  * agy's mode for the person's Claude Code permission mode outside plan mode, where Claude Code's card
- * can ask them. `bypassPermissions` and `auto` approve (agy's `auto`); `acceptEdits` asks before commands; `default`
+ * can ask them. `bypassPermissions` approves everything with agy's terminal sandbox off (`unsandboxed`,
+ * owner 2026-12-16: Claude Code in that mode has no such limit); `auto` approves (agy's `auto`, sandboxed);
+ * `acceptEdits` asks before commands; `default`
  * asks before edits and commands, and so does `dontAsk`, whose asks are denied (`deniesAsks`). Anything
  * else, and no word from the mod, fails closed in `default`: agy asks, never approves on its own (audit
  * 2026-12-11: no word ran in `auto`, so a Model Links route the mod did not report for, and `dontAsk`,
  * approved everything).
  */
-export function agyModeFor(permissionMode: string | undefined): "auto" | "default" | "accept-edits" {
-  if (permissionMode === "bypassPermissions" || permissionMode === "auto") return "auto";
+export function agyModeFor(permissionMode: string | undefined): "unsandboxed" | "auto" | "default" | "accept-edits" {
+  if (permissionMode === "bypassPermissions") return "unsandboxed";
+  if (permissionMode === "auto") return "auto";
   return permissionMode === "acceptEdits" ? "accept-edits" : "default";
+}
+
+/**
+ * agy's mode outside plan mode: where a card can ask (`asks`), the person's (`agyModeFor`); for a turn no
+ * card can ask on, `auto` as before. `unsandboxed` only for a main session whose mod reported
+ * `bypassPermissions` for this very request (`bypassReported`): a `bypassPermissions` remembered from an
+ * earlier report is taken as `auto`, agy's sandboxed `auto` that bypass ran in before 2026-12-16 (security
+ * round 2026-12-16: a stale report must never turn the sandbox off). A worker's turn carries no mode of
+ * its own (the proxy hands the mod's report to main-session turns only), so it stays sandboxed.
+ */
+export function ordinaryAgyMode(permissionMode: string | undefined, asks: boolean, worker: boolean, bypassReported: boolean): "unsandboxed" | "auto" | "default" | "accept-edits" {
+  if (worker) return "auto";
+  const person = permissionMode === "bypassPermissions" && !bypassReported ? "auto" : permissionMode;
+  if (asks) return agyModeFor(person);
+  return person === "bypassPermissions" ? "unsandboxed" : "auto";
 }
 
 /** Whether the person's mode denies whatever would ask them (Claude Code's `dontAsk`): agy's asks are refused, no card goes out. */

@@ -409,7 +409,8 @@ export class OpenAiCompatibleAdapter {
           const tail = mapper.finish();
           if (wantStream) for (const event of tail) bytes += write(res, formatSse(event));
         }
-        if (mapper.isFinished) break;
+        // Responses also stops reading at [DONE], but still requires its own terminal event below.
+        if (mapper.isFinished || parser.sawDone) break;
       }
       if (!mapper.isFinished && !controller.signal.aborted) {
         // Only a vendor that said it was done is finished. A stream that just stopped — muse went

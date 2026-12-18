@@ -222,7 +222,8 @@ test("all existing tray translations use the five-hour and weekly window labels"
 test("an OS sleep is passed on to the phone host's local control, so it drops its dead-man watch first", async () => {
   const listeners: Record<string, () => void> = {};
   const calls: { url: string; init: RequestInit }[] = [];
-  const files: Record<string, string> = { "/h/local.secret": "s".repeat(43) + "\n", "/h/host.json": JSON.stringify({ port: 9123 }) };
+  // Keyed the way the module builds them: a Windows host joins with a backslash.
+  const files: Record<string, string> = { [path.join("/h", "local.secret")]: "s".repeat(43) + "\n", [path.join("/h", "host.json")]: JSON.stringify({ port: 9123 }) };
   const read = (file: string) => { const text = files[file]; if (text === undefined) throw new Error("ENOENT"); return text; };
   let answered: Promise<boolean> | undefined;
   hostSleep.watchSleep({ on: (event, listener) => { listeners[event] = listener; } }, () => answered = hostSleep.tellHostSleeping({
@@ -239,7 +240,7 @@ test("an OS sleep is passed on to the phone host's local control, so it drops it
   assert.equal(await hostSleep.tellHostSleeping({ dir: "/none", read, fetch: async () => assert.fail("no secret, no call") }), false);
   assert.equal(await hostSleep.tellHostSleeping({ dir: "/h", read, fetch: async () => new Response("{}", { status: 403 }) }), false);
   assert.equal(await hostSleep.tellHostSleeping({ dir: "/h", read, fetch: async () => { throw new Error("ECONNREFUSED"); } }), false);
-  assert.equal(hostSleep.remoteHome({}, "/Users/me"), "/Users/me/.clauderipple/remote");
+  assert.equal(hostSleep.remoteHome({}, "/Users/me"), path.join("/Users/me", ".clauderipple", "remote"));
   assert.equal(hostSleep.remoteHome({ RIPPLE_REMOTE_HOME: "/custom" }, "/Users/me"), "/custom");
 });
 

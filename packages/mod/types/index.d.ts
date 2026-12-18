@@ -372,7 +372,31 @@ export type AgentRec = {
    * (worker-bridge.ts `nativeAgentRec`): no conversation of the engine's, so the pane draws these.
    */
   native?: { prompt?: string; report?: string }
+  /**
+   * The last Antigravity worker turn whose tool count was added to `tools` (agent-live.ts): agy runs its
+   * tools itself, so they reach the record only from the router's report, once per turn.
+   */
+  agyTurn?: string
 }
+
+/**
+ * One worker turn on the Antigravity agent as the router reports it (`/api/requests?session=`
+ * `workers[agentId]`): `turn` names it, `at` is when its step (or writing) began, `tools` agy's own
+ * tool calls; `usage` what the response would tell Claude Code if it ended now; `ended` once over.
+ */
+export type AgentLive = {
+  turn: string
+  at: number
+  tools: number
+  ended?: true
+  line?: string
+  step?: { kind: string; target?: string; summary?: string }
+  writing?: true
+  usage?: { input: number; cached: number; output: number }
+}
+
+/** A running turn drawn over its card: `outputBase` is the record's output total when the turn was first seen. */
+export type AgentLiveOverlay = AgentLive & { outputBase: number }
 
 /**
  * Work Claude left running in the background, as the Claude app lists it beside the agents: a
@@ -539,6 +563,7 @@ declare module 'claude-code' {
   interface PluginState {
     ripple: {
       line: StatusLine
+      lineKind: 'down' | 'restart' | null
       /** What the phone queued for this chat, from the host's queue.json; null when nothing. */
       phoneQueue: { count: number; first: string } | null
       last: StatusRequest | null
@@ -556,6 +581,11 @@ declare module 'claude-code' {
       deciding: boolean
       paused: boolean
       agents: AgentRec[]
+      /**
+       * Running Antigravity worker turns the router reports (`/api/requests?session=` `workers`), by agent id,
+       * drawn over their cards (agent-live.ts); written only when it changes.
+       */
+      agentLive: Record<string, AgentLiveOverlay>
       /** Commands and watches left running in the background, and the latest that ended (tasks.ts). */
       bgTasks: BgTask[]
       /** Running and all agents, for the band: written only when a count moves. */
@@ -621,6 +651,8 @@ declare module 'claude-code' {
       contextShowAll: ('memory' | 'mcp' | 'skills' | 'agents')[]
       /** The person's last two prompts as submitted, mid-turn ones included for the judge (2026-10-24). */
       heardPrompts: string[]
+      /** Recent user rows no longer visible after a main compaction. Never a model pin. */
+      compactedWords: string[]
       delegationPin: DelegationPin | null
       jev: JevState
       routerModels: RouterModel[]

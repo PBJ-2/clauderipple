@@ -601,6 +601,13 @@ export function t(key: Key, vars?: Record<string, string | number>): string {
   return s.replace(/\{(\w+)\|([^|}]*)\|([^}]*)\}/g, (_, k: string, one: string, other: string) => (Number(vars?.[k]) === 1 ? one : other));
 }
 
+/** Questions share the permission wire format, not the meaning of its allow/deny buttons. */
+export function decisionLabel(question: boolean, decision: "allow" | "allow_always" | "deny" | "expired"): string {
+  if (decision === "expired") return t("perm.expired");
+  if (question) return t(decision === "deny" ? "perm.unanswered" : "state.idle");
+  return t(decision === "deny" ? "perm.denied" : decision === "allow_always" ? "perm.allowedAlways" : "perm.allowed");
+}
+
 /**
  * The line that says why a request ended (`permission_decided` with `decision: "expired"`). A known
  * reason word is translated; a readable sentence from the host (Korean, e.g. "the Claude app answered

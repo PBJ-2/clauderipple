@@ -228,6 +228,13 @@ function estimatedCacheRead(bucket: HourBucket): boolean {
     && REPRICED_CACHE_MODELS.has(normalizeAaBase(bucket.m));
 }
 
+// Older 6.3 and Gemini 4 rows either lacked a price or used full input for cache hits.
+// Mixed hours need a replacement charge for the *whole* hour, never an added charge.
+function needsPublishedRates(bucket: HourBucket): boolean {
+  return (bucket.unpriced > 0 || bucket.estimated > 0) && !bucket.cacheWrite && accounted(bucket)
+    && /^(?:gpt-6-3-astra|(?:agy-)?gemini-4-(?:neon|carbon|hydrogen))$/.test(normalizeAaBase(bucket.m));
+}
+
 /** Whether a summary prices this bucket at read time, so its figures can change without the bucket changing. */
 function priceDependent(bucket: HourBucket): boolean {
   return bucket.legacy === true || whollyUnpriced(bucket) || estimatedCacheRead(bucket);
@@ -235,6 +242,10 @@ function priceDependent(bucket: HourBucket): boolean {
 
 function totalsOf(bucket: HourBucket): BucketTotals {
   if (bucket.legacy) return { ...bucket, ...legacyCost(bucket) };
+  if (needsPublishedRates(bucket)) {
+    const replacement = priceHour(bucket, bucket.count);
+    if (replacement) return { ...bucket, ...replacement };
+  }
   const priced = whollyUnpriced(bucket) ? priceHour(bucket, bucket.unpriced) : null;
   if (priced) return { ...bucket, ...priced };
   if (!estimatedCacheRead(bucket)) return bucket;
@@ -510,8 +521,39 @@ export class UsageHistory {
     return this.highestHour;
   }
 
+  /** The rotated log can still contain part of an already flushed Astra hour. */
+  needsRateReplay(lastHour: number): boolean {
+    return [...this.buckets.values()].some(b => b.h <= lastHour && needsPublishedRates(b) && normalizeAaBase(b.m) === "gpt-6-3-astra");
+  }
+
+  /** Recover the actual context/Fast tiers only if the raw rows reproduce the closed hour.
+   * Never edit the on-disk history. If rotation took some rows, totalsOf marks the base-rate estimate. */
+  private restoreRates(records: RequestRecord[]): void {
+    const candidates = new Map<string, BucketTotals>();
+    for (const [key, bucket] of this.buckets) {
+      if (needsPublishedRates(bucket) && !bucket.legacy) candidates.set(key, emptyTotals());
+    }
+    if (!candidates.size) return;
+    for (const record of records) {
+      const hour = hourOf(record);
+      if (hour === null) continue;
+      const row = modelRowOf(record);
+      const totals = candidates.get(bucketKey(hour, record.provider, row.model, row.purpose));
+      if (totals) addTotals(totals, recordTotals(record));
+    }
+    for (const [key, totals] of candidates) {
+      const bucket = this.buckets.get(key)!;
+      if (totals.unpriced || totals.estimated || totals.count !== bucket.count || totals.input !== bucket.input
+          || totals.cached !== bucket.cached || totals.output !== bucket.output || totals.cacheWrite !== bucket.cacheWrite) continue;
+      Object.assign(bucket, { cost: totals.cost, unpriced: 0, estimated: 0 });
+      this.volatile.delete(bucket);
+      this.version++;
+    }
+  }
+
   /** Feeds startup replay: records at or below the watermark are already on disk. */
   replay(records: RequestRecord[]): void {
+    this.restoreRates(records);
     const floor = this.highestHour;
     this.replaying = true;
     try {

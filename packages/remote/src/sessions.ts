@@ -18,7 +18,7 @@ import { toolInput } from "./tool-details.ts";
 import type { PushContext } from "./push-content.ts";
 import type { PushEvent } from "./protocol.ts";
 import { attachmentContent, fileImages, messageContent, sessionFileTool, unshownFiles, type InputBlock } from "./images.ts";
-import { APP_VIEW, ATTACHMENT_CAP, ATTACHMENT_COUNT, WATCH_IDLE_MS, WATCH_QUESTION_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
+import { APP_VIEW, LEGACY_LAST_SEQ, ATTACHMENT_CAP, ATTACHMENT_COUNT, INLINE_CAP, WATCH_IDLE_MS, WATCH_QUESTION_MS, type Attachment, type ImagePart, type SessionFile, type SendBehavior } from "./protocol.ts";
 import { artifactOf } from "./artifact.ts";
 import { DesktopSessions, streamKey, type DesktopProcess, type TurnWrapUp } from "./desktop.ts";
 import { firstSentence, STATUS_CAP } from "./wrap-up.ts";
@@ -331,6 +331,22 @@ function bridgeRequest(tool: string, input: Record<string, unknown>): { requestK
   try { return { requestKind: "question", questions: questionInputs(input) }; } catch { return { requestKind: "tool" }; }
 }
 
+/** Room for a card's text in one event line (64 KiB), less what the event's other fields take. */
+const CARD_BYTES = 60 * 1024;
+
+/**
+ * Whether a question's or a plan's card reaches the phone whole. The event log keeps a string over INLINE_CAP
+ * characters as a blob (the web client shows only its preview) and cuts any field that still makes the line too
+ * long in bytes, which Korean text reaches at about a third of INLINE_CAP. Other tools are not asked here.
+ */
+function wholeOnPhone(tool: string, input: Record<string, unknown>, cwd: string): boolean {
+  if (tool !== "AskUserQuestion" && tool !== "ExitPlanMode") return true;
+  const detail = permissionDetail(tool, input, cwd);
+  if (detail.length > INLINE_CAP) return false;
+  const { questions } = bridgeRequest(tool, input);
+  return Buffer.byteLength(JSON.stringify({ input: detail, questions, summary: summarize(tool, input, cwd) })) <= CARD_BYTES;
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** One id may only ever name one message. This is the content a receipt remembers, so a reused id
@@ -522,17 +538,9 @@ interface DesktopStream {
   /** Remote Control has named a block's line in this session: a streamed block left unnamed when the
    * next message starts was given up (an API error the CLI retried), not merely announced late. */
   lines: boolean;
-  /** Whether this message's thinking streams live: only an Antigravity agent turn's for now (`liveThinkingModel`). */
-  thinking: boolean;
+  /** Older phones can already draw agy progress. Every other desktop model needs the fixed timeline fold. */
+  legacyProgress: boolean;
 }
-/**
- * Thinking streams live only for the Antigravity agent's models, whose progress arrives as unsigned
- * thinking. Ripple Remote 1.0.20's timeline fold put a Claude message's narration below its answer and
- * could hide the next message's live thinking when a streamed thinking final came late (fixed in the
- * fold, 85cdd7e9); until a build with that fold is out, Claude and GPT thinking keeps arriving with
- * its transcript line as before (2026-12-09).
- */
-const liveThinkingModel = (model: unknown): boolean => typeof model === "string" && model.startsWith("agy-");
 /** The SDK's model key without the `@effort` a routed model carries. */
 const windowKey = (model: string): string => model.replace(/@[^@]*$/, "");
 
@@ -1408,8 +1416,14 @@ export class Sessions {
   /** The server supplies the union across phones; one phone detaching must not close another's watch. */
   watchAttached(ids: Set<string>): void {
     for (const id of this.attached) if (!ids.has(id)) { this.detachedWatches.add(id); this.unwatchDesktop(id); }
+    const previous = this.attached;
     this.attached = new Set(ids);
-    for (const id of ids) { this.detachedWatches.delete(id); this.watchDesktop(id); }
+    for (const id of ids) {
+      this.detachedWatches.delete(id);
+      this.watchDesktop(id);
+      // A phone joining during a pause should not have to wait for another delta to see the prefix.
+      if (!previous.has(id) && this.desktopStreams.has(id)) queueMicrotask(() => this.flushDesktopStream(id));
+    }
   }
 
   private canTailHandoff(r: SessionRecord): boolean {
@@ -2198,7 +2212,8 @@ export class Sessions {
     const mode = r.desktopBridge ? r.confirmedSettings?.permissionMode ?? this.desktop?.permissionMode(r.sdkSessionId ?? r.id)
       : hostMode ? r.confirmedSettings?.permissionMode ?? r.permissionMode ?? "auto" : undefined;
     const status = r.desktopBridge ? this.statusLine(r.id) : null;
-    return { plan, tasks: taskList.length, taskList, taskHistory, backgroundKnown: activity?.known ?? false, activityAt: activity?.at ?? null, ...(r.desktopBridge ? { desktopBridge: true, turnStartedAt, ...(process ? { background: this.background(process) } : {}) } : {}), origin: "host", readOnly: false, controls: this.sessionControls(r.id), id: r.id, title: r.title, cwd: r.cwd, ...this.effectiveSettings(r), ...(mode ? { permissionMode: mode } : {}), ...(status ? { status } : {}), state, ...(r.desktopLaunch ? { desktopCreate: launchSummary(r.desktopLaunch) } : {}), pending: this.opts.permissions.pending(r.id).length, ...this.queueSummary(r.id), ...(this.archived.has(r.id) ? { archived: true } : {}), attention: this.attention.get(r.id) ?? null, createdAt: r.createdAt, updatedAt: r.updatedAt, lastSeq: log.lastSeq, epoch: log.epoch };
+    return { plan, tasks: taskList.length, taskList, taskHistory, backgroundKnown: activity?.known ?? false, activityAt: activity?.at ?? null, ...(r.desktopBridge ? { desktopBridge: true, turnStartedAt, ...(process ? { background: this.background(process) } : {}) } : {}), origin: "host", readOnly: false, controls: this.sessionControls(r.id), id: r.id, title: r.title, cwd: r.cwd, ...this.effectiveSettings(r), ...(mode ? { permissionMode: mode } : {}), ...(status ? { status } : {}), state, ...(r.desktopLaunch ? { desktopCreate: launchSummary(r.desktopLaunch) } : {}), pending: this.opts.permissions.pending(r.id).length, ...this.queueSummary(r.id), ...(this.archived.has(r.id) ? { archived: true } : {}), attention: this.attention.get(r.id) ?? null, createdAt: r.createdAt, updatedAt: r.updatedAt, lastSeq: log.lastSeq, epoch: log.epoch,
+      ...(log.legacyLastSeq !== log.lastSeq && { [LEGACY_LAST_SEQ]: log.legacyLastSeq }) };
   }
 
   log(id: string): EventLog {
@@ -3669,12 +3684,20 @@ export class Sessions {
    * (bridged, host-run, unknown): `local`, and the Claude app's own dialog answers. Never a hold the
    * host cannot end.
    */
-  async modApprovalStart(req: { askId: string; session: string; tool: string; input: Record<string, unknown>; suggestions: unknown[]; title: string }): Promise<{ state: "hold" | "local" }> {
+  async modApprovalStart(req: { askId: string; session: string; tool: string; input: Record<string, unknown>; suggestions: unknown[]; title: string }): Promise<{ state: "hold" | "local"; answers?: true }> {
     this.sweepApprovals();
+    // A held question or plan says this host takes its answer: a mod that holds those for the phone waits for that word
+    // (an older host holds them as a plain tool card it cannot answer, and the mod leaves them to the Mac's dialog).
+    const holding = (tool: string): { state: "hold"; answers?: true } => ({ state: "hold", ...(tool === "AskUserQuestion" || tool === "ExitPlanMode" ? { answers: true as const } : {}) });
     const known = this.approvals.get(req.askId);
-    if (known) return { state: known.recordId && known.state === "pending" ? "hold" : "local" };
+    if (known) return known.recordId && known.state === "pending" ? holding(known.tool) : { state: "local" };
     const phoneId = this.recordForCli(req.session)?.id ?? req.session;
     if (!this.appModSession(phoneId, req.session)) return { state: "local" };
+    const cwd = this.summaryOf(phoneId)?.cwd ?? "";
+    // A question or plan the phone could only show cut short is the Mac's to answer: approving it would approve or
+    // answer more than the card showed (red-team 2026-12-15). Refused before an ask is opened, as before these were
+    // held at all: with no ask, the session's waiting still alerts the phone, and no notice is left to go stale.
+    if (!wholeOnPhone(req.tool, req.input, cwd)) return { state: "local" };
     // Opened before the await: a second start for the same ask finds it and never opens a second hold.
     this.approvals.open({ askId: req.askId, phoneId, desktopId: req.session, tool: req.tool });
     const away = this.opts.away ? await this.opts.away() : false;
@@ -3682,7 +3705,6 @@ export class Sessions {
       this.approvalAtMac(req.askId, phoneId);
       return { state: "local" };
     }
-    const cwd = this.summaryOf(phoneId)?.cwd ?? "";
     const updates = alwaysUpdates(req.tool, req.suggestions);
     const summary = summarize(req.tool, req.input, cwd);
     let held: ReturnType<PermissionQueue["request"]>;
@@ -3697,12 +3719,16 @@ export class Sessions {
     this.approvals.attach(req.askId, record.id);
     // An always the phone can offer must say what it adds: a mode update is named, so nothing is offered blank.
     const always = alwaysSummary(updates);
+    // The card the phone can answer, as the bridge and host paths make it: a question with its options, a plan to
+    // approve, or a plain tool approval (a question input the phone cannot draw stays one: the phone can decline it, and
+    // the Mac's dialog is still there to answer it).
+    const card = bridgeRequest(req.tool, req.input);
     this.approvalEvent(req.askId, phoneId, { kind: "permission", id: record.id, tool: req.tool, title: req.title, summary, input: permissionDetail(req.tool, req.input, cwd), canAlways: always !== "",
       ...(always ? { alwaysAllow: { scope: "session" as const, summary: always } } : {}),
-      requestKind: req.tool === "ExitPlanMode" ? "plan" : "tool" });
+      requestKind: card.requestKind, ...(card.questions ? { questions: card.questions } : {}) });
     this.opts.onSessions();
     void decision.then(answer => this.approvalDecided(req.askId, record.id, updates, answer));
-    return { state: "hold" };
+    return holding(req.tool);
   }
 
   /** The Mac owns the answer: the phone shows the session waiting, with a notice, and no card. */
@@ -3713,7 +3739,7 @@ export class Sessions {
   }
 
   /** The phone's decision (or the record's end) reaches the hook's next poll: one winner, the first to settle. */
-  private approvalDecided(askId: string, recordId: string, updates: AlwaysUpdate[], answer: { decision: "allow" | "allow_always" | "deny" | "expired"; reason?: string }): void {
+  private approvalDecided(askId: string, recordId: string, updates: AlwaysUpdate[], answer: { decision: "allow" | "allow_always" | "deny" | "expired"; reason?: string; answers?: Record<string, string> }): void {
     this.permissionRules.delete(recordId);
     const ask = this.approvals.get(askId);
     if (!ask || ask.state !== "pending") return;
@@ -3724,7 +3750,7 @@ export class Sessions {
       return;
     }
     const result: ApprovalAnswer = answer.decision === "deny" ? { behavior: "deny", message: answer.reason ?? APPROVAL_DENIED }
-      : answer.decision === "allow_always" ? { behavior: "allow", updates } : { behavior: "allow" };
+      : answer.decision === "allow_always" ? { behavior: "allow", updates } : { behavior: "allow", ...(answer.answers ? { answers: answer.answers } : {}) };
     this.approvals.settle(askId, "answered", { answer: result });
     this.approvalEvent(askId, ask.phoneId, { kind: "permission_decided", id: recordId, decision: answer.decision, ...(answer.decision === "allow_always" ? { ruleStatus: "sent" as const } : {}), ...(answer.reason ? { reason: answer.reason } : {}) });
     this.opts.onSessions();
@@ -4878,7 +4904,7 @@ export class Sessions {
   private desktopStream(id: string): DesktopStream {
     let stream = this.desktopStreams.get(id);
     if (!stream) {
-      stream = { message: null, blocks: new Map(), awaiting: new Map(), written: new Set(), timer: null, heldSince: null, lines: false, thinking: false };
+      stream = { message: null, blocks: new Map(), awaiting: new Map(), written: new Set(), timer: null, heldSince: null, lines: false, legacyProgress: false };
       this.desktopStreams.set(id, stream);
     }
     return stream;
@@ -4913,18 +4939,19 @@ export class Sessions {
         // What the last message could not send yet comes with its transcript line instead.
         this.flushDesktopStream(id);
         for (const [, block] of abandoned) {
-          try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text: "" } : { kind: "assistant", msg: block.key, model: "", text: "", tools: [] }); }
+          try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text: "", ...(!stream.legacyProgress && { desktopLive: true as const }) } : { kind: "assistant", msg: block.key, model: "", text: "", tools: [] }); }
           catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); }
         }
         stream.message = typeof message === "string" && message ? message : null;
-        stream.thinking = liveThinkingModel(object(event.message)?.model);
+        const model = object(event.message)?.model;
+        stream.legacyProgress = typeof model === "string" && model.startsWith("agy-");
         stream.blocks.clear();
         stream.heldSince = null;
         return;
       }
       case "content_block_start": {
         const block = object(event.content_block);
-        if (stream.message && typeof event.index === "number" && (block?.type === "text" || (block?.type === "thinking" && stream.thinking))) {
+        if (stream.message && typeof event.index === "number" && (block?.type === "text" || block?.type === "thinking")) {
           const thinking = block.type === "thinking";
           const first = thinking ? block.thinking : block.text;
           stream.blocks.set(event.index, { kind: thinking ? "thinking" : "text", key: streamKey(stream.message, event.index), text: typeof first === "string" ? first : "", sent: 0 });
@@ -5008,7 +5035,7 @@ export class Sessions {
       const text = block.text.slice(block.sent);
       block.sent = block.text.length;
       // Runs from a timer: a failed write is logged, never thrown (the transcript still brings the words).
-      try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text, delta: true } : { kind: "delta", msg: block.key, text }); }
+      try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text, delta: true, ...(!stream.legacyProgress && { desktopLive: true as const }) } : { kind: "delta", msg: block.key, text }); }
       catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); return; }
     }
   }
@@ -5174,9 +5201,11 @@ export class Sessions {
     if (!p || p.session !== id || p.state !== "pending") return false;
     // A hold whose hook stopped polling for the freshness window is the Mac's: the hook may already have
     // opened the dialog, so the phone's answer is refused and its card closes as the Mac's.
-    const fenced = this.approvals.active(p.session).find(ask => ask.recordId === permId && this.approvals.fenced(ask.askId));
-    if (fenced) { this.settleAtMac(fenced.askId); throw new CodedError("desktop_approval_local", APPROVAL_LOCAL); }
-    if (p.tool === "ExitPlanMode" && decision !== "deny") return this.implementPlan(id, permId).then(ok => { if (ok) this.receipts.complete(key, id); return ok; });
+    const held = this.approvals.active(p.session).find(ask => ask.recordId === permId);
+    if (held && this.approvals.fenced(held.askId)) { this.settleAtMac(held.askId); throw new CodedError("desktop_approval_local", APPROVAL_LOCAL); }
+    // A plan the Claude app asked the mod to hold is the app's to carry out: the engine leaves plan mode when the hook
+    // allows it. This host runs no writer for that session, so there is no mode of its own to change.
+    if (p.tool === "ExitPlanMode" && decision !== "deny" && !held) return this.implementPlan(id, permId).then(ok => { if (ok) this.receipts.complete(key, id); return ok; });
     if (p.tool === "AskUserQuestion" && decision !== "deny") {
       const questions = questionInputs(object(p.input) ?? {});
       if (!answers || !questions.length || questions.some(q => typeof answers[q.question] !== "string" || !answers[q.question]!.trim())) throw new Error("Answer every question before submitting.");

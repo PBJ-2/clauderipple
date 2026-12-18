@@ -213,6 +213,35 @@ test("the permission mode the mod reported for a session makes agy ask before a 
   }
 });
 
+test("agy runs without its terminal sandbox only while the mod's newest report says bypass and names a turn (2026-12-16)", async () => {
+  const r = await rig({ agy: agy() });
+  const ask = { name: "AskUserQuestion", input_schema: { type: "object", properties: { questions: { type: "array", items: { type: "object", properties: { question: { type: "string" } } } } } } };
+  const modes = (): string[] => fs.readFileSync(path.join(state, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { method?: string; prompt?: string; mode?: string }).filter((e) => e.prompt !== undefined).map((e) => e.mode!);
+  const run = (session: string, messages: unknown[] = [{ role: "user", content: "run ls" }]) => r.send("agy-gemini-4-neon", { messages, extraTools: [ask], session });
+  try {
+    // The newest report says bypass: unsandboxed (agy's accept-edits, everything allowed).
+    r.proxy.notePermissionMode("s-a", "bypassPermissions", "turn-1");
+    const one = await run("s-a");
+    assert.equal(modes().at(-1), "accept-edits");
+    // A later request of the same turn the mod did not report again (a side request took nothing): still unsandboxed.
+    const text = (JSON.parse(one.body) as { content: { type: string; text?: string }[] }).content.filter((block) => block.type === "text").map((block) => block.text).join("");
+    await run("s-a", [{ role: "user", content: "run ls" }, { role: "assistant", content: text }, { role: "user", content: "run ls" }]);
+    assert.equal(modes().length, 2);
+    assert.equal(modes().at(-1), "accept-edits", "a report is not used up by one request");
+    // A later report that could not read the mode (turn id only): the earlier bypass no longer counts.
+    r.proxy.notePermissionMode("s-c", "bypassPermissions", "turn-1");
+    r.proxy.notePermissionMode("s-c", undefined, "turn-2");
+    await run("s-c");
+    assert.equal(modes().at(-1), "auto");
+    // A bypass report naming no turn (an older mod): not enough.
+    r.proxy.notePermissionMode("s-d", "bypassPermissions");
+    await run("s-d");
+    assert.equal(modes().at(-1), "auto");
+  } finally {
+    await r.stop();
+  }
+});
+
 test("the turn the mod reported travels with the request: a late Stop of the turn before leaves the new turn's card out", async () => {
   const r = await rig({ agy: agy() });
   const ask = { name: "AskUserQuestion", input_schema: { type: "object", properties: { questions: { type: "array", items: { type: "object", properties: { question: { type: "string" } } } } } } };

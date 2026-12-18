@@ -18,7 +18,8 @@ import { Logger } from "../src/log.ts";
 import type { ProviderModel } from "../src/config.ts";
 import { installFakeAgy } from "./fixtures/fake-agy.ts";
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-launch-"));
+// The long form of the path, as the router's own real-path calls give it (`C:\Users\RUNNER~1` is `runneradmin`).
+const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cr-agy-launch-")));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 let counter = 0;
 
@@ -522,6 +523,75 @@ test("a late Agent result with the person's queued words: the agent is booked an
   }
 });
 
+const COMPACT_INSTRUCTION = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.\n\nREMINDER: Do NOT call any tools. Respond with plain text only.";
+
+// 2026-12-12: the app started both workers immediately but took 147 s to summarize before
+// sending the receipts. The 120 s card timer cancelled the turn and both continuations were silent.
+for (const kept of [true, false]) test(`slow compaction while two workers start: continue once with ${kept ? "retained results" : "only the summary"}`, async () => {
+  const cwd = workdir();
+  const r = rig(undefined, { taskCardMs: 350 });
+  try {
+    const first = [user("delegate workers"), TYPES];
+    const card = await serve(r.adapter, request(cwd, first));
+    const uses = toolUses(card.text);
+    assert.equal(uses.length, 2);
+    const original = r.pool.store.get(MAIN)!.agySessionId;
+    const receipts = results(uses.map(({ id }, i) => ({ id, text: launched(`aTest0000000000${i}`) })));
+    const tail = [cardMessage(card.text), receipts];
+    fs.writeFileSync(path.join(state, "slow-summary"), "");
+    const compact = await serve(r.adapter, request(cwd, [...first, ...tail, user(COMPACT_INSTRUCTION)]), { session: "s-launch", compaction: true });
+    assert.equal(compact.status, 200, compact.text);
+    assert.ok(r.pool.questions.has(MAIN), "launch result must still have a waiting turn");
+    const go = await serve(r.adapter, request(cwd, [user(SUMMARY), TYPES, ...(kept ? tail : [])]));
+    assert.equal(go.status, 200, go.text);
+    assert.ok(go.outcome.note?.includes(`session=${original}`), go.outcome.note);
+    assert.equal(answer(go.text).match(kept ? /status: running/g : /status: unknown/g)?.length, 2, answer(go.text));
+    assert.equal(toolUses(go.text).length, 0);
+    assert.equal(stopReason(go.text), "end_turn");
+    assert.ok(!agyLog().some(e => e.method === "session/cancel"));
+    assert.equal(prompts().filter(p => p === "delegate workers").length, 1);
+    assert.ok(!r.pool.questions.has(MAIN));
+    assert.ok(!r.pool.compactOwed.has(MAIN));
+  } finally { await r.close(); }
+});
+
+test("a failed compaction releases the launch timeout; missing results still settle the turn", async () => {
+  const cwd = workdir();
+  const r = rig(undefined, { taskCardMs: 450 });
+  try {
+    const first = [user("delegate worker"), TYPES];
+    const card = await serve(r.adapter, request(cwd, first));
+    fs.writeFileSync(path.join(state, "fail-next"), "");
+    const compact = await serve(r.adapter, request(cwd, [...first, cardMessage(card.text), user(COMPACT_INSTRUCTION)]), { session: "s-launch", compaction: true });
+    assert.notEqual(compact.status, 200);
+    assert.ok(r.pool.questions.has(MAIN));
+    assert.ok(!r.pool.compactOwed.has(MAIN));
+    await new Promise(resolve => setTimeout(resolve, 1_200));
+    assert.ok(!r.pool.questions.has(MAIN));
+    assert.equal(r.pool.turns.size, 0);
+  } finally { await r.close(); }
+});
+
+test("Stop during a slow compaction withdraws the launch immediately and the summary cannot revive it", async () => {
+  const cwd = workdir();
+  const r = rig();
+  try {
+    const first = [user("delegate worker"), TYPES];
+    const card = await serve(r.adapter, request(cwd, first));
+    fs.writeFileSync(path.join(state, "slow-summary"), "");
+    const compact = serve(r.adapter, request(cwd, [...first, cardMessage(card.text), user(COMPACT_INSTRUCTION)]), { session: "s-launch", compaction: true });
+    const until = Date.now() + 3_000;
+    while (r.pool.turns.size < 2 && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(r.pool.turns.size, 2);
+    const stopped = r.pool.steerStop(MAIN);
+    assert.ok(stopped);
+    assert.ok(!r.pool.questions.has(MAIN));
+    await Promise.all([stopped, compact]);
+    assert.ok(!r.pool.questions.has(MAIN));
+    assert.equal(r.pool.turns.size, 0);
+  } finally { await r.close(); }
+});
+
 test("a compaction between the Agent calls and their result: agy's turn goes on, its call is told the app did not say, and a notification beside the summary is told once", async () => {
   const cwd = workdir();
   const r = rig();
@@ -543,6 +613,35 @@ test("a compaction between the Agent calls and their result: agy's turn goes on,
   } finally {
     await r.close();
   }
+});
+
+test("first delegate behind a task card uses the agent listing first supplied alongside the card result", async () => {
+  const cwd = workdir();
+  const r = rig(undefined, { delegateWaitMs: 100 });
+  try {
+    const tools = [AGENT_DEF, { name: PLAN_TOOL, description: "Keep the task list.", input_schema: { type: "object" } }];
+    const first = [user("plan then worker")];
+    const card = await serve(r.adapter, request(cwd, first, tools));
+    const [list] = toolUses(card.text);
+    assert.equal(list?.name, PLAN_TOOL);
+    // The delegate call arrives while the app still holds the first task card. Only its reply lists the types.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(r.bridge.poll("s-launch").jobs.length, 0, "no premature mod job");
+    const history: unknown[] = [...first, cardMessage(card.text), results([{ id: list!.id, text: "Plan shown." }]), TYPES];
+    const next = await serve(r.adapter, request(cwd, history, tools));
+    const uses = toolUses(next.text);
+    assert.equal(uses.length, 1);
+    assert.equal(uses[0]!.name, "Agent");
+    assert.equal(uses[0]!.input.subagent_type, "ripple:auto");
+    assert.equal(uses[0]!.input.run_in_background, true);
+    history.push(cardMessage(next.text), results([{ id: uses[0]!.id, text: launched("aPlan00000000001") }]));
+    const rest = await serve(r.adapter, request(cwd, history, [AGENT_DEF]));
+    assert.equal(rest.status, 200);
+    assert.equal(r.bridge.poll("s-launch").jobs.length, 0);
+    assert.equal(r.bridge.hasInflight("s-launch"), false);
+    assert.equal(r.bridge.launchedWorker("s-launch", { taskId: "aPlan00000000001" })?.description, "Review the plan");
+    assertNothingOfClaudeCode();
+  } finally { await r.close(); }
 });
 
 test("agy's workers queued behind a task card whose result comes in plan mode start through the mod, never as Agent calls in plan mode", async () => {
@@ -769,9 +868,12 @@ test("agy stops a worker it started as a Claude Code agent: the mod is told its 
     assert.match(quiet.outcome.note ?? "", /agy not run/);
     assert.equal(prompts().length, count);
     assert.ok(lines.some((line) => /1 notification of workers agy stopped; not told to agy/.test(line)), `logged: ${lines.join(" | ")}`);
+    // Its response says so in a line, as Claude answers a stopped agent's notification: an empty one made Claude Code
+    // ask again for "visible output" (2026-12-16 18:16:59, cdede7db).
+    assert.equal(answer(quiet.text), "✓ Stopped: UI check");
 
     // Beside another worker's report only that one is told, and a stopped agent's later report (it woke again) likewise.
-    const more = [...afterRestart, assistant(answer(toldBefore.text)), woke(gone, notification({ taskId: "aAPI000000000002", toolUseId: uses[1]!.id, summary: "Agent \"API check\" finished", result: "API fine" }), notification({ taskId: "aUI0000000000001", status: "completed", summary: "Agent \"UI check\" finished", result: "UI LATE REPORT" }))];
+    const more = [...afterRestart, assistant(answer(toldBefore.text)), woke(gone), assistant(answer(quiet.text)), woke(notification({ taskId: "aAPI000000000002", toolUseId: uses[1]!.id, summary: "Agent \"API check\" finished", result: "API fine" }), notification({ taskId: "aUI0000000000001", status: "completed", summary: "Agent \"UI check\" finished", result: "UI LATE REPORT" }))];
     const told = await serve(r.adapter, request(cwd, more));
     assert.equal(told.status, 200, told.text);
     assert.equal(prompts().at(-1), `Worker 'API check' (job ${apiJob}) finished (completed): API fine`);

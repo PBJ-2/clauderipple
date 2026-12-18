@@ -123,6 +123,31 @@ export function providerModelWindow(cfg: Config, model: string): number | undefi
   return declaredModelWindow(cfg, model);
 }
 
+/**
+ * The context window of one provider's model, or undefined when nothing states it. For judging a
+ * failover target (issue #207): the by-name lookups above resolve a bare model id to whichever
+ * provider the router would route it to, which is another provider's figure when two declare the
+ * same id. Here the provider is given, so the figure is its own: the operator's picker window
+ * (by the `provider:model` entry, or by the bare id when that id resolves to this provider), then
+ * the ChatGPT live catalogue (qualified, so it is asked of this provider), then the `contextWindow`
+ * this provider declares for the model (dated and undated ids match, as above).
+ */
+export function targetModelWindow(cfg: Config, provider: string, model: string): number | undefined {
+  const configured = cfg.providers[provider];
+  if (!configured) return undefined;
+  const id = model.split("@")[0]!;
+  const qualified = `${provider}:${id}`;
+  const undated = id.replace(/-\d{8}$/, "");
+  // A bare picker entry speaks for this model only when it routes to this very provider and model: a
+  // model link can send the bare id to a sibling model of the same provider.
+  const bare = resolve(id, {}, cfg);
+  const picker = pickerWindowOverride(cfg, qualified) ?? (bare?.provider === provider && bare.model.split("@")[0] === id ? pickerWindowOverride(cfg, id) : undefined);
+  // The exact id first, as `providerFor` dispatches it; another dated revision only when none is exact.
+  const declared = (configured.models?.find(m => m.id === id) ?? configured.models?.find(m => m.id.replace(/-\d{8}$/, "") === undated))?.contextWindow;
+  const known = picker ?? chatgptModelWindow(cfg, qualified) ?? declared;
+  return typeof known === "number" && Number.isFinite(known) && known > 0 ? Math.floor(known) : undefined;
+}
+
 /** Provider-bound capacity, shared by bootstrap's keys and the context-window API. */
 export function resolvedModelWindow(cfg: Config, id: string, nativeWindow?: number): { model: string; provider: string | null; contextWindow: number | null } {
   const base = id.split("@")[0]!;

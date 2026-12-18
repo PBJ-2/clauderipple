@@ -19,18 +19,20 @@ import { claudeChoices, rungAbove, rungOf, tickedChoices } from './ladder'
 // which the mod checks but never re-reads as language. A wrong call is fixed in the criteria or the
 // review, not by moving the decision again.
 export const AUTO_DESCRIPTION = 'Delegate tasks here. Put the tier, and a domain word when it applies, on the prompt\'s first line: ' +
-  '[[ripple: light]], [[ripple: standard]], [[ripple: hard]] or [[ripple: max]]; light = lookups, mechanical edits, one small fix; ' +
-  'standard = carry out a designed change (even across several files), research, summarize, read-only review; ' +
-  'hard = subtle debugging, security review, or work where a wrong call is costly; max = planning or architecture where the deliverable is the decision itself. ' +
-  'Size, file count or the brief\'s warnings do not by themselves make a task hard. Add ui only for visual design, work a person weighs by eye: how a screen, page, illustration or graphic looks. ' +
-  'Within ui, standard = follow an existing concept or design closely, or a simple visual change, as in [[ripple: standard ui]]; hard = design from scratch, or a key screen whose look matters, as in [[ripple: hard ui]]. ' +
-  'Work beside the visuals that needs no visual judgment takes no domain word: installing or wiring finished art, filling an existing template with content, restoring, porting or translating existing UI code, UI bug fixes, running or capturing the app. Add backend for server, API or database work. ' +
-  'Add review when the task is a read-only adversarial review (red team) of finished work that reports defects, as in [[ripple: hard review]]. ' +
+  '[[ripple: light]], [[ripple: standard]], [[ripple: hard]] or [[ripple: max]] (default is standard — move up or down only when a condition below fits).\n' +
+  '- light: no judgment needed — lookups, log checks, applying finalized copy/translations, re-running tests/builds after fixes, mechanical bulk edits (even across many files).\n' +
+  '- standard (default): defined implementation (even across many files), fixing bugs whose cause/location is known (including red-team fix rounds), refactors, multi-file research/summaries, fresh 2nd-round review checks. Size, file count, or warnings in the brief do NOT make a task hard.\n' +
+  '- hard: open-ended difficulty — debugging an unknown root cause, loosely specified multi-module features, tricky state/concurrency/performance work, 1st-round adversarial review.\n' +
+  '- max: highest difficulty, high stakes, or core design — security/auth/payment/data-migration changes where a mistake is costly, retrying a hard bug a prior worker failed to solve, cross-system root-cause puzzles, architecture or protocol design.\n' +
+  'Domain words (optional; add only when they fit):\n' +
+  '- ui: ONLY for visual design weighed by eye (how a screen, page, illustration, icon, banner, or graphic looks). Use [[ripple: standard ui]] when following an existing concept/design or for a simple visual tweak; use [[ripple: hard ui]] when designing from scratch or for a key screen/art set (ui has two levels, so use hard ui, not max ui). Do NOT add ui for non-visual work around UI: UI bug/flicker fixes, safe-area/platform plumbing, wiring finished art, filling an existing template, porting/translating UI code, red-team fix rounds, or building/running/capturing/QAing the app.\n' +
+  '- backend: server, API, or database work (pick the tier by difficulty — do not default backend to hard).\n' +
+  '- review: read-only adversarial review (red team) of finished work that reports defects — [[ripple: hard review]] for full 1st-round review, [[ripple: standard review]] for small changes or fresh 2nd-round fix verification.\n' +
   'With no marker the task runs as general standard. The owner\'s ladder picks the model for the tier. ' +
   'Name a model instead only when the user asked for it for this task, or a written rule (CLAUDE.md, a memory file) assigns it to this step: ' +
   'put [[ripple: <worker agent name or opus/sonnet/haiku>@<effort>]] on the first line and on the second line "Model reason: user \\"<the user\'s exact words>\\"" or "Model reason: rule <file> — <the rule>". ' +
   'A model without a reason, or a quote the user did not say, is refused; never carry a model over from an earlier task. A standing pin the user set ("앞으로 솔로") is applied for you. ' +
-  'Write the Agent description as the task alone, with no model or effort in front. If an attempt failed, say so when delegating again. ' +
+  'Write the Agent description as the task alone, with no model or effort in front. If an attempt failed, say so when delegating again (and escalate one tier if it was a difficult bug). ' +
   'A brief states the scope, what must not be touched, the done criteria and how to verify them. Read the report for whether it did what was asked before using it. ' +
   'Continue a worker with SendMessage only within 5 minutes of its last reply; later start a new one with a summary of what is done and what is left.'
 

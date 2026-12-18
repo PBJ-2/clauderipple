@@ -1760,6 +1760,33 @@ tight, and nothing at 100 or more.
     that the turn is committed, because replacing a half-sent stream splices two answers together.
     A credential is tried at most once per turn, and a failure that is the request's own fault is
     not retried at all, so a bad body cannot walk the whole pool.
+  - **A count_tokens request never charges or credits the pool, and a failover never lands on a
+    fallback too small for the request (2026-12-18, issue #207).** Measured: a route
+    `claude-fable-5-2` → one signed-in Claude account, `fallbacks` a gateway model declaring
+    `contextWindow: 65536`. A burst of `POST /v1/messages/count_tokens` had one request fail to
+    connect (ETIMEDOUT); the passthrough charged it to the account as a connect failure (the ten-second
+    rest above), the next real turn found no usable account, took the fallback
+    (`FAILOVER … reason=provider_unusable`), and the gateway answered 413 "Request too large" to a
+    session several times its window. Anthropic rate-limits token counting apart from message
+    creation, so a counting request says nothing about whether the account can answer a turn.
+    Rule 1: every pool charge and credit a request makes (`penalise`, `succeed`, `recordOutcome`, on
+    the native, anthropic-compatible, openai, google, command-code, grok and agy paths) goes through
+    three guards in `Proxy.handle` (`chargeCredential`, `creditCredential`, `noteOutcome`) that do
+    nothing for `/v1/messages/count_tokens`, as `providerHealth.observe` already skipped it. A real
+    `/v1/messages` connect failure still rests the account exactly as above. The Claude account
+    bookkeeping that is not the pool (`claudeAccounts.reject`/`noteAnswer` on a 401) is unchanged.
+    Rule 2: `selectTarget`, the ladder-sticky branch of `chooseTarget` and `unwrittenFallback` skip a
+    fallback whose window is known (`targetModelWindow` in `picker.ts`: the operator's picker window
+    for that provider's model, else the ChatGPT live catalogue, else that provider's declared
+    `models[].contextWindow`, looked up by the fallback's own provider, never by model id alone) and
+    smaller than the request's estimated input (`estimateInputTokens`, characters / 4 over system,
+    messages and tools with each base64 image counted as 1,600 tokens instead of its text — read as
+    text, one screenshot is hundreds of thousands of "tokens" and would hold every fallback back from
+    a short session; computed once per request and only when a fallback with a known window is
+    judged). An unknown window is not a reason to skip. When no fallback fits the primary is kept,
+    as with nothing usable (above). Each skip logs `FAILOVER skip <provider>/<model>: request ~N
+    tokens > window W`. Not done: retrying the primary after a fallback's 413. Tests:
+    `proxy-failover.test.ts` (`#207`), the count_tokens and skip cases confirmed red first.
   - Covered by `test/proxy-failover.test.ts`, which drives a real proxy rather than the state
     machine: rotation, the exhausted-pool header, the cancelled turn, failover, the ingress-only
     refusal, the same-turn retry, its stopping condition, and a 400 not being retried. Three were
@@ -3010,6 +3037,54 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   read-only home) leaves the old digest on disk, so that turn replays into a fresh session instead, the
   key is marked unusable in memory (never continued again by this process) and the router logs it. A
   continued session whose claim fails right before the prompt is not prompted (503, unwritten).
+  **A fork continues its parent's agy session (2026-12-16).** When the person edits a stopped or earlier
+  message and resends it, the Claude app goes on under a *new* session id, so the key had no record and
+  the conversation replayed into a fresh agy session (incident 2026-12-16: parent `0370d64b…` bound to
+  agy `44ba0bbb…`, fork `cdede7db…` got a new agy session `e899ed2e…`). Owner: a fork after an edit is
+  the same conversation to the person. Source: the fork's own transcript
+  (`~/.claude/projects/<folder>/<new id>.jsonl`) carries near its head (row 6, before the first
+  request's rows) `{"type":"derived-from","v":1,"sessionId":<new id>,"sessions":[…]}`, entries
+  `{"type":"claude_code_session","id","via"}` with inherited lineage (`clear`, `compact`, `launch` with
+  `started`, and `fork`); a fork of a fork lists both forks, older first (observed across the local
+  transcripts 2026-12-16). `forkParent` (transcript.ts) reads the first 64 KiB only: the last `fork` or
+  `clear` entry naming another session decides — `fork` gives the parent, `clear` (also a fork then
+  cleared) gives none; `launch` entries are ignored. On a main-session turn (never a compaction or a
+  worker) whose key has no record, under the parent's lock (a cut turn still settling is waited for up
+  to `settleMs + sendNowMs`; a parent turn waiting on a card is not), a parent record with the same cwd is
+  **moved** to the new key (`BindingStore.move`, one write; never copied, so two Claude Code
+  conversations never steer one agy session). The moved record is rewritten (`forkedRecord`): the `cut`
+  and `interrupted` marks go, so the fork's turn is never read as Claude Code's "send now" (an edit that
+  begins with the stopped words would hand agy only the appended words), a resume or a message after a
+  stop; and every pending item whose card or message the fork's history does not hold goes
+  (`steerPending` entries, `relayOpen` stored results, `question`, `planWrite`), so nothing the edit
+  withdrew reaches agy. A steer's words are looked for only in the person's own earlier words (their
+  messages and the words of Claude Code's mid-turn notes: `forkHistory`), never in an assistant reply or
+  a tool result, which may quote anything. The turn then goes the rewind path (`continuation`): "The
+  person went back to an earlier point …, right after …", and, when the parent's last turn was a turn the
+  person stopped or that was cut (its `interrupted` mark, kept as `Binding.cutBefore` across the fork's
+  rewrite; not an interrupted in-session compaction, which also leaves the digest cleared),
+  "Your last turn was stopped or cut off before it finished and is withdrawn too, with
+  the message it answered. What it already did stays as it is …", then the edited message in full.
+  The parent's warm process is **handed over** to the fork (`AgyPool.rekey`; the commands it left
+  running, kept until `backgroundUntil`, go on and the turn continues it warm); one still serving a
+  turn is closed when that turn ends (`retire`). Its worker MCP is retargeted to the fork
+  (`WorkerMcpHandle.retarget`) and the bridge follows (`WorkerBridge.follow`), job by job, as things stand
+  at that moment (each job has an `owner`, persisted; there is no session-level route, so the parent,
+  reopened on an agy session of its own, keeps the workers it starts afterwards, and chained forks carry
+  a job to the latest fork with no hop limit): unseen reports (their queued and submitted marks reset,
+  so they are offered and steered to the fork again), kept wait results, the finished and launched
+  workers (their later reports and stops) and the unfinished jobs move to the fork. A queued (unclaimed)
+  job moves to the fork's mod and takes the fork's lifetime; a running one stays with the mod that
+  claimed it (its session id is what that mod says, and it runs in the parent's Claude process; its
+  claim, progress and complete calls are unchanged), but its report, agy's waits and stops for it, and
+  its end through the fork's `endSession` belong to the fork, and the parent's end does not cancel them.
+  An inherited Claude Code `Agent` is stopped by the capability of the mod that launched it (the
+  parent's), not the fork's. Limits: a worker launched as a Claude Code `Agent`
+  call reports to the parent's Claude session as a `<task-notification>`, which the fork never receives
+  there; a parent session that ends still cancels its workers. Log:
+  `Claude Code session <new> forked from <parent>; continuing <parent>'s agy session <id>`; a parent
+  with no record, another folder, or a running turn leaves the fork a fresh session, said in one line.
+  The parent, if the person goes back to it, then has no record and starts fresh.
 - **Process and session.** One `agy acp` per live conversation, spawned in the session's cwd, in its own
   process group, with the delegate's deny-list environment (`agyEnvironment`: no `ANTHROPIC_*`,
   `OPENAI_*`, `GEMINI_*`, `CLAUDERIPPLE_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`…, no proxy
@@ -3032,6 +3107,119 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   2026-12-09); the session then takes `accept-edits` instead (logged as a warning, not asked for `auto`
   again by that process) and the turn runs — the router still allows what agy asks, as in `auto`. A
   refusal that is a stall, or a client that left, still fails as any setup request does.
+- **Terminal sandbox follows the person's permission mode (2026-12-16, owner decision).** agy's `auto`
+  runs every command in its OS terminal sandbox, which refuses paths outside the workspace (`~/.config`,
+  `~/Library/Application Support`, `~/.docker`, `~/.kube`…; agy changelog), so requests
+  that work in a bypassed Claude Code session failed only on Gemini (seen 2026-12-16: `zsh: operation not
+  permitted: ps`, `open ~/.config/gh/config.yml: operation not permitted`, `~/Downloads`, `~/.claude`, the
+  Obsidian vault). *Sources:* Antigravity docs, "CLI commands" (antigravity.google/docs/cli/reference,
+  read 2026-12-16): `enableTerminalSandbox` defaults to `false`; `auto` *requires* the terminal sandbox and
+  turns it on; `--sandbox` turns it on for one session; and "Settings" (antigravity.google/docs/settings):
+  the sandbox cannot be off while in Auto mode. agy 1.5.32's changelog: ACP `auto` "runs commands in the
+  terminal sandbox"; `agy acp --help` offers `--sandbox` (on) and `--dangerously-skip-permissions`, no
+  flag or `--settings` to turn it off; the ACP session config offered model, thought_level and mode only
+  ("Native subagents", measured 2026-12-10; not re-measured on 1.5.32).
+  So the off switch is agy's own non-auto mode. The sandbox is off for a turn only when both hold (security
+  round 2026-12-16):
+  - the mod's **newest** permission-mode report says `bypassPermissions`, names a turn, and is under 6 min old
+    (`Proxy.bypassReported`, `MODE_REPORT_MS`, `POST /api/agy-permission-mode`). Every report replaces the
+    previous one, a report that could not read the mode included, so leaving bypass or a mode the mod cannot
+    read turns the sandbox back on from the next request. The mod reports before every request of an `agy-`
+    model, and for any other model (a Model Links route) once per mode and turn and again after 5 min
+    (`modeReportDue`, judge.ts), so the 6 min bound outlives every report it expects. A report is not used up
+    by a request: the first round of this rule (2026-12-16) took it once, which let a side request (token
+    count, title) or an unreported Model Links step turn the rest of a bypass turn sandboxed and restart agy
+    (review round 2; owner's ruling). A `bypassPermissions` remembered from a report without a turn
+    (`permissionModeOf`) never unsandboxes;
+  - the request is a main session's. A worker's turn carries no report and always runs `auto`; a compaction
+    runs `default`, where its requests are denied, as before.
+
+  The turn then runs in the router's `unsandboxed` mode: agy's `accept-edits` (`UNSANDBOXED_AGY_MODE`), every
+  permission request allowed at once with no card, as in `auto` (`ordinaryAgyMode`, `agyModeFor`, cards.ts;
+  `decidePermission`, index.ts). Everything else is as before: `auto` stays sandboxed, and a bypass the request's
+  report does not confirm is taken as `auto`. A card's continuation decides the mode again (`ordinaryMode`):
+  `unsandboxed` goes on only with a bypass report for that request, anything else is set back first. While a
+  switch is pending (`configure` is async), each permission request follows the stricter of the current and the
+  pending mode (`policyMode`), so leaving bypass holds from the moment it is known, not when agy confirms it.
+  Going back to sandboxed is always done in-process. On agy's refusal of `auto` (no OS sandbox on the machine),
+  the `accept-edits` fallback is allowed as in `auto` (owner's ruling 2026-12-16): the router's policy is still
+  `auto` (`decidePermission`).
+
+  **Auto to bypass.** A process once set to `auto` (`AgySession.sandboxedOnce`) is not given an `unsandboxed`
+  turn in place: whether leaving `auto` turns the sandbox off inside the same process is not measured. It is
+  restarted on the same agy session (`session/resume`, binding kept, logged "…restarted without it on the same
+  agy session"), and the router waits up to 5 s (`EXIT_WAIT_MS`) for the old process to exit first. A process
+  holding commands agy left running in the background (`backgroundUntil`, e.g. a dev server) is kept instead:
+  its mode is switched in-process, its sandbox may stay on, and a later bypass turn restarts it once it holds no
+  such commands (logged). A switch into bypass in the middle of a turn is in-process too, so that turn's commands
+  may still be sandboxed (not measured), and the restart comes at the next bypass turn.
+
+  *Not verified live* (no quota spent): that a command in ACP `accept-edits` runs outside the sandbox; it
+  holds only while the person's `~/.gemini/antigravity-cli/settings.json` leaves `enableTerminalSandbox`
+  unset or `false` (it was unset on 2026-12-16), since `agy acp` takes no per-session settings.
+- **agy updated under a running process (incident 2026-12-16).** The router spawns agy as its own child,
+  so macOS TCC judges agy's file access under the router's identity. agy replaced `~/.local/bin/agy`
+  (1.5.31 → 1.5.32) at 15:50 while a process started at 15:46 stayed in the pool for hours; when TCC's
+  cached verdict for the router expired (17:13, 18:34) the re-check ran against that process, tccd logged
+  `proc_pidpath_audittoken() failed … No such file or directory`, cached a DENY, and every agy under the
+  router then got "operation not permitted" on the session's own folder (`~/.gemini/antigravity-cli/log/
+  acp-server-*-<pid>.log`: no EPERM before 17:13, all after). Now each process records its executable at
+  spawn (`AgyBinary`: `realpath` of the `cli` path, device, inode, size, mtime; read just before the
+  spawn), and `AgySession.outdated()` compares it with the file now (a vanished file counts). The pool
+  checks every live process every 30 s (`BINARY_CHECK_MS`, `AgyPool.checkBinaries`) and before every turn
+  (`take`): an idle outdated process is closed at once, **background commands included** (`backgroundUntil`
+  is not honoured for it: the stale process is the hazard that cuts every agy session's file access, which
+  outweighs a dev server the next turn can start again; the log line says the commands ended); one serving
+  a turn finishes it and is closed in `done` instead of kept warm; `take` never hands a turn to one (it is
+  killed and the turn reopens the same agy session on the new binary); a fork's `rekey` does not hand one
+  over. The identity is rechecked once more right after setup, before the prompt is sent (`AgySession.outdated()`
+  in the adapter): a replaced process is then closed and the agy session reopened in a new one before anything
+  is sent. Every reopen (this one, or the auto→bypass restart above) waits up to 5 s (`EXIT_WAIT_MS`,
+  `AgyPool.exited`) for the retired process to exit, then goes on with a warning. One `warn` line per process: `closed agy process <pid> (session <id>) <while idle | as its turn
+  ended | before its next turn>: it runs an agy binary that is no longer installed — <reason>`.
+  `AGY_CLI_DISABLE_AUTO_UPDATE` appears in agy 1.5.32's binary strings, but neither the docs nor the
+  changelog describe it, so the router does not set it.
+- **agy signed in to another account (incident 2026-12-17, `login.ts`).** agy reads its sign-in once, at
+  process start (`keyringAuth: loaded unified token`, then `applyAuthResult: email=…` in the process's own
+  `~/.gemini/antigravity-cli/log/acp-server-<time>-<pid>.log`; the pid is the `agy acp` process's, checked
+  against the live processes). The owner signed agy into another Google account at 17:18:04 KST; the
+  router's warm processes (started 16:29, 17:01, 17:07) kept the old one and every turn failed with 429
+  "Individual quota reached" on it, until they were killed and the pool reopened each conversation
+  (`session/load`) in a new process on the new account. Now such a process is retired exactly as one on a
+  replaced binary (above: idle closed at once, a busy one when its turn ends, `take` never hands it a turn,
+  `rekey` never hands it over; the binding is kept); the log line reads `it runs on an agy sign-in that is
+  no longer current — <reason>` and never names the account.
+  *Signal, measured on macOS.* The sign-in lives in the login keychain (service `gemini`, account
+  `antigravity-unified`). Its metadata (`security find-generic-password -s gemini -a antigravity-unified`,
+  no `-g`/`-w`: attributes only) changes on a sign-in (`mdat` 17:18:04, `cdat` kept) **and on agy's
+  token refresh** (about hourly per process: process 18127's refresh at 16:34:19 re-created the item,
+  `cdat` 16:34:19, and rewrote `antigravity-oauth-token-unified` the same second; a refresh whose keychain
+  save fails, exit 45, falls back to that file), so a changed stamp never retires anything by itself: it
+  only asks which account is signed in now. That is one `agy --log-file <tmp> usage --output-format json`
+  (3.1–3.5 s, no session, no tokens, the subcommand usage.ts already runs), whose log names the account;
+  each process's own log names its account. Accounts are compared as a hash (sha256 prefix), never logged.
+  The incident's process 18127 (old account) hashes differently from the probe at 17:31; the three live
+  processes started after the sign-in hash the same as the probe.
+  *Event-driven only (owner, 2026-12-17), never polled.* The watch (`fs.watch` on `~/Library/Keychains`,
+  the folder, since a keychain write replaces the database by rename: measured on a throwaway keychain,
+  every `add-generic-password` and `-U` update fired `rename` events for the database's name) is armed when the pool
+  takes its first process and closed when it holds none. An event is debounced 1 s, then the stamp is read
+  once (`security`, 10–25 ms); only a changed stamp runs the probe, at most one at a time. Measured noise:
+  no event on `login.keychain-db` in 200 s of ordinary use (17:27–17:30). Reading a process's account is
+  one folder listing and a 256 KB head read, once per process. The 30 s binary check and `take` only use
+  what the watch last learned (no spawn). While a changed stamp waits for its probe, nothing is retired
+  on the pending change alone (a token refresh must not cost a warm process and its background commands):
+  the adapter instead waits for the check to settle (`AgyPool.loginSettled`, at most 6 s, no wait when
+  nothing is pending; a timeout hands the turn on as it is) right before `take`, which then goes by the
+  confirmed verdict only. A switch confirmed while a taken process is being set up is caught by the
+  adapter's recheck after `configure` (`AgyPool.stale`, binary or sign-in; logged by cause) and reopened
+  as for a replaced binary. A stamp that moved while the probe ran (a sign-in after the probe read its
+  account) is not adopted as checked: the probe runs once more (one extra round per event, so the probe's
+  own refresh cannot loop). A probe that cannot tell the account after a stamp change forgets the account
+  now (nothing is retired) and keeps the earlier stamp, so the next keychain event asks again. Anything unread (no keychain item, no log line, a failed probe, a
+  missed event) retires nothing, the behaviour before. Windows and Linux: no signal was measured, so
+  nothing is watched there and nothing changes. Not done: retrying a turn that agy refused with a quota or
+  sign-in error before writing anything on a fresh process (it would need the adapter's failure path).
 - **Native subagents (2026-12-10, `guard.ts`; allowable per provider since 2026-12-11,
   `native-subagents.ts`).** Refused by default as below; the provider's `nativeSubagents: true`
   (dashboard: the Antigravity agent form's checkbox) allows them, further down. agy can start subagents of its own (`invoke_subagent`,
@@ -3210,6 +3398,38 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     (`answeredAt` on the record, `at` in `pool.answered`): requests.jsonl 2026-12-08..12-11 shows Claude
     Code's retries 0–1 s after a 529/502/drop and 9–17 s after a 429 (n=15, none later). The same
     request later is the person's rerun after a rewind, and runs.
+    **A cut on the router's side continues (2026-12-16).** When the turn failed on the router's side
+    after agy took it in and started work (the watchdog stopped it, or agy's process or connection was
+    lost; not quota, rate or a broken model stream, which a resend would meet again), the record keeps
+    `resend` (the request's hash, why, the titles of the tools agy started) and the request's state is
+    `resumable`, not `cut`. Claude Code's retry is no longer refused: it continues the same agy session
+    (`resuming`, label `resent after the router cut the turn`), and agy is told only `resendTask`: the turn
+    was cut, the request carries nothing new, what it had started already ran and is not to be run again,
+    then finish. The task is not handed again. On the record, so it holds across a router restart. The
+    mark is honoured only within `retryWindowMs` of the cut (`resendOf`, the duplicate check's window,
+    for the prompt and the session choice alike): the same request later is the person's rerun after a
+    rewind and runs as a new turn with its task. The continuation's claim carries the mark over and only
+    a continuation that ends normally drops it; one that fails itself (also with nothing started, also
+    before agy took its note in) keeps it, adds what it started and stamps it anew, so the next resend
+    is again no new task and the commands of the first turn are never run twice. If agy cannot reopen
+    the cut session (the fallback to a fresh one), that session is given the request's own task and a
+    note that an earlier session was cut and its tools may already have run (`resendFreshTask`), never
+    the continuation note alone. The failure's message tells the person a resend continues the session. Evidence:
+    TabRipple session 8bbdd46b, router.log 2026-12-15 13:52:52 KST: "agy silent 600s; stopped after agy
+    acted", 529, then "a resent request was refused" 409 0.0 s.
+  - *A command agy waits on is no silence (2026-12-16).* agy's prompt stays open, silent, while a command
+    it waits on runs: one in the foreground, or one sent to the background with `NotificationTimeoutSeconds`
+    (agy's answer may already be out). At the watchdog such a call (`liveRuns`, agy's process alive) keeps
+    the turn: a thinking line `⏳ still running (N min): <title>` goes out each watchdog window, the reply's
+    pings keep the connection, and nothing is cancelled. The bound is the call's notification timeout,
+    `backgroundMs` at most; past it, and for a daemon or a background command agy did not ask to hear
+    from, the watchdog stops the turn as before. A result that carries an exit code is a command that
+    ended (`leavesBackground`), whatever its output says: a `grep` that printed "still running" holds
+    nothing up. Evidence: agy brain 547851ae step 956 (2026-12-15
+    13:42:36 KST): `run_command` with `WaitMsBeforeAsync: 1500, NotificationTimeoutSeconds: 3600` (a
+    benchmark waiting up to 30 min for the screen lock), step 957 agy's answer, then nothing over ACP; the
+    watchdog cancelled at 13:52:52 and step 960 records the task cancelled. Test: `antigravity-agent.test.ts`
+    ("a command agy waits on that runs past the watchdog is no silence …").
   - *Stop.* `steerStop` withdraws whatever card agy's turn waits behind (task list, `update_plan`,
     question, plan, permission, relayed call, steer point), as at its deadline: agy is told the card was
     cancelled, its prompt cancelled, its workers stopped, and the conversation as Claude Code holds it
@@ -3308,7 +3528,18 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     answer per session (`modCaps`). For a launched worker of a session whose mod has not announced it (an
     older mod, or none has polled since a router restart), `stop` changes nothing and `stop_workers` says
     "not stopped. This Claude session's ClaudeRipple mod cannot stop it until the Claude session is restarted.
-    The worker keeps running and its report will still come to you." *Request.* From a mod that can, `stop`
+    The worker keeps running and its report will still come to you." That is what a session opened before
+    the capability (an already-open session on an older mod) gets, and only its restart (which loads the
+    current mod) changes it: 8bbdd46b's agy said so after "allowed MCP Tool stop_workers" at 12-15 11:06:46
+    and 13:33:17, with no "ended the agent" after either. An inherited agent whose launching session's mod
+    has not polled for `modAliveMs` (15 s) is answered `unreachable` ("the stop could not be delivered").
+    **The launching session keeps polling while its agents run (2026-12-16):** an idle session's mod used
+    to stop polling once it had no turn and no bridged job, so a fork's stop of an agent the parent
+    launched was never deliverable. On an Antigravity agent model, an idle mod with an agent of its own
+    still `running` now polls at most every 5 s (`IdleAgentPoll`, register.tsx `pollWorkerJobs`), inside
+    the router's 15 s window. Not observed in the logs (`stop_workers` results are not logged); test:
+    test/mod/worker-bridge.test.ts "an idle session whose agents still run looks every 5 s …".
+    *Request.* From a mod that can, `stop`
     sets `Launched.asked` and answers a *request*, never "stopped": "stop requested; the app is ending this
     worker. Once it has, its report will not come. If the worker had already finished, its report still comes."
     (the agent id not yet known: "stop requested; the app has not yet said which agent runs this worker, so it is
@@ -3494,7 +3725,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     bridge's choice (`resolveBridgeSubagentType`): `ripple:auto` when listed, else a listed type named
     after the model asked for, else `general-purpose` (the router cannot read the mod's routing switch;
     `ripple:auto` is listed only while the mod registers it). The mod's `agent.spawn` hook then routes,
-    picks and lists it as it does the main session's own `Agent` calls. The card is `auto` (`launch:
+    picks and lists it as it does the main session's own `Agent` calls. For a user-quoted worker model
+    reason, the mod keeps the same ten human messages across main compactions: `removedWords` takes
+    only the missing prefix from the pre-compaction transcript and `requestPick` appends the visible
+    suffix before trimming to ten. A summary is not evidence. The two most recent submissions (including
+    mid-turn prompts) are checked separately as before. This is not a standing model pin. The card is `auto` (`launch:
     true`): agy keeps working, later output is held, and the result request continues the answer. Claude
     Code's launch text never reaches agy: only the agent id is read (`launchedAgentId`), and agy's
     waiting call is answered in the router's words (`formatLaunch`: "[<description>] (status: running |
@@ -3502,7 +3737,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     finishes.", with `RUNNING_NOTE`; an error result is "(status: failed) The app could not start this
     worker: <reason>", the reason a category the router picks (`launchFailure`: the person did not allow
     it, a permission rule, a hook, the kind of worker not available, else "the app reported an error"),
-    never Claude Code's text). Withdrawn (Esc, a new message, Stop, no result in `taskCardMs`), agy's call
+    never Claude Code's text). While Claude Code summarizes this conversation, `pauseForSummary`
+    excludes that interval from the automatic task, images or launch card's result deadline. Overlapping
+    summaries pause once, bounded in total by `watchdogMs`; the remaining time runs again on success,
+    failure or disconnect, never rearming a settled card. Withdrawn (Esc, a new message, Stop, no
+    result in `taskCardMs`), agy's call
     is told "(status: unknown) … If it did, its report comes to you as a message" and its turn settles as
     for an images card; a result that comes after its turn is gone books the agent id (an error result
     forgets the call) and ends 200 with agy not run, unless the person's words (typed or queued) or
@@ -3510,7 +3749,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     calls and their result (the next request is Claude Code's summary alone, `compactionContinuation`) is
     no new message: agy's turn goes on and its call is told "(status: unknown) The app compacted the
     conversation before saying whether the worker started", as for task and images cards. The calls are
-    checked again as they go out (`LaunchRequest.eligible`): queued behind another card, they may go out in
+    checked and booked as they go out (`LaunchRequest.prepare`). Claude Code 2.1.345 can first list
+    agent types alongside a task card's result (2026-12-13): a delegate behind the card waits for
+    that result even without a listing, then picks from it. If the listing is still missing, the mod
+    starts the worker as before. The mod draws an empty `UserMessage` only for its own framed worker
+    notices (plugin origin ripple, not asUser, complete notice), without changing stored text, wake-up,
+    acknowledgement or delivery. A paste, another plugin and Claude's normal task rows still draw.
+    Queued behind another card, the calls may go out in
     the response to a later request; one in plan mode, without `Agent`, or no longer listing the type
     declines them (`decline`), and agy's delegate call goes through the mod. The bridge books every call
     (`noteLaunch`: call id → session, job id, description, then agent id; 500 / 24 h, in
@@ -3593,6 +3838,37 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     from the router's task cards and Claude Code's results in the request's history (`taskBookFrom`, in
     order, keys as `matchEntries` made them), and `planShownIn` restores whether the app's list was shown.
     Before, a restarted router created every task again and sent `first_task`.
+- **Worker reports (SubagentHandback) (2026-12-15).** The Claude desktop app's Claude Code 2.1.345
+  takes a subagent's report only as a `SubagentHandback` tool call; its final plain-text answer is
+  discarded, so every Gemini worker's report vanished in the desktop app (reproduced). The tool is a
+  real (not deferred) entry in the subagent request's `tools`, with one input field:
+  `{ "message": "<the whole report>" }`. Measured on a real DeepSeek worker recording: a successful
+  call's result is `{"success":true,"message":"Report delivered to your caller."}`, and Claude Code
+  then sends no further request — the run ends. Headless `claude -p` does not offer the tool and
+  passes the plain answer through unchanged, so this applies only when the request offers it.
+  Claude Code never passes its tool definitions to agy, so agy cannot call it. Instead a worker turn
+  (`work.who.agentId`, not a compaction) that offers it as an ordinary `tools` entry named exactly
+  `SubagentHandback` whose `input_schema.properties` has `message` (`offersHandback`, false for a
+  deferred-list mention or another schema, which keep plain text) ends after its normally finished
+  turn (`end.kind === "done"`, client still present) on the router's own call: `reply.toolUse` with id
+  `toolu_agyh_<24 hex>` (`isRouterToolId` holds `h`), name `SubagentHandback`, input `message` = the
+  answer text trimmed (the fixed sentence "agy ended its turn without a written answer." when there is
+  none), and the response ends `stop_reason: "tool_use"` (streamed and buffered alike; the recorded
+  stop reason too). No waiting card is made: the router's turn ends, session and record updates as
+  before. The recorded reply (`settleTaken`) keeps the report beside its text (`AnsweredCard.handback`),
+  also when the client left as agy finished, so Claude Code's retry of the request, its response lost,
+  gets the `SubagentHandback` call again with agy not run (review of this change: recorded as text alone,
+  the retry delivered plain text, which the desktop app drops). A later request that carries only
+  `toolu_agyh_` result(s) — the call's turn gone — is handled like the other late card results in
+  `handle()`, with agy not run: a successful result ends 200 with an empty `end_turn`; a refused one
+  (Claude Code's "… is not active for this agent. Write your report as plain text instead.") sends
+  that call's `input.message` from the request's history back as plain text under `end_turn`, so the
+  plain-text path delivers the report. A **SendMessage follow-up** to the same worker carries the
+  assistant message [report text + `SubagentHandback` tool_use] and the user message [its tool_result
+  + the new words]: `isRouterToolId` holds `h`, so `answersToolCalls` does not decline it as another
+  model's tool loop; `normaliseMessage`/`historyOf` see the assistant message as its report text and
+  ignore the tool_result, so the digest matches the record and the same agy session continues (no
+  replay) with only the new text as the task (`extractTask`, `cardReplies` likewise).
 - **Audit batch 2 and red-team round 2 (2026-12-11).** Beside the mode mapping, deliverables and images
   card above:
   - *Edits.* Measured with agy 1.5 and Gemini 4 Hydrogen (low effort, a temp folder): `write_file` and
@@ -3700,7 +3976,13 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   below), preceded by `Summarise the conversation only up to and including your reply / my message
   that begins "…" (the one right after my message / your reply that begins "…" and followed by N more
   messages before this request)` (`inSessionCompactionPrompt`; N from the record's chain, the message
-  before from the summarised part; an opening alone, such as "Continue", could name several messages),
+  before from the summarised part; an opening alone, such as "Continue", could name several messages).
+  **The router's own closing lines are never the cut** (`compactionCut`, 2026-12-16): a summarised part that
+  ends on one (`routerClosingTurn`: "✓ Done.", "✓ Sent: …", "✗ Not shown: …", "✗ Not run: …", the
+  notification lines), which agy never wrote or received, names agy's last real reply before it instead
+  (else the last turn that is not the router's), and N counts only what agy holds after that; the digest
+  and chain still hold the line, as Claude Code sends it back. Test: antigravity-agent.test.ts "a router
+  closing line is never the boundary of a partial compaction …",
   and writes the summary from its own memory; `/compact` would summarise the kept messages too and drop
   them from agy's own context. **A session that began with a replay** (a conversation switched to
   agy with history) got that history and the turn's message as ONE prompt, so a cut inside it, or right
@@ -3841,6 +4123,29 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   session warm. A turn that opens a session of its own drops what was owed; an in-session compaction
   does too. A router restart forgets it: the next turn then tells agy's real size, and a compaction it
   sets off runs in the session (agy's own `/compact`).
+  **A summary is one Claude Code adopts (2026-12-16).** Claude Code keeps a compaction only when the
+  answer holds a closed `<summary>` block (`hasSummaryBlock`); otherwise it fails it ("no <summary>
+  block"), sends the same compaction again, and then keeps the whole conversation. Told the transcript
+  (which opens with the instruction files and ends mid-task), agy in the throwaway session sometimes
+  starts on the work instead (reads files, `update_steps`, `git status`, refused) and writes no
+  summary. Such an answer is followed, in the same session, by one more prompt for the note alone
+  (`summaryAgain`). A compaction's text is not streamed (`Reply.withhold`): it is sent whole once the
+  attempts are over (`Reply.release`), the answer when it holds the block, else the second attempt's own
+  text alone, so Claude Code receives exactly one well-formed summary and never the first attempt's
+  (possibly an opened `<summary>` that never closed) joined to the second's. A compaction is counted
+  (`summaryOut`, `pool.compactOwed`, the told size) only when the reply holds the block; one that still
+  has none owes nothing and leaves agy's context alone.
+  The summary given while a card is out is kept on that card's wait (`QuestionWait.summary`, keyed by
+  the hash of the exact summary prompt, `work.compaction`: transcript, the person's instructions, the
+  instruction files; a compaction that differs in anything it tells gets its own): the same compaction again while the
+  same card is out gets that summary at once, agy not run, so one card-held period writes one summary
+  and owes one `/compact`. Evidence: TabRipple session 8bbdd46b, router.log 2026-12-15 10:54:46 and
+  10:54:57 KST (two throwaway compactions, agy sessions 4a6b0a08 and 6f7153b9, in=67959/67961, each ending
+  on a refused `git status`; their agy transcripts hold read_file/update_steps and no summary), then
+  10:55:13 the owed `/compact` ran; the transcript has no `compact_boundary` for either; the same again
+  2026-12-16 00:54:52/00:55:05, `/compact` at 00:55:17. Test: `antigravity-compaction-card.test.ts`
+  ("agy starts on the work instead of the summary …", "a summary that never holds a <summary> block owes
+  nothing …").
   **The request after it is no new message.** A compaction that kept the card and its result (the
   incident's first) brings that result as usual. One that kept nothing sends Claude Code's summary
   alone — its result was taken just before and is inside the summary (2.1.341: `update_plan`'s result
@@ -3928,9 +4233,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   (2026-12-11):** Claude shows images it made with the app's `SendUserFile`, which the desktop app draws
   and the phone reads from the transcript (packages/remote `sessionFileTool`). The router issues real
   `SendUserFile` tool_uses (`toolu_agyf_…`, `{files, status: "normal", display: "render"}`, **no
-  caption**) with the images agy linked (png/jpg/jpeg/gif/webp, at most 8 a call; svgs beside them),
+  caption**) with the media agy linked (png/jpg/jpeg/gif/webp/avif/bmp, mp4/webm/mov/m4v/ogv and
+  mp3/m4a/aac/wav/flac/opus/ogg/oga, at most 8 combined per call; svgs beside them),
   copies, files in the folder and files where the app opens them alike, when the request offers the tool
   and the mode is not plan (otherwise the links stay links, rewritten as above, and no card goes out).
+  **Videos (2026-12-12):** the desktop app picks a player by extension on a `SendUserFile` card. A plain
+  MP4 link instead opened the file dialog (owner's 92 MiB comparison video). Videos use the image
+  placement and recovery rules below. A file in the working directory goes by path, not through the
+  50 MiB copier; the external copy limit is unchanged. Remote uploads have their own limits.
   **Where agy linked them (owner, 2026-12-11).** Until then one card went out at the answer's end, with
   every image and a caption `Antigravity's images: <names>`: a report's `review_notice.png`, linked under
   its section, showed at the bottom under an English line the owner did not want, while Claude shows an
@@ -3994,6 +4304,28 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   empty text block, which Anthropic refuses once the conversation goes to a Claude model (2026-12-11; a
   session's transcript that day held `content:[{type:"text",text:""}]` after the images card, and Claude
   Code then asked again with "[Your previous response had no visible output…]").
+  **No content is not enough (2026-12-16):** Claude Code asks again whenever a turn's last response has
+  no text, whatever its blocks (transcripts 8e6afa58 12-12T23:32:08 and b1dfdd2b 12-11T02:00:07/02:08:08,
+  after the images card's result; cdede7db 12-16T09:16:59 after a notification-only turn agy was not run
+  for, router.log 18:16:59 "1 notification of workers agy stopped; not told to agy" with a 593-byte empty
+  response, twice). Claude ends such a turn with a sentence, so the router does: a turn whose last
+  response would show nothing though agy acted, or that follows a card whose result continued the turn,
+  ends on a closing line (`closingLine`: "✓ Sent: <file names>" after an images card that ended the
+  answer and that the app showed, else "✓ Done."), and a notification turn agy is not run for answers in a line
+  (`notesLine`: "✓ Stopped: <label>", "✓ Already reported: <label>", "✓ Passed to the session that took
+  this work over: <label>"). The line is part of the reply, so it is in `historyDigest` and the next
+  turn continues warm; a notification turn's line is written, with the digest, only when the request's
+  history matches the record and no turn holds the key (else the response stays empty as before, never a
+  mismatch), and Claude Code's resend of that turn gets the same line. A plan refused with nothing to
+  say stays empty (`closing` ""), as Claude's turn stops there. **Nothing is claimed that did not happen
+  (2026-12-16):** an images card whose result was an error (or never came) ends on "✗ Not shown: <file
+  names>" (`notSentLine`), never "Sent"; a turn with no text whose only action was a command the person
+  (or the mode) denied, with no tool run and no other card, ends on "✗ Not run: <command title>"
+  (`notRunLine`, up to three, one line each), never "Done". Tests: "images the app did not show are not
+  'Sent' …", "a turn whose only command the person denied …". Lines are English, as Claude Code's own
+  notes. Not addressed: an empty response after a compaction summary (c787073e, 23f5de54, 12-11/12).
+  Tests: antigravity-agent.test.ts (images ending the answer, the task list after the answer, notification
+  turns told before), antigravity-agent-launch.test.ts (a stopped worker's notification).
   Not verified: whether the phone host accepts the current
   scratchpad layout (`<tmp>/claude-<uid>/s/<12 digits>/scratchpad`); it serves only cwd, added folders
   and `<tmp>/claude-<uid>/<slug>/<session id>`, so a scratchpad copy may show there as a refused file
@@ -4017,7 +4349,30 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   `live: {line, at}`; no other query does, so no other session's band sees it. The band
   (`band.tsx` route slot) shows it in the last route's place while the chat works (the router's notice
   still outranks it), cut to the room like the route, written to its atom only when it changes (each
-  write redraws the band). Usage: agy's PromptResponse
+  write redraws the band). **Workers (2026-12-17).** A Claude Code subagent on agy (`agy-gemini-4-carbon`)
+  showed "토큰 – 캐시 – 도구 0 · 추론 중" on its Agents card for over five minutes while agy ran ~6 tools
+  and wrote a long answer: the card's step and tool count come from Claude Code's own tool events, which
+  agy's internal tools never produce, and its tokens from the response's usage, which comes only at the
+  end. A worker's turn (`x-claude-code-agent-id`, the same id as the mod's `AgentRec.id` — the worker
+  bridge already matches them so) is therefore kept too, apart from the band's line, by session and agent
+  id (`progress.ts` `workerBegin`…`workerEnd`): the same steps as a main turn's (base step and thought
+  included), a writing mark while agy's own answer text arrives (`Reply.onWrite`), agy's tool calls
+  counted once each by ACP id (a refused one taken back; `update_steps` is a checklist, not a tool), and
+  the usage the response's end would tell Claude Code if it ended now — the very `shownUsage` call with
+  the turn's current figures, so until agy reports `used` (only at its prompt's end) it is the request's
+  own size plus ceil(answer chars / 4), growing as agy writes, and the end's figure (agy's real context,
+  which also holds its tool results) replaces it. None is given once the response's end is written. The
+  same poll carries them as `workers: {[agentId]: {turn, at, tools, line?, step?, writing?, usage?:
+  {input, cached, output}, ended?}}`, only that session's; the turn's end (done, failed or cut, in the
+  turn's `finally`) drops step, writing and usage at once and keeps `tools` 60 s as `ended`
+  (`WORKER_ENDED_MS`), at most `MAX_SESSIONS` entries. The mod (`agent-live.ts`) draws a running record's
+  overlay over its card — `now` worded by `liveStep` or "답변 작성 중" with `toolSince` = `at`, agy's
+  tools added, the live usage in place of the last step's while the record's output total is still the
+  one seen when the turn first appeared (so the turn's own step, once it lands, is never added on top) —
+  and writes the record once per turn (`agyTurn`) to keep agy's tool count when the turn is reported
+  ended or vanishes (router restart: the last count seen). A finished record is never overlaid. The poll
+  keeps running with the band hidden while an agent runs or an overlay is drawn. agy's own subagents
+  (`native`) are a separate list and untouched. Usage: agy's PromptResponse
   `usage` is the **sum over all of agy's internal model calls in the turn** (measured 2026-12-09: one
   question, `in=195140 cached=3522262 out=29732`; sent as-is, Claude Code saw a 3.7M-token conversation
   and compacted), so the client is **not** given it. The final `message_delta` (and a buffered body)
@@ -4355,15 +4710,16 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   same-origin, 1 KiB, session `[\w-]{1,100}`, mode one of Claude Code's six; 1 s timeout, a failure
   only logged) before `next(request)`; the proxy keeps it per session in memory (newest 500, valid
   10 min) and hands it to main, non-subagent agy turns. Where a card can ask (main session, the request
-  offers AskUserQuestion, not a compaction), `bypassPermissions` and `auto` run agy in `auto`,
+  offers AskUserQuestion, not a compaction), `bypassPermissions` runs agy without its terminal sandbox
+  (`unsandboxed`, only on the report this request takes, "Terminal sandbox" below; any main session, card or not), `auto` in `auto`,
   `acceptEdits` in `accept-edits`, and `default`, `dontAsk`, an unknown mode and **no report** (an older
   mod, the router restarted since) in `default` (`agyModeFor`, **fails closed**, audit 2026-12-11:
   no report and `dontAsk` used to run `auto`, approving everything). Under `dontAsk` what would ask is
-  denied with no card (`deniesAsks`), as Claude Code denies it. A worker or no AskUserQuestion runs
-  `auto` as before. A plan the person approves leaves plan mode for the same mapping. **A mode switched mid-turn** (Shift+Tab while
+  denied with no card (`deniesAsks`), as Claude Code denies it. A worker runs `auto` as before; a main session
+  without AskUserQuestion runs `auto` too, or `unsandboxed` on a bypass report for this request. A plan the person approves leaves plan mode for the same mapping. **A mode switched mid-turn** (Shift+Tab while
   any card is open) is agy's before its turn goes on: the request that brings the card's result reports
   the new mode, and agy's ACP mode is set to the same mapping (`default` ↔ `accept-edits`, `auto` once
-  the mode no longer asks) before the result is handed back. **A switch into plan mode** (the mod's
+  the mode no longer asks, `unsandboxed` only on a bypass report for this request) before the result is handed back. **A switch into plan mode** (the mod's
   report, or Claude Code's plan-mode reminder on the result's request) sets agy's `plan` mode, and the
   turn stays in it (red-team 2026-12-10, round 2: agy in `accept-edits` with a command card open, the
   person switched to plan mode and denied the command, and agy went on in `accept-edits`). The same
@@ -4372,7 +4728,7 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   red-team 2026-12-10, final round). No report or
   a plan-mode turn changes nothing, and agy refusing a switch to a looser (or equal) mode leaves its
   mode, logged (red-team 2026-12-10: the mode the running prompt was configured with held for the
-  whole turn). **A refused switch to a stricter mode** (`MODE_STRICTNESS`: `auto` < `accept-edits` <
+  whole turn). **A refused switch to a stricter mode** (`MODE_STRICTNESS`: `unsandboxed` < `auto` < `accept-edits` <
   `default` < `plan`; above all the switch into plan) does not leave agy in the looser one — it could
   edit the files the person just stopped it from touching: agy is not resumed, the open permission is
   answered as denied and its turn cancelled (`session/cancel`, settled as an abandoned card's turn is),
@@ -4424,11 +4780,17 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   2026-12-10; in the app some are top-level `tools`, others only in the deferred-tools notice, and both
   count): `mcp__ccd_session_mgmt__{list_sessions,send_message,list_events}`,
   `mcp__ccd_session__start_session`, `ListAgents`/`SendMessage` (the CLI's own session tools, used when the
-  app's are missing), `mcp__claude-artifacts__{publish_version,edit_version}`, `mcp__ccd_view__show_pane`,
-  `mcp__Claude_Browser__{navigate,get_page_text}`.
+  app's are missing), `mcp__claude-artifacts__{publish_version,edit_version,get_artifact}`,
+  `mcp__ccd_view__{get_layout,show_pane}`, `mcp__Claude_Browser__{navigate,get_page_text,tabs_context}`.
+  - **Pane, tab and artifact context (2026-12-12).** `current_panes` and `browser_tabs` expose a
+    selection of the app's structured fields, never a withheld path or the page's title. A browser
+    tab can be addressed for reading or navigation. `show_pane` can keep a file open, select a terminal
+    tab or specify a diff scope. `page_info` reads metadata only; a public `update_page` needs the
+    existing `artifact_title`, not a rename. App permissions and per-request tool checks still apply.
   - **What agy sees.** A loopback MCP server `claude_app`, passed in `session/new` beside the worker
     bridge, with the router's own tools: `list_sessions`, `send_to_session`, `read_session`,
-    `start_session`, `publish_page`, `update_page`, `show_pane`, `open_in_browser`, `read_browser_page`,
+    `start_session`, `page_info`, `publish_page`, `update_page`, `current_panes`, `show_pane`,
+    `browser_tabs`, `open_in_browser`, `read_browser_page`,
     plus `wait_for_app`. Names, descriptions and schemas are the router's own words; **no Claude Code or
     MCP server description or schema text ever reaches agy** (Antigravity terms §6, the 12-08 429s).
     A tool is listed only when the request offers its real tool by exact name; the set is fixed when the
@@ -4520,10 +4882,38 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   - **Over 180 s.** agy's MCP call limit is 180 s. A call waits one slice (`appCallSliceMs`, 150 s, the
     worker bridge's); then it answers "Still waiting … call_id …" and agy collects the result with
     `wait_for_app`, again in slices, for up to 30 minutes.
-  - **Not relayed.** The iOS simulator panel (one tool with ~20 actions and image results), the other
-    browser actions (clicks, typing, screenshots: image results and page control), the sidebar, settings,
-    session admin (archive, delete, model), approvals, and any tool not in the list above: no open
-    pass-through.
+  - **Extended relay (2026-12-12, scripted ACP tests in antigravity-relay.test.ts).** In addition to
+    the original tools, the router maintains these capability families. These are not direct connections
+    to websites, devices, mail services or shells. They use the same host tool calls and permission gates.
+    Newly offered capabilities need a session opened or restored with those offers. Before dispatch,
+    recheck the exact host tool (including every browser batch step) and, when planning, allow only
+    the explicit read-only subset. This includes browser screenshots/zoom and simulator reads
+    (inspection, screenshots, appearance, posture and build status), not input or arbitrary sequences.
+    The browser host is fixed at session creation, with local preferred if both are present. A tab id
+    cannot be rerouted to the other browser on a later turn. New contracts use strict schemas for discovery and
+    runtime input checks (relay-tools.ts); no host-supplied tool definitions are relayed.
+    - relay-screen.ts: local or remote-device browser actions, page structure, form controls, console,
+      network, script inspection, preview servers, tabs, viewport, scoped sequences and simulator builds
+      and controls. Matching tool results only: up to four inline PNG/JPEG/WebP/GIF images within 8 MiB
+      of base64 in total become MCP images. No URL/path fetching. A queued user image remains separate.
+      Omitted images are reported. Sensitive results marked transient (including screenshots and mail)
+      leave the retry cache on delivery unless the router issued a call id for wait_for_app. In that
+      case the result stays retryable in memory for the turn (subject to cache bounds): the next ACP
+      message may itself announce a retry. Replay and open-result records carry status, not the payload.
+      Connector results retain the router operation name and distinguish errors from returns.
+      After interruption check state before repeating an action. This is not a claim
+      about the app's own transcript or the upstream conversation's retention.
+    - relay-workspace.ts: session and sidebar operations, terminal tabs, background Bash, Monitor,
+      TaskStop and TaskOutput where present. The host owns each task; a launch receipt is not completion.
+      In transcript.ts events and termination carry task ids, shell completion can name the output file,
+      and a status-less Monitor expiry is terminal (see remote/test/background-activity.test.ts).
+    - relay-connectors.ts: connector status, reconnection, enable/disable and named adapters for Gmail
+      search/read/labels/drafts, Zoho reads and prepared queries, and document reads/comments. Account
+      IDs come from the offered tools. With multiple candidates an explicit connector id is required;
+      never substitute another account. No general MCP proxy, approval controls, forced worktree cleanup,
+      or outgoing mail sender. Host tool availability, account grants and native validation still apply.
+    - Tests use synthetic accounts, screen results and task notifications. They verify the bridge and
+      its MCP response format, not the behavior of every live desktop tool or model.
   - **Measured end to end (2026-12-10, agy 1.5.27 Gemini 4 Hydrogen, Claude Code 2.1.339 `claude -p`):**
     the repo proxy on a spare port with a temp home, a stand-in stdio MCP server named
     `ccd_session_mgmt` whose `send_message` only wrote a file; agy called `send_to_session`, Claude Code
@@ -4549,8 +4939,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     with a tool result (never inside a tool's result), and `userText` drops it as it drops reminders.
     Later requests and `--resume` keep the shape, so the normaliser digests the steered message as
     nothing (text) or `[image]` (with an image) in both forms. The mod's
-    `prompt.submit` fires at Enter in the app (`turnId` set, `wait: false`); in `claude -p` stream-json
-    only at delivery. The phone's `$.prompt.submit({wait: false})` gives the same wrapper. "Send now"
+    `prompt.submit` can fire at Enter (composer), but in the desktop SDK stream-json path it
+    fires only at delivery. In 2.1.345 a text-only note can also be its own `system` row right
+    after the router tool result. `withQueuedNotes` puts only complete, standalone queued-note
+    blocks beside that result before interpreting a request or replaying history. Other system
+    blocks stay out of the task. With images the reminder and image ride the user row. The phone's `$.prompt.submit({wait: false})` gives the same wrapper. "Send now"
     aborts the request and resends it with the queued words and images joined onto its newest message, no
     interrupt note, the same history.
   - *Steer point.* The mod registers a deferred, read-only do-nothing tool (`agy_steer_point`, called
@@ -4558,9 +4951,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     main loop of an agy model, the list's answer with `breakPromptCache` so a model switch moves it at
     once, and a call on any other model is refused (red-team round 1, 2026-12-10: Claude and GPT
     sessions saw it among their deferred tools). At a human Enter mid-turn (`turnId`,
-    `wait: false`, not a command or meta prompt) on an agy model, POSTs `{session, turnId}` to
+    not a command or meta prompt, including a queued composer Enter) on an agy model, POSTs `{session, turnId}` to
     `/api/agy-steer` (no words; 1 s timeout; failure changes nothing; the phone's steer submit posts it
-    first itself, since a plugin's own submit skips its hooks). The pool keeps the signal for the
+    first itself, since a plugin's own submit skips its hooks).
+    On a local agy main turn the mod also checks the new bytes of that session's JSONL once
+    a second. A contentless SDK enqueue still outstanding wakes the router once per batch;
+    no text is taken from the file. SDK submits at delivery do not signal a second time.
+    Stop, completion and conversation switches retire the watch. A missing file leaves the
+    engine's own queue intact. The pool keeps the signal for the
     conversation's running turn (`steerSignal`; nothing when no main turn holds the lock). The running
     prompt (main session, not a compaction) reads it as an event and ends the response on a call of that
     tool (`toolu_agys_…`, `stop_reason: tool_use`), treated as a task card: agy is not held and keeps
@@ -4606,7 +5004,26 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     once, so it had not taken this one), or agy's busy answer (`busyRefusal`: "already running / in
     progress / active", "busy"; the fixture's is `-32603 "Internal error: a prompt is already running"`).
     agy 1.5.28 was measured taking every second prompt, and no busy wording for an ACP prompt was found
-    in its binary (2026-12-10), so the wording is a guess. Any other failure once the prompt before it
+    in its binary (2026-12-10), so the wording is a guess. **Measured wording (2026-12-15):** a steer sent
+    right after the person's answer to a card is written can reach agy before agy has read that answer;
+    agy refuses it "Can't add this prompt to session …: the running prompt is waiting for a permission or
+    question answer; answer it or send session/cancel, then send this prompt again" (router.log 13:40:31,
+    right after "the person answered agy's question (accept)" and "1 background-work notification(s)
+    beside the card's result go to agy's running prompt"). `busyRefusal` did not know it, and the held
+    notification waited for the prompt's end; that prompt was then cut by the watchdog (13:52:52 "agy
+    silent 600s") and Claude Code's resend got 409, so the Sol agent's report (tabripple 8bbdd46b) never
+    reached agy. Now it is a refusal (`busyRefusal` matches "can't add this prompt" and "waiting for a
+    permission or question answer"), and **held words are sent to the running prompt again as soon as agy
+    next speaks** (`retryHeld`: its next protocol message shows it read the answer), at most
+    `HELD_RETRY_MAX` (5) times a turn, else as before with the next steer or at the prompt's end. **A note
+    the person wrote on a permission card ("Other") goes before any held words** (2026-12-16): at the
+    prompt's end the note and the held words were one follow-up prompt, note first, but the retry sent the
+    words alone and the note waited for the prompt's end, so agy read the notification before the person's
+    "use the staging logs instead". `steer` now prepends the pending note to held words it sends (held
+    again, note first, should agy refuse again). Test: antigravity-agent.test.ts "a held steer never
+    overtakes the person's note on a permission card …" (fixture `answer-unread`). Test:
+    antigravity-steer.test.ts "agy refusing the steer while an answer waits unread …" (fixture
+    `reject-steer-once`: the words reach agy once, refused once, the answer carries them). Any other failure once the prompt before it
     is over came after agy may have taken and run the steer: it is never sent again (an earlier prompt's
     failure is not the turn's; the newest's fails the turn). Red-team round 3 (2026-12-10): an internal
     error after agy ran a steer was read as a refusal and the steer ran twice. Prompt numbers are never
@@ -4686,6 +5103,11 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
     with the asked sentence (one agy session, no cancel, no replay). Not measured: the app's Enter (the
     mod tests cover the signal) and the app's "send now" resend for an agy model, whose shape is taken
     from the Claude-model recording.
+  - *Measured 2026-12-13:* isolated 2.1.345 stream-json, the actual mod and adapter, scripted
+    ACP agent. Two enqueues had no submit or append hook until delivery; the new path delivered
+    both in order on one point. Separate sends while the agent kept working, image with text
+    and image alone also arrived in the same session, without cancelling it. No real provider
+    or interactive desktop UI in this measurement.
   - *Limits.* With an older mod nothing signals: a queued message waits for the turn's end as before,
     and "send now" takes the cut path. Tests: `antigravity-steer.test.ts`, the fixture's steering model.
   - *Delegated workers across "send now".* A client that leaves while the turn may be held (`holdCut`: the
@@ -4760,7 +5182,14 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   turn: Claude Code is running the tool and agy's turn goes on after it (red-team 2026-12-10). An
   unanswered `update_plan` card counts as active while agy still works, and as waiting only once agy can
   go no further without its result ("Task list"; red-team round 2, 2026-12-10). The drain's
-  log phrase names such a turn "(waiting for the person's answer)". Updates do not wait: the installer's restart (`install`, which
+  log phrase names such a turn "(waiting for the person's answer)". Checked 2026-12-15 (router.log
+  SIGTERM drains at 14:27:45, 14:32:25, 23:36:24, each naming a waiting turn): no parked turn was lost.
+  625ea602's question had been deleted with its session by the person (05:08Z, `.desktop-released.json`
+  "delete"); 5d3a029b's permission card (for `restart --force` itself) was answered after the restart and
+  reached agy ("command did not run"). The pool's close logged its withdrawal as "the person denied …"
+  (14:28:52, 14:32:57), which nobody did; it now logs "<title> denied: the permission card was withdrawn
+  without the person's answer". Test: antigravity-agent.test.ts "a permission answered after a router
+  restart cut its turn …". Updates do not wait: the installer's restart (`install`, which
   `update` and the router's auto-update run) never did, and the menu-bar app runs `restart --force`
   for its update, its failure recovery and its "Restart router" item, because it shows the CLI's
   answer only when the CLI ends — a 30-minute wait there would be a click with no reaction. A restart
@@ -4835,7 +5264,7 @@ user-position prompts. Claude Code's system prompt and tool definitions are disc
   routed by marker answered in its session's folder; killing the client cancelled the turn, which
   settled at once, and its binding stayed claimed (`historyDigest: null`).
 - **Limits.** The Claude app's tools reach agy only through the relay's curated list ("App tools"
-  above); the simulator panel, the sidebar and approvals are not available to agy. Edits land directly in the session's
+  above); approval decisions stay with the host. Edits land directly in the session's
   folder. **The remote (phone) view is text-only:** it shows the streamed text with the progress quote
   lines and the working state, but no tool rows, file chips, plan or approval cards.
 - **Quota (2026-12-09).** `/api/limits` lists each agent provider as "Gemini" (type `antigravity-cli`) with
@@ -5286,6 +5715,7 @@ provider:
 | A replay of Claude's tool work handed agy Claude Code's own sentences around tool results (AskUserQuestion's "Your questions have been answered…", ExitPlanMode's, TodoWrite's, Edit's `cat -n` preface, file-state notes; red-team 2026-12-11) | §4d-iii "Claude parity" (*Replay of Claude's tool work*): a card's result is the person's answers or verdict only, bookkeeping and agent tools tell no result text, other results drop the harness wrappers. |
 | The watchdog's recovery could deliver the previous turn's finished answer when the new prompt went out within a second or two of it (red-team 2026-12-11) | §4d-iii (*A finished answer whose prompt never ended*): only transcript steps past the length recorded when the prompt was sent (`transcriptMark`) count. |
 | A recovered answer whose file link had been rewritten while streaming was delivered whole a second time (the rewritten text never matched agy's raw transcript; red-team 2026-12-11) | Same entry: the unsent part is found by comparing agy's raw text (`Reply.rawText`) with the transcript's. |
+| Desktop SDK enqueued input with no submit hook until delivery, and 2.1.345 put the delivered text in a separate system row. Two messages waited several minutes behind the entire agy turn (2026-12-13) | §4d-iii “Steering”: watch only new contentless queue records on the running agy main turn; unpack complete adjacent notes at the router. Test two messages together and apart, no duplicate delivery, Stop and session switches. |
 | A late Stop for a finished turn withdrew the next turn's card (red-team 2026-12-11) | §4d-iii "Steering", *Stop*: the mod names the turn it stops (`turnId`); a stop for another turn is ignored. |
 | An identical request long after a turn (the person rerunning after a rewind) was refused as a retry (red-team 2026-12-11) | *Retries*: a retry is an identical request within `retryWindowMs` (120 s), from requests.jsonl's retry gaps. |
 | agy's own `/compact` was owed even when the throwaway summary failed, compacting agy's context for a compaction Claude Code never made (red-team 2026-12-11) | "Compaction", *While a card is out*: owed only once the summary reached Claude Code. |
@@ -5323,15 +5753,25 @@ provider:
 | A worker notification counted as read as soon as its request reached the router, before routing: an Esc, an upstream error or agy refusing before it took the prompt suppressed the reports for good (red-team round 3, 2026-12-11) | §4d-iii *Background workers*, "Accepted is not read": read at the answer's first success header (any provider after fallback), on an agy route once agy took the prompt in; a request that fails before that leaves the reports held and offered again. |
 | A poll that went out while the mod's submit was pending came back after the engine accepted it, with the same offer and nothing waited on: the mod let the new hold go and submitted the notification a second time (red-team round 3, 2026-12-11) | Same entry: `confirm` judges only the holds whose jobs that poll named. |
 | A worker notification joined to Claude Code's summary lost the summary when agy could not reopen its session and the conversation replayed (red-team round 3, 2026-12-11) | Same entry: a replay tells the summary, then the reports (`noticeSummary`). |
+| On 2.1.345 a worker delegated before the first agent listing arrived with the task card result went through the mod, exposing the whole report as a chat bubble (2026-12-13) | §4d-iii *Workers as Claude's agents*: choose at dispatch; hide only ripple's own worker notification drawing, never suppress the model's report or a person's paste. |
 | A Gemini main session's delegated worker reported back through the mod's framed message, which the Claude app showed as a large user bubble with the whole report; Claude Code 2.1.341's own reminder-wrapped notifications were read as a turn with no task (owner, 2026-12-11; isolated engine test the same day) | §4d-iii "Claude parity" (*Workers as Claude's agents*): where the request offers `Agent` and lists its types, outside plan mode, agy's delegate call goes out as real background `Agent` calls (`toolu_agyw_`), agy is told the launch in the router's words, and the reports come as Claude Code's own notifications, told once as "Worker '<d>' (job wk_…) finished"; `onlyNotifications` reads notifications inside reminders. The mod path stays elsewhere. |
-| Red-team round 1 of the workers as Claude's agents (2026-12-11): a notification beside a card's result, the person's words or a compaction summary was lost; a continued session after an unrecorded turn was told a report again; a late `Agent` result dropped the person's queued words; agy's own worker's report was cut to 4,000 characters; a compaction between the `Agent` calls and their result cancelled agy's turn; calls queued behind another card went out in plan mode; a failed launch quoted Claude Code's error to agy | §4d-iii *Workers as Claude's agents* and *Notifications beside something else*: `notificationsBeside` told by whatever runs (a steer, `notesOwed`, `TurnWork.beside`) under `Binding.notes`; `shownFrom(…, binding.notes)`; a late launch result books and runs the words; `WORKER_REPORT_MAX`; compaction continuation answers the launch card "unconfirmed"; `LaunchRequest.eligible`/`decline` at emit, the mod path after; `launchFailure` categories only. |
+| Red-team round 1 of the workers as Claude's agents (2026-12-11): a notification beside a card's result, the person's words or a compaction summary was lost; a continued session after an unrecorded turn was told a report again; a late `Agent` result dropped the person's queued words; agy's own worker's report was cut to 4,000 characters; a compaction between the `Agent` calls and their result cancelled agy's turn; calls queued behind another card went out in plan mode; a failed launch quoted Claude Code's error to agy | §4d-iii *Workers as Claude's agents* and *Notifications beside something else*: `notificationsBeside` told by whatever runs (a steer, `notesOwed`, `TurnWork.beside`) under `Binding.notes`; `shownFrom(…, binding.notes)`; a late launch result books and runs the words; `WORKER_REPORT_MAX`; compaction continuation answers the launch card "unconfirmed"; `LaunchRequest.prepare`/`decline` at emit, the mod path after; `launchFailure` categories only. |
 | Red-team round 2 of the workers as Claude's agents (2026-12-11): a report quoting Claude Code's queued-message note made the whole notification skipped, and one quoting a whole `<system-reminder>` block ended the notification's reminder at its inner closing tag, its rest read as the person's words (beside an `Agent` result, the card withdrawn as if they wrote); a notification beside a live plan Write's result was lost when Esc and a new message withdrew the approval card; a refused switch into plan mode ended the turn before the notification was read and saved the turn as finished; a replay told agy's own worker's past report as anyone's, cut to 4,000; a steer kept after a cut was told again beside a late `Agent` result carrying the same words | §4d-iii *Notifications beside something else*, "Red-team round 2": `notificationSpans` bounds notifications by Claude Code's head and the last closing tag, skips the queued note whole, and every reader drops notifications first (`withoutNotifications`); notifications owed are on the record (`steerPending` with `notes`) until agy has them and are told first to the session that continues; read before the mode switch is judged; `shownHistory`/`shownFrom`/compaction take `workerOf`; `steerTold` includes the launch ids. |
 | agy's `update_steps` call during the watchdog drain was not recorded, so its completion counted as an unknown tool and the failure was wrongly final (red-team round 3, 2026-12-11) | *Failures*: the drain records call ids and kinds as the main loop does. |
 | A worker's agy, refused its own subagent, was told to delegate through `delegate_worker`/`delegate_workers`: tools only a main session has (owner, 2026-12-11) | §4d-iii "Native subagents", *A session without those tools*: a process without the ripple worker tools (a worker, a throwaway compaction) is started with the `guard-solo` folder, whose refusal says to do the work itself; a process with the tools keeps the old text. |
 | agy sessions did not know the person's Claude skills: Claude Code lists them in its own system text, which never reaches agy, and agy reads neither `~/.claude/skills` nor a project's `.claude/skills` (owner, 2026-12-11; real agy runs) | §4d-iii "Claude skills": the router's own folder per working directory, a real folder per skill holding copies of its files (no links; round 2), added with `--add-dir`; project > personal > enabled plugin; skills the person hid are left out; synced at each turn; `claudeSkills` off turns it off. Nothing of the person's is written. |
 | The dashboard offered agy's Orchestrator models (plan-then-execute, no thought levels, 20 to 170+ s per turn) that duplicate what the session and its workers already do under Claude Code (owner, 2026-12-11) | §4d-iii "Orchestrator models are not offered": the probe does not save them, and ones already saved are left out of every list of models without editing the config. |
 | Red-team round 1 of the Claude skills and the Orchestrator change (2026-12-11): a skill whose entries are links into a private folder, or hold a `.env`/key/credential file at any depth, made those readable to agy through the router's skills folder; a saved ladder rung naming an Orchestrator's worker lost it (agent file removed, candidate gone), changing existing dispatch; a session started with no skills never saw one added later; `disable-model-invocation: true # comment` was read as not true, so a manual-only skill was offered | §4d-iii "Claude skills", *What is copied*: the skill folder's real path is the boundary, entries are checked with the deliverables' `secretPath`/`secretFile` (round 1 left a directory with any failing entry out whole; round 2 judges each file), a skill in a secret place or with a `SKILL.md` out of its folder is not offered; the (empty) folder is always passed, measured with real agy; frontmatter scalars are read as YAML. "Orchestrator models are not offered", *Kept for a saved ladder*: `savedWorkerAgents`, `keepAgents`, `agentModelIds`/`chatPickerModels` `keepModels`. |
+| A 147 s autocompaction outlasted the 120 s launch receipt deadline (2026-12-12). Both agents had started, but the turn was cancelled; two continuations ended silently. A previously accepted worker-model quote then fell out of the visible transcript. | §4d-iii: pause the same card's deadline while summarizing; resume once with retained receipts or unknown status, and keep the bounded human quote window across compaction. Regression: `antigravity-agent-launch.test.ts` (slow summary, failure, Stop), mod `register.test.tsx` (repeat, expiry, skipped summaries, session change and clear). |
 | Red-team round 2 of the Claude skills and the Orchestrator change (2026-12-11): the skills folder's links were live, so a `.env` or key added later under an approved `scripts/` was readable through the mount until the next sync (reproduced); the work of a sync was unbounded (a budget per directory, `readdirSync` before it) and ran in full each turn; a kept Orchestrator worker's model was dropped by bootstrap's dedupe against `cli.extraModels` (Claude Code then ran the worker on the parent session's model); a retained Orchestrator worker was offered for new rungs; a process started while the skills folder could not be written stayed marked as having skills and never got the mount; a quoted frontmatter key (`"disable-model-invocation": true`) was not read, so a manual-only skill was offered. Also the flaky test "a task card's result with a mid-turn message" (the fixture's task list ended after five 30 ms waits, racing the test's second request) | §4d-iii "Claude skills": copies instead of links, judged file by file at copy time, caps (2000 entries, 20 MB, checked while walking from an open handle; over a cap the skill is offered with `SKILL.md` alone), a fingerprint of the skill and of the copy in `sync.json` so an unchanged sync copies nothing (28 ms for 45 skills measured), staging in `.stage`; a process without the folder is marked without skills and restarted with it once it can be written; quoted keys. "Orchestrator models are not offered": `keepModels` from the agent files, `retired` in `/api/mod-options` and `modPickChoices`. The fixture's `task list then steer` waits for the steer, not a timer (fails 5/5 with a 220 ms delay injected before the fix, passes 5/5 after). |
+| agy auto-updated (1.5.31 → 1.5.32, 2026-12-16 15:50) under a pooled process started at 15:46; macOS TCC's re-check of the router's responsible process landed on it (`proc_pidpath_audittoken() failed`), cached a DENY, and every agy under the router lost access to its own session folder from 17:13 | §4d-iii "agy updated under a running process": `AgySession.outdated()` against the executable recorded at spawn; `AgyPool.checkBinaries` every 30 s closes idle ones at once (background commands too), `done` closes busy ones after their turn, `take` never hands one a turn, `rekey` never hands one to a fork; rechecked after setup, before the prompt; a reopen waits up to 5 s for the retired process to exit. |
+| A Gemini session in Claude Code's `bypassPermissions` could not run `ps` or read `~/.config/gh`, `~/Downloads`, `~/.claude` or the vault: agy's `auto` always runs commands in its terminal sandbox (2026-12-16) | §4d-iii "Terminal sandbox follows the person's permission mode": bypass runs agy's `accept-edits` with every request allowed only on the main session's report for this request (`bypassReported`; a remembered mode never unsandboxes, a worker or compaction never gets it); a process once in `auto` is restarted for it (or switched in-process while it holds background commands); a switch pending mid-turn is judged by the stricter mode; other modes unchanged. |
+| Claude Code autocompacted while agy's task card was out; the throwaway summary session started on the work (read_file, update_steps, a refused `git status`) and wrote no `<summary>` block, Claude Code refused it and sent the same compaction again, which failed too; the router still counted each as given, owed agy's `/compact` (run at the turn's end for a compaction Claude Code never made) and told the request's estimate as the context (TabRipple 8bbdd46b, router.log 2026-12-15 10:54:46/10:54:57 KST, agy sessions 4a6b0a08/6f7153b9; again 2026-12-16 00:54:52/00:55:05) | §4d-iii "Compaction", *A summary is one Claude Code adopts*: no block → asked once more for the note alone; counted and owed only with a block; the same compaction again while the same card is out gets the summary already given, agy not run. |
+| A benchmark agy sent to the background with a notification timeout kept agy's prompt open and silent; the 600 s watchdog cancelled the turn (killing the benchmark) with 529, and Claude Code's automatic retry got 409 "already handed to agy" (TabRipple 8bbdd46b, router.log 2026-12-15 13:42:36 → 13:52:52 KST; agy brain 547851ae steps 956–960) | "Claude parity", *A command agy waits on is no silence* and *Retries* ("A cut on the router's side continues"): a live waited-on command keeps the turn with a heartbeat line, bounded by its notification timeout; a router-side cut after agy acted leaves the request resumable, and the resend continues the session told what already ran. |
+| A worker's notification steered to agy right after the person answered agy's card was refused "Can't add this prompt … the running prompt is waiting for a permission or question answer"; the router did not read that as busy, held it to the prompt's end, the prompt was cut, and the Sol agent's report never reached agy (router.log 2026-12-15 13:40:31; TabRipple 8bbdd46b) | §4d-iii *Steering* ("Measured wording"): that wording is a refusal, and held words go to the running prompt again as soon as agy next speaks (`retryHeld`, at most 5 a turn). |
+| A turn whose last response had no text made Claude Code ask "[Your previous response had no visible output…]": after an images card ended agy's answer (8e6afa58 2026-12-12, b1dfdd2b 2026-12-11) and on a stopped worker's notification agy was not run for (cdede7db, router.log 2026-12-16 18:16:59) | §4d-iii images ("No content is not enough"): a closing line (`closingLine`, `notesLine`) that is part of the reply and of `historyDigest`. |
+| A router restart's close logged a withdrawn permission card as "the person denied …" though nobody answered (router.log 2026-12-15 14:28:52, 14:32:57) | "Restarts": the log says the card was withdrawn without the person's answer; parked turns are cut by design and resume on the answer. |
+| An agy fork's stop of an agent its parent session launched could not be delivered once the parent went idle: an idle mod stopped polling (`unreachable`, 2026-12-16 audit) | §4d-iii `stop_workers`: an idle mod on an agy model with agents of its own running polls every 5 s (`IdleAgentPoll`). |
 
 ### Router-owned automatic updates (2026-10-21)
 
@@ -6124,6 +6564,20 @@ meta. Elapsed time on a client is `frame.at - startedAt + (now - receivedAt)`: n
   returns (the dialog or the phone answered) the call's clock starts again, so its duration is its run. A refusal ends
   `untimed` (no duration). `tool.run`, which says when a call starts, is not used: Claude Code 2.1.304 (the terminal
   CLI on PATH, 2026-12-08) does not know it, and naming an unknown event refuses the whole mod.
+- *Questions and plans in a session with no Remote Control (2026-12-15).* `AskUserQuestion` and `ExitPlanMode` are held for
+  the phone like any permission (away from the computer; the Mac's dialog otherwise): the host's card is a `question`
+  card with the options, or a `plan` card, the same events the Remote Control and host paths send, so an installed app
+  draws them with no change. The phone's answer comes back through the hook's poll with `answers`, and the mod returns
+  `allow` with `updatedInput` = the tool's input (+ `answers` for a question). **The input must be handed back**:
+  measured against the engine as an SDK host (2.1.339, `--permission-prompt-tool stdio`, a `PermissionRequest` hook)
+  a bare `allow` for these two tools is ignored and the host's dialog stays, while an `allow` with `updatedInput`
+  settles the call at once, the engine sends `control_cancel_request` to the host and the model sees the answers
+  ("Your questions have been answered…" / "plan approved"). The first version (2026-11-11) had taken the bare allow's
+  silence for "a hook cannot dismiss them" and left both to the Mac, so the phone showed a running tool and "waiting
+  for approval" with nothing to answer (reported 2026-12-15, iOS and Android). The host tells the mod it takes the answer
+  (`answers: true` in the start reply); a mod holds these two tools only on that word, so a mod newer than its host leaves
+  them to the dialog. A plan approved this way changes no mode of the host's: the engine leaves plan mode itself and
+  restores the mode before it; the host path's `acceptEdits` shortcut belongs to the sessions this host runs.
 - *Workers.* A subagent's rows are scoped by the Agent call that started it (`agent.spawn`'s `tool_use_id`), the id the
   phone's worker sheet knows (`sub-<id>` matches too); the sheet folds them in as the main view does.
 - *Visibility and priority.* Nothing of a session the phone's list leaves out (a hidden sidebar section) is sent. The

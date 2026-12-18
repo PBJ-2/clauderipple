@@ -159,6 +159,11 @@ export type AdminDeps = {
   compactPick?: (session: string, model: string | null) => void;
   /** The Antigravity agent's current step in a session's main turn, if one is running (`/api/requests?session=` `live`). */
   agentProgress?: (session: string) => { line: string; at: number; step?: { kind: string; target?: string; summary?: string } } | undefined;
+  /**
+   * The session's workers on the Antigravity agent, by Claude Code agent id: each running turn's step,
+   * agy's tool calls and its live usage, an ended turn's tool count a short while (`/api/requests?session=` `workers`).
+   */
+  agentWorkers?: (session: string) => Record<string, { turn: string; at: number; tools: number; ended?: true; line?: string; step?: { kind: string; target?: string; summary?: string }; writing?: true; usage?: { input: number; cached: number; output: number } }> | undefined;
   /** Coordinates Antigravity main-session worker delegation with the ClaudeRipple mod (`/api/mod/worker-jobs`). */
   workerBridge?: WorkerBridge;
   /** Optional: chatgpt providers' latest rate-limit snapshot and credential status. */
@@ -3997,10 +4002,13 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         // mod's band polls this already and shows it while the turn runs. Only that session's line,
         // only to a query naming the session.
         const live = session ? deps.agentProgress?.(session) : undefined;
+        // So are its workers' agy turns, for their cards (2026-12-17), by agent id: only this session's.
+        const workers = session ? deps.agentWorkers?.(session) : undefined;
         sendJson(res, 200, {
           requests: deps.requests.list(n, filter).map(labelAccount),
           ...(query.get("includeFailed") === "1" ? { failedRequests: deps.requests.list(n, { ...filter, failedOnly: true }).map(labelAccount) } : {}),
           ...(live ? { live } : {}),
+          ...(workers ? { workers } : {}),
         });
         return;
       }

@@ -59,8 +59,8 @@ const shownAt = (confirmed: number | undefined, now: number): number | undefined
 const appRow = (extra: Partial<AppDirectoryRow> = {}): AppDirectoryRow => ({ id: APP, title: "PC title", archived: false, pinned: false, group: null, state: "idle", ...extra });
 
 /** A Claude app session the host only lists (no record): its transcript, its sidebar row, its registry entry. */
-function appSession(t: TestContext, directory?: AppSessionDirectory, now?: () => number, extra: Partial<SessionsOptions> = {}) {
-  const app = claudeAppData(t, CLI);
+function appSession(t: TestContext, directory?: AppSessionDirectory, now?: () => number, extra: Partial<SessionsOptions> = {}, scheduledTaskId?: string) {
+  const app = claudeAppData(t, CLI, undefined, scheduledTaskId);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "app-state-switch-"));
   const projects = path.join(dir, "projects");
   fs.mkdirSync(path.join(projects, "project"), { recursive: true });
@@ -102,7 +102,9 @@ test("a fresh app row gives the title, the mark, the archive flag, the pin and t
   let s = f.row();
   assert.deepEqual([s.title, s.state, s.group, s.stateSource, s.stateObservedAt, sessionGroup(s)], ["PC title", "running", "sidebar:pinned", "app", undefined, "working"]);
   const cases: [Partial<AppDirectoryRow>, string, Partial<SessionSummary>][] = [
-    [{ state: "needs_input" }, "input", { state: "waiting", unread: false }],
+    // The registry says idle: nothing has asked for an approval, so the mark is the app's question about its last reply
+    // (see the test below), and the row says "needs an answer" rather than a waiting approval.
+    [{ state: "needs_input" }, "input", { state: "idle", unread: false }],
     [{ state: "failed" }, "failed", { state: "error" }],
     [{ state: "unread" }, "review", { state: "idle", unread: true }],
     // The app's files still count it unread (claudeAppData): the app's row says it was read on the PC.
@@ -117,6 +119,28 @@ test("a fresh app row gives the title, the mark, the archive flag, the pin and t
     for (const [key, value] of Object.entries(expected)) assert.deepEqual(s[key as keyof SessionSummary], value, `${JSON.stringify(fields)}: ${key}`);
   }
   assert.equal(f.row().stateSource, "app");
+});
+
+test("the app's needs_input mark is a waiting approval only where the engine or the host says one waits; otherwise it is the app's question", t => {
+  // ccdfa6cd, 2026-12-11: bypass-permissions session; the app's `standingAsk` (its last reply asked something, answered from
+  // the phone, so the app never cleared it) kept the row at needs_input through idle and running turns alike while no
+  // approval existed. The phone drew "승인 대기 중 · 컴퓨터의 Claude 앱에서 승인해 주세요" under a running Bash.
+  const r = reporter();
+  const f = appSession(t, r.directory, () => r.clock.now);
+  const at = (status: DesktopProcess["status"]): SessionSummary => {
+    f.registry.get(CLI)!.status = status;
+    r.clock.now += 4_000;
+    r.beat();
+    r.send([appRow({ state: "needs_input" })]);
+    return f.row();
+  };
+  let s = at("idle");
+  assert.deepEqual([s.state, s.attention?.reason, sessionGroup(s)], ["idle", "question", "input"], "an idle session with the app's question: the row asks for an answer, not an approval");
+  s = at("busy");
+  assert.deepEqual([s.state, s.attention?.reason, sessionGroup(s)], ["running", "question", "working"], "a running turn is running, never waiting");
+  s = at("waiting");
+  assert.deepEqual([s.state, sessionGroup(s)], ["waiting", "input"], "the registry says a permission request is open: that is an approval");
+  assert.notEqual(s.attention?.reason, "question", "an approval is not the app's question");
 });
 
 test("without a fresh row the files' projection stands whole: stale, absent, capped out, unknown, ungrouped-unknown", t => {
@@ -224,6 +248,33 @@ test("a session a CLI outside the app holds keeps the files' projection, fresh r
   // The scan reads the process tables at its own pace.
   await waitFor(() => { r.send([appRow({ state: "working" })]); return f.row().ownedExternally === true; });
   assert.deepEqual([f.row().title, f.row().stateSource], ["앱 세션", "files"]);
+});
+
+test("a routine's unread result stays in history across app reports, file fallback and manual unread/read", t => {
+  const r = reporter();
+  const f = appSession(t, r.directory, () => r.clock.now, {}, "daily");
+  const check = (source: "files" | "app", group: "done" | "review") => {
+    const s = f.row();
+    assert.deepEqual([s.stateSource, s.group, sessionGroup(s), sessionGroup(f.old())], [source, "sidebar:routines", group, group]);
+    assert.equal("scheduledRun" in s, false);
+  };
+  check("files", "done");
+  r.send([appRow({ state: "unread" })]);
+  check("app", "done");
+  assert.equal(f.sessions.list().find(s => s.id === CLI)?.unread, true);
+  f.sessions.markUnread(CLI);
+  check("app", "review");
+  r.clock.now += APPSTATE_BEAT_MS * MISSED_BEATS + 1;
+  check("files", "review");
+  f.sessions.markSeen(CLI);
+  check("files", "done");
+  r.take("p-b");
+  r.send([appRow({ state: "unread", activityAt: r.clock.now + 1 })]);
+  check("app", "done");
+  for (const [state, bucket] of [["needs_input", "input"], ["working", "working"], ["failed", "failed"]] as const) {
+    r.send([appRow({ state })]);
+    assert.equal(sessionGroup(f.row()), bucket);
+  }
 });
 
 test("the phone's own mark unread stands on a fresh idle row until the phone reads it", t => {

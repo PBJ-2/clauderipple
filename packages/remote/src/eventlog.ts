@@ -28,10 +28,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  * events contributed to the index, kept to write its sidecar (`events-N.idx`) when it is sealed.
  */
 interface Segment { fd: number; bytes: number; number: number; file: string; rows: Row[] | null }
-/** What one event adds to the index: [offset, length, kind, msg, refKey, refused, src, srcHash, streamed]. Null where absent;
- * `streamed` (1) marks a thinking event that is a streamed delta, and is left off every other row (a row from before it
- * existed has 8 elements). */
-type Row = [number, number, EventBody["kind"], string | null, string | null, 0 | 1, string | null, number | null, 1?];
+/** What one event adds to the index: [offset, length, kind, msg, refKey, refused, src, srcHash, streamed, desktopLive].
+ * The optional flags mark streamed thinking and progress for opted-in phones only (including a retry’s
+ * empty final). Older rows have 8 or 9 elements. Skip gated entries before any disk read or page budget. */
+type Row = [number, number, EventBody["kind"], string | null, string | null, 0 | 1, string | null, number | null, (0 | 1)?, 1?];
 const SIDECAR_VERSION = 1;
 /** Handles on sealed segments, least recently read first. */
 const SEALED_HANDLES = 48;
@@ -54,7 +54,7 @@ function releaseSegment(segment: Segment): void {
   const handle = sealedHandles.get(segment);
   if (handle !== undefined) { sealedHandles.delete(segment); closeSync(handle); }
 }
-interface Entry { seq: number; segment: Segment; offset: number; length: number; kind: EventBody["kind"]; msg?: string; streamed?: true }
+interface Entry { seq: number; segment: Segment; offset: number; length: number; kind: EventBody["kind"]; msg?: string; streamed?: true; desktopLive?: true }
 
 /** Whether an event lists a file that was not delivered, on the message or on one of its tool calls. */
 export function hasRefusedFile(event: EventBody): boolean {
@@ -126,6 +126,9 @@ export class EventLog {
   private entries: Entry[] = [];
   private segments: Segment[] = [];
   private finalized = new Set<string>();
+  /** A transcript can lag behind the start of the next block. Rebuilt from the index on reopen. */
+  private pendingText = new Map<string, number>();
+  private latestProgress = 0;
   /** Keys of thinking blocks whose final (a thinking line, or the narration it became) is in the log: their streamed deltas are redundant. */
   private finalizedThinking = new Set<string>();
   private closed = false;
@@ -183,6 +186,9 @@ export class EventLog {
   }
 
   get lastSeq(): number { return this.entries.length; }
+  private lastLegacy = 0;
+  /** A phone that cannot receive desktopLive events must not wait for them to reach the listed seq. */
+  get legacyLastSeq(): number { return this.lastLegacy; }
 
   private newSegment(): Segment {
     const previous = this.segments.at(-1);
@@ -215,7 +221,7 @@ export class EventLog {
     if (parsed?.v !== SIDECAR_VERSION || parsed.size !== size || !Array.isArray(parsed.rows)) return null;
     let end = 0;
     for (const row of parsed.rows as unknown[]) {
-      if (!Array.isArray(row) || (row.length !== 8 && row.length !== 9) || row[0] !== end || typeof row[1] !== "number" || row[1] <= 0 || typeof row[2] !== "string") return null;
+      if (!Array.isArray(row) || (row.length !== 8 && row.length !== 9 && row.length !== 10) || row[0] !== end || typeof row[1] !== "number" || row[1] <= 0 || typeof row[2] !== "string") return null;
       end += row[1];
     }
     return end === size ? parsed.rows as Row[] : null;
@@ -273,7 +279,12 @@ export class EventLog {
     // with the same key is the current state, so only a key whose newest event still holds a refused
     // file is a candidate for repair.
     const key = event.kind === "assistant" ? `a${event.msg}` : event.kind === "tool_result" ? `r${event.toolUseId}` : null;
-    return [offset, length, event.kind, msg, key, key !== null && hasRefusedFile(event) ? 1 : 0, event.src ?? null, event.src ? (typeof event.srcHash === "number" ? event.srcHash : HOST_LINE) : null, ...(event.kind === "thinking" && event.delta ? [1 as const] : [])] as Row;
+    const row: Row = [offset, length, event.kind, msg, key, key !== null && hasRefusedFile(event) ? 1 : 0, event.src ?? null, event.src ? (typeof event.srcHash === "number" ? event.srcHash : HOST_LINE) : null];
+    if (event.kind === "thinking" && (event.delta || event.desktopLive)) {
+      row.push(event.delta ? 1 : 0);
+      if (event.desktopLive) row.push(1);
+    }
+    return row;
   }
 
   private index(event: SessionEvent, segment: Segment, offset: number, length: number): Row {
@@ -284,11 +295,15 @@ export class EventLog {
   }
 
   private indexRow(row: Row, segment: Segment): void {
-    const [offset, length, kind, msg, key, refused, src, srcHash, streamed] = row;
+    const [offset, length, kind, msg, key, refused, src, srcHash, streamed, desktopLive] = row;
     const entry: Entry = { seq: this.entries.length + 1, segment, offset, length, kind };
+    if (desktopLive) entry.desktopLive = true;
+    else this.lastLegacy = entry.seq;
     if (msg !== null) {
       entry.msg = msg;
-      if (kind === "assistant") this.finalized.add(msg);
+      if (kind === "delta" && !this.pendingText.has(msg) && !this.finalized.has(msg)) this.pendingText.set(msg, entry.seq);
+      if (kind === "assistant") { this.finalized.add(msg); this.pendingText.delete(msg); }
+      if (kind === "thinking" && streamed) this.latestProgress = entry.seq;
       if (kind === "thinking" || kind === "narration") {
         if (streamed) entry.streamed = true;
         else this.finalizedThinking.add(msg);
@@ -469,6 +484,8 @@ export class EventLog {
       return ref;
     }
     if (event.kind === "assistant") {
+      const first = this.pendingText.get(event.msg);
+      if (first !== undefined && first < this.latestProgress) event.streamedFrom = first;
       event.text = externalize(event.text);
       for (const tool of event.tools) {
         if (["Edit", "MultiEdit", "Write"].includes(tool.name) && !tool.changes) tool.changes = changeCount(tool.name, toolInput(tool.input));
@@ -527,7 +544,7 @@ export class EventLog {
   }
 
   /** `inert`: an appended restatement is served as an inert event (see `restate`), not as itself. */
-  private page(start: number, direction: 1 | -1, maxBytes: number, inert: boolean): { events: SessionEvent[]; remaining: boolean } {
+  private page(start: number, direction: 1 | -1, maxBytes: number, inert: boolean, liveThinking: boolean): { events: SessionEvent[]; remaining: boolean } {
     this.assertOpen();
     if (Number.isNaN(maxBytes) || maxBytes < 0) throw new RangeError("maxBytes must be nonnegative");
     const events: SessionEvent[] = [];
@@ -535,7 +552,7 @@ export class EventLog {
     let remaining = false;
     for (let i = start; i >= 0 && i < this.entries.length; i += direction) {
       const entry = this.entries[i]!;
-      if (!this.visible(entry)) continue;
+      if ((!liveThinking && entry.desktopLive) || !this.visible(entry)) continue;
       const length = this.servedLength(entry, inert);
       if (events.length && bytes + length > maxBytes) { remaining = true; break; }
       events.push(this.serve(entry, inert));
@@ -550,21 +567,21 @@ export class EventLog {
    * comes as itself, which is how a phone holding the original gets the fix. The host's own readers
    * (queue, task and activity tracking) pass `restated: "inert"`: to them a restatement is not an answer.
    */
-  readAfter(afterSeq: number, maxBytes = PAGE_CAP, restated: "real" | "inert" = "real"): { events: SessionEvent[]; more: boolean } {
-    const { events, remaining } = this.page(Math.max(0, Math.floor(afterSeq)), 1, maxBytes, restated === "inert");
+  readAfter(afterSeq: number, maxBytes = PAGE_CAP, restated: "real" | "inert" = "real", liveThinking = true): { events: SessionEvent[]; more: boolean } {
+    const { events, remaining } = this.page(Math.max(0, Math.floor(afterSeq)), 1, maxBytes, restated === "inert", liveThinking);
     return { events, more: remaining };
   }
 
   /** The newest events, for a phone with no usable copy. Restatements are inert here (see `restate`). */
-  tail(maxBytes = PAGE_CAP): { events: SessionEvent[]; hasOlder: boolean } {
-    const { events, remaining } = this.page(this.entries.length - 1, -1, maxBytes, true);
+  tail(maxBytes = PAGE_CAP, liveThinking = true): { events: SessionEvent[]; hasOlder: boolean } {
+    const { events, remaining } = this.page(this.entries.length - 1, -1, maxBytes, true, liveThinking);
     return { events, hasOlder: remaining };
   }
 
   /** An older page. Restatements are inert here (see `restate`). */
-  before(beforeSeq: number, maxBytes = PAGE_CAP): { events: SessionEvent[]; hasOlder: boolean } {
+  before(beforeSeq: number, maxBytes = PAGE_CAP, liveThinking = true): { events: SessionEvent[]; hasOlder: boolean } {
     const start = Math.min(this.entries.length - 1, Math.ceil(beforeSeq) - 2);
-    const { events, remaining } = this.page(start, -1, maxBytes, true);
+    const { events, remaining } = this.page(start, -1, maxBytes, true, liveThinking);
     return { events, hasOlder: remaining };
   }
 

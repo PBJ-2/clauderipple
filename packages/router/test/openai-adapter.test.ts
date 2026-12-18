@@ -9,7 +9,7 @@ import type { AnthropicRequest } from "../src/providers/chatgpt/translate.ts";
 import { requestKind } from "../src/routing.ts";
 
 const seen: { path: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }[] = [];
-let mode: "chat" | "responses" | "error" | "cloudflare" | "cut-responses" | "cut-chat" | "done-chat" | "refuse-reasoning" | "refuse-chat" | "sealed" | "sealed-chat" | "missing-thinking" | "context-http" | "context-failed" | "context-error" = "chat";
+let mode: "chat" | "responses" | "error" | "cloudflare" | "cut-responses" | "responses-done-only" | "cut-chat" | "done-chat" | "refuse-reasoning" | "refuse-chat" | "sealed" | "sealed-chat" | "missing-thinking" | "context-http" | "context-failed" | "context-error" = "chat";
 const sse = (records: Record<string, unknown>[]) => records.map((record) => `data: ${JSON.stringify(record)}\n\n`).join("");
 
 const upstream = http.createServer((req, res) => {
@@ -83,6 +83,10 @@ const upstream = http.createServer((req, res) => {
     }
     res.writeHead(200, { "content-type": "text/event-stream" });
     // Streams that stop without the vendor saying they are done, as muse's did (2026-09-19).
+    if (mode === "responses-done-only") {
+      res.write(sse([{ type: "response.output_text.delta", delta: "partial" }]) + "data: [DONE]\n\n");
+      return; // No EOF. The parser will not return any further events.
+    }
     if (mode === "cut-responses") {
       res.end(sse([{ type: "response.output_item.added", item: { type: "message", id: "msg_1" } }, { type: "response.output_text.delta", delta: "Hal" }]));
       return;
@@ -431,6 +435,16 @@ test("a Responses stream cut off before response.completed ends in a retryable o
   assert.match(response.text, /event: error\ndata: \{"type":"error","error":\{"type":"overloaded_error"/);
   assert.doesNotMatch(response.text, /"stop_reason":"end_turn"/);
   assert.doesNotMatch(response.text, /message_stop/);
+});
+
+test("[DONE] alone on Responses fails without waiting for EOF", async () => {
+  mode = "responses-done-only";
+  adapter = new OpenAiCompatibleAdapter("fake", { type: "openai-compatible", url: `http://127.0.0.1:${upstreamPort}/v1`, wire: "responses" }, log);
+  const response = await fetch(`http://127.0.0.1:${frontPort}/v1/messages`, { method: "POST", body: JSON.stringify(request), signal: AbortSignal.timeout(2500) });
+  const text = await response.text();
+  assert.match(text, /"type":"overloaded_error"/);
+  assert.doesNotMatch(text, /message_stop/);
+  assert.equal((await handled).status, 529);
 });
 
 test("a Chat stream cut off before any finish_reason ends in overloaded_error too", async () => {
