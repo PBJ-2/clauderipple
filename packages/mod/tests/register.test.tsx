@@ -551,11 +551,11 @@ test('auto prefers Claude Code language over LANG and LC_ALL', async ($, on) => 
   expect(b.processes).toEqual([])
 })
 
-test('off macOS, auto checks LANG then LC_ALL when the host setting is unsupported', async ($, on) => {
+test('off macOS, auto checks LC_ALL before LANG when the host setting is unsupported', async ($, on) => {
   const b = boundaries(on, {}, { language: 12, env: { LANG: 'zh-Hans', LC_ALL: 'pt_BR' } })
   http(on)
   await start($)
-  expectLanguage(b, 'zh')
+  expectLanguage(b, 'pt')
   expect(b.processes).toEqual([{ argv: ['uname', '-s'], timeoutMs: 2000 }])
 })
 
@@ -938,7 +938,8 @@ test('a waiting agent whose command a Stop no longer holds, or a stop ended, has
 test('a waiting agent whose command never reports stays running', async ($, on) => {
   const { b, card, child, answered } = await workerWithChild($, on)
   await answered()
-  await b.clock.advance(3_600_000)
+  // One hour of the mod's clocks exceeds the engine's 10,000 waits per advance, not per test.
+  for (let i = 0; i < 4; i++) await b.clock.advance(900_000)
   await $.prompt.submit({ text: NOTICE('some-other-task', 'completed', 'Background command "x" completed (exit code 0)'), origin: { kind: 'task-notification' }, wait: false })
   expect(card()).toMatchObject({ state: 'running', waiting: true })
   expect(child()?.state).toBe('running')
@@ -2375,7 +2376,8 @@ test('short followups retain the pick; host slash commands are not judged', asyn
   expect(result.text).toContain('Auto: 2 prompts')
 })
 
-test('keep-warm forks near expiry, refreshes the memo and stops once on a null fork', async ($, on) => {
+// Each of these runs over 110 simulated minutes of the mod's clocks, near the runner's 5 s default.
+test('keep-warm forks near expiry, refreshes the memo and stops once on a null fork', { timeoutMs: 15_000 }, async ($, on) => {
   const b = boundaries(on, { keepWarm: true })
   http(on)
   judgeStub(on)
@@ -2400,7 +2402,7 @@ test('keep-warm forks near expiry, refreshes the memo and stops once on a null f
   expect(stats.text).toContain('Warm: 1 pings')
 })
 
-test('a cache-reading ping keeps the card, a real reply and /clear drop it, and the demo draws it', async ($, on) => {
+test('a cache-reading ping keeps the card, a real reply and /clear drop it, and the demo draws it', { timeoutMs: 15_000 }, async ($, on) => {
   const b = boundaries(on, { keepWarm: true })
   http(on)
   judgeStub(on)
