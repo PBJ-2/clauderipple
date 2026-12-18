@@ -280,3 +280,17 @@ test("a background import that fails while it is being finished drops its previe
   assert.equal(all(desktop.log(id)).filter(event => event.kind === "assistant").length, rounds, "the retry read the whole conversation");
   assert.notEqual(desktop.log(id).epoch, first.epoch);
 });
+
+test("a photo uploaded while the preview is served is still there once the whole log has replaced it", { timeout: 60_000 }, async t => {
+  // Red team 2026-12-18 H3: the upload is acknowledged with a blob id of the preview's epoch; the replacement
+  // deleted the preview's directory with the photo in it, and the phone's send then named a blob nobody had.
+  const f = fixture(t, 12);
+  const preview = f.desktop.log(id);
+  const photo = Buffer.from("synthetic photo bytes").toString("base64");
+  const blob = preview.image(photo);
+  assert.equal(preview.blob(blob), photo);
+  await f.desktop.whenImported(id);
+  const full = f.desktop.log(id);
+  assert.notEqual(full.epoch, preview.epoch);
+  assert.equal(full.blob(blob), photo, "the acknowledged id still resolves, under the new epoch");
+});
