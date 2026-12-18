@@ -313,3 +313,19 @@ test("an unfinished live answer written to the preview is whole in the log that 
   const said = all(full).flatMap(event => event.kind === "delta" && event.msg === first.key ? [event.text] : []).join("");
   assert.equal(said, "Hello world");
 });
+
+// Red team round 2 (2026-12-18): M5 on what a replaced preview must keep.
+
+test("M5: a long unfinished answer is carried whole, in bounded fragments", { timeout: 60_000 }, async t => {
+  // Ten 8,000-character fragments became one event of 80,000 characters, cut to a 65,453-character prefix by the line cap,
+  // while the shared keys went on counting 80,000 as delivered.
+  const f = fixture(t, 12);
+  const preview = f.desktop.log(id);
+  const fragment = "가나다라마바사아자차".repeat(800);
+  for (let i = 0; i < 10; i++) preview.append({ kind: "delta", msg: "long-block", text: fragment });
+  await f.desktop.whenImported(id);
+  const full = f.desktop.log(id);
+  const said = all(full).flatMap(event => event.kind === "delta" && event.msg === "long-block" ? [event.text] : []).join("");
+  assert.equal(said.length, 80_000);
+  assert.equal(said, fragment.repeat(10));
+});

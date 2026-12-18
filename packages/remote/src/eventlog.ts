@@ -117,6 +117,9 @@ function prefix(text: string, length: number): string {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? length - 1 : length);
 }
 
+/** The most characters of one streamed block a carried event holds. */
+const LIVE_CARRY_CHARS = 8_000;
+
 export class EventLog {
   readonly epoch: string;
   private dir: string;
@@ -633,7 +636,17 @@ export class EventLog {
       if (held) held.text += event.text;
       else { const { seq: _seq, at: _at, ...body } = event; blocks.set(key, { event: body, text: event.text }); }
     }
-    return [...blocks.values()].map(({ event, text }) => ({ ...event, text }));
+    // Bounded events, not one: a block of many fragments joined into one would be cut by the line cap (red team round 2 M5),
+    // and a phone would read a prefix while the shared keys counted every character as delivered.
+    const bodies: EventBody[] = [];
+    for (const { event, text } of blocks.values()) {
+      for (let at = 0; at < text.length;) {
+        const piece = prefix(text.slice(at, at + LIVE_CARRY_CHARS), Math.min(LIVE_CARRY_CHARS, text.length - at));
+        bodies.push({ ...event, text: piece });
+        at += piece.length;
+      }
+    }
+    return bodies;
   }
 
   /** Content-addressed within this epoch: a rebase expires every old file/image reference. */
