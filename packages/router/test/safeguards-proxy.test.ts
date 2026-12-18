@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
 import zlib from "node:zlib";
-import { flushPendingSync } from "../src/append-writer.ts";
+import { flushAppendWriters } from "../src/append-writer.ts";
 import { CertStore } from "../src/certs.ts";
 import { DEFAULTS, validate, type Config } from "../src/config.ts";
 import { UpstreamHealth } from "../src/health.ts";
@@ -188,7 +188,7 @@ async function rig(options: {
     return text;
   }
   return {
-    reviews, turns, turnEncodings, nativeTurns, originCalls, send, proxy, judgeStart, cancelled: () => cancelled, logText: () => { flushPendingSync(path.join(home, "router.log")); return fs.readFileSync(path.join(home, "router.log"), "utf8"); },
+    reviews, turns, turnEncodings, nativeTurns, originCalls, send, proxy, judgeStart, cancelled: () => cancelled, logText: async () => { await flushAppendWriters(); return fs.readFileSync(path.join(home, "router.log"), "utf8"); },
     stop: async () => { proxy.close(); agent.destroy(); await Promise.all([backend, origin].map((server) => new Promise<void>((resolve) => server.close(() => resolve())))); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); },
   };
 }
@@ -243,7 +243,7 @@ test("a review the model cannot answer leaves the call unavailable, never cleare
     assert.ok(!text.includes('"outcome":"not_flagged"'));
     assert.ok(text.includes("message_stop"), "the turn itself is unaffected");
     // The log says why, so "why am I still asked" is answerable from it.
-    const log = r.logText();
+    const log = await r.logText();
     assert.match(log, /SAFEGUARDS .*unavailable=1 \(error:1\)/);
     assert.match(log, /SAFEGUARDS stage 1 error: .*529/);
   } finally { await r.stop(); }
@@ -473,7 +473,7 @@ test("a reply the review cannot parse is warned with its cause", async () => {
   try {
     const text = await r.send(turn());
     assert.ok(text.includes('"type":"unavailable"') && text.includes('"reason":"error"'));
-    const log = r.logText();
+    const log = await r.logText();
     assert.match(log, /SAFEGUARDS .*unavailable=1 \(error:1\)/);
     assert.match(log, /SAFEGUARDS stage 1 error: unreadable reply/);
   } finally { await r.stop(); }
@@ -489,7 +489,7 @@ test("a rate-limited review is unavailable with reason error, not input_too_long
     assert.ok(text.includes('"type":"unavailable"'));
     assert.match(text, /"reason":"error"/);
     assert.doesNotMatch(text, /input_too_long/);
-    const log = r.logText();
+    const log = await r.logText();
     assert.match(log, /SAFEGUARDS .*unavailable=1 \(error:1\)/);
     assert.doesNotMatch(log, /input_too_long/);
   } finally { await r.stop(); }
@@ -503,7 +503,7 @@ test("a review rejected for an over-long prompt is still input_too_long", async 
   try {
     const text = await r.send(turn());
     assert.match(text, /"reason":"input_too_long"/);
-    assert.match(r.logText(), /SAFEGUARDS .*unavailable=1 \(input_too_long:1\)/);
+    assert.match(await r.logText(), /SAFEGUARDS .*unavailable=1 \(input_too_long:1\)/);
   } finally { await r.stop(); }
 });
 
