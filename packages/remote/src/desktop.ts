@@ -2131,6 +2131,17 @@ export class DesktopSessions {
     }
   }
 
+  /**
+   * The unfinished live answer the preview was shown, whole, in the log that replaces it (red team 2026-12-18 M5). The
+   * session's MessageKeys went on remembering how many characters of each block were delivered, so the next fragment
+   * brings only its suffix: without its start in the new log a phone would read " world" for "Hello world". A block
+   * the whole log already finished is hidden by its final line, whatever is appended here.
+   */
+  private carryLive(from: Imported, to: Imported): void {
+    try { for (const body of from.log.unfinishedLive()) to.log.append(body); }
+    catch (error) { this.opts.log?.(`[import] the live answer could not be carried over: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+
   private preview(id: string, fd: number, stat: fs.Stats): Imported {
     const from = lineStartAt(fd, stat.size - PREVIEW_BYTES, stat.size);
     const dir = fs.mkdtempSync(path.join(this.temp!, "preview-"));
@@ -2204,7 +2215,7 @@ export class DesktopSessions {
         current = stat.size === full.size && stat.mtimeMs === full.mtime || this.extendSnapshot(id, full, fd, stat);
       } finally { fs.closeSync(fd); }
     } catch { current = false; }
-    if (current) this.carryBlobs(preview, full);
+    if (current) { this.carryBlobs(preview, full); this.carryLive(preview, full); }
     this.dispose(preview);
     if (!current) { this.dispose(full); this.imported.delete(id); return true; }
     this.imported.set(id, full);

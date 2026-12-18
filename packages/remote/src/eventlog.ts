@@ -616,6 +616,26 @@ export class EventLog {
     return "";
   }
 
+  /**
+   * The streamed words of blocks whose final line has not reached the log, one event per block holding everything
+   * received so far, so a log that takes over from this one (a preview replaced by the whole conversation) can be
+   * given the start of an answer that is still being written. A block whose final line is in the log is left out.
+   */
+  unfinishedLive(): EventBody[] {
+    this.assertOpen();
+    const blocks = new Map<string, { event: EventBody & { kind: "delta" | "thinking" }; text: string }>();
+    for (const entry of this.entries) {
+      if (entry.kind !== "delta" && !(entry.kind === "thinking" && entry.streamed) || entry.msg === undefined || !this.visible(entry)) continue;
+      const event = this.read(entry);
+      if (event.kind !== "delta" && event.kind !== "thinking" || typeof event.text !== "string") continue;
+      const key = `${event.kind}:${entry.msg}`;
+      const held = blocks.get(key);
+      if (held) held.text += event.text;
+      else { const { seq: _seq, at: _at, ...body } = event; blocks.set(key, { event: body, text: event.text }); }
+    }
+    return [...blocks.values()].map(({ event, text }) => ({ ...event, text }));
+  }
+
   /** Content-addressed within this epoch: a rebase expires every old file/image reference. */
   image(base64: string): string {
     const id = this.imageId(base64);

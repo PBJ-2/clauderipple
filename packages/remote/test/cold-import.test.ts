@@ -294,3 +294,22 @@ test("a photo uploaded while the preview is served is still there once the whole
   assert.notEqual(full.epoch, preview.epoch);
   assert.equal(full.blob(blob), photo, "the acknowledged id still resolves, under the new epoch");
 });
+
+test("an unfinished live answer written to the preview is whole in the log that replaces it", { timeout: 60_000 }, async t => {
+  // Red team 2026-12-18 M5: the session's shared MessageKeys remembers the characters already delivered, so after
+  // the replacement a phone got only the suffix of the answer (" world") and none of its start.
+  const f = fixture(t, 12);
+  const preview = f.desktop.log(id);
+  const fragment = (offset: number, text: string) => ({ turnId: "turn", step: 0, index: 0, kind: "text" as const, offset, text, startedAt: Date.now() });
+  const first = f.desktop.keysFor(id).fragment(fragment(0, "Hello"), "mod:0")!;
+  preview.append({ kind: "delta", msg: first.key, text: first.text });
+  await f.desktop.whenImported(id);
+  const full = f.desktop.log(id);
+  assert.notEqual(full.epoch, preview.epoch);
+  const next = f.desktop.keysFor(id).fragment(fragment(0, "Hello world"), "mod:0")!;
+  assert.equal(next.key, first.key);
+  assert.equal(next.text, " world", "the keys deliver only what is new");
+  full.append({ kind: "delta", msg: next.key, text: next.text });
+  const said = all(full).flatMap(event => event.kind === "delta" && event.msg === first.key ? [event.text] : []).join("");
+  assert.equal(said, "Hello world");
+});
