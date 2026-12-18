@@ -2031,8 +2031,9 @@ async function waitForPhone($: EngineInterface, admin: string, ask: string): Pro
  * What this mod runs beyond a prompt, clear and abort (the host's MOD_CAPS). `steer`: a prompt the host
  * marks `steer` goes into the running turn (`wait: false`), not after it. `applaunch`: it starts a Claude app session for
  * a phone create with the checks in runPhoneLaunch (an earlier build announced `launch` without them; the host offers it none).
+ * `done`: it marks this session completed in the app's sidebar for the person's "mark done" on the phone (markPhoneDone).
  */
-const INBOX_CAPS = 'command,steer,applaunch'
+const INBOX_CAPS = 'command,steer,applaunch,done'
 /** The engine's permission mode for this session, as settings spell it (`default`, `bypassPermissions`). */
 const ENGINE_MODE = { plugin: 'engine', key: 'mode' } as const
 /**
@@ -2529,6 +2530,16 @@ async function runPhoneLaunch($: EngineInterface, admin: string, session: string
     .catch(async () => { await report($, 'phone launch', 'request failed') })
 }
 
+/**
+ * The person marked this session done on the phone: the app's own "Mark as completed" for this row (ccd_sidebar
+ * mark_completed on itself, which asks nobody), so the PC's dot agrees. The app refuses it while a turn runs or a prompt
+ * waits; the phone's mark stands either way. Nothing is submitted to the conversation.
+ */
+async function markPhoneDone($: EngineInterface): Promise<boolean> {
+  try { return (await $.mcp.call('ccd_sidebar', 'mark_completed', { session_id: 'self' })).isError !== true }
+  catch { return false }
+}
+
 /** A claim is never retried or submitted without a 200: a lost reply may already have claimed it. */
 async function pollPhoneInbox($: EngineInterface): Promise<void> {
   if (inboxPolling) { if (!inboxReading) await pollPhoneStops($); return }
@@ -2572,7 +2583,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
         const offer = object(raw)
         if (offer.sessionId !== session || typeof offer.itemId !== 'string' || !/^[\w-]{1,100}$/.test(offer.itemId) || typeof offer.text !== 'string') throw new Error('invalid inbox offer')
         // `kind` is the host's: an offer without one is a phone message to submit, as before.
-        const kind = offer.kind === 'abort' || offer.kind === 'clear' || offer.kind === 'command' ? offer.kind : 'prompt'
+        const kind = offer.kind === 'abort' || offer.kind === 'clear' || offer.kind === 'command' || offer.kind === 'done' ? offer.kind : 'prompt'
         if (await $.session.id() !== session) return
         // A command with no usable name is left unclaimed: the offer expires and the host keeps the message waiting.
         if (kind === 'command' && (typeof offer.command !== 'string' || !/^[^\s/]{1,100}$/.test(offer.command))) continue
@@ -2603,6 +2614,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
             }
             reason = 'threw'
             if (kind === 'clear') { if (await clearInPlace($, admin, session, offer.itemId)) outcome = 'submitted'; else reason = 'drop:other' }
+            else if (kind === 'done') { if (await markPhoneDone($)) outcome = 'submitted'; else reason = 'drop:other' }
             else {
               // A message the person sent while a turn runs steers it: `wait: false` enters the running turn at its next
               // step, once (the call resolves as it enters). With no turn running it is an ordinary submit, a turn of its own.

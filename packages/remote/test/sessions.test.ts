@@ -1581,6 +1581,21 @@ test("attention: a permission request is set, survives `seen`, and clears when t
   assert.notEqual(f.sessions.summaryOf(id)?.attention?.reason, "permission");
 });
 
+test("mark done never clears a live approval: the person must answer it", async t => {
+  const f = fixture(t, { permission: true });
+  const id = await f.create();
+  await waitFor(() => f.permissions.pending(id).length === 1);
+  assert.throws(() => f.sessions.markDone(id), (error: Error & { code?: string }) => error.code === "live_request");
+  assert.equal(f.sessions.summaryOf(id)?.attention?.reason, "permission");
+  assert.equal(sessionGroup(f.sessions.list().find(s => s.id === id)!), "input");
+  // Answered, the turn finishes unseen; that finished mark is the person's to mark done.
+  await f.sessions.decide(id, f.permissions.pending(id)[0]!.id, "allow");
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  f.sessions.markDone(id);
+  assert.equal(sessionGroup(f.sessions.list().find(s => s.id === id)!), "done");
+  assert.throws(() => f.sessions.markDone("no-such-session"), /no such session/);
+});
+
 test("real host transitions classify identically in home sections and switcher glyphs", async t => {
   const f = fixture(t, { permission: true });
   const id = await f.create();
@@ -5210,4 +5225,58 @@ test("a prompt whose window ran out counts once toward the mod's health, its lat
   t_fail(inbox, "s1", 201, "threw");
   assert.equal(inbox.unhealthy("s1"), true, "a third message that failed does count");
   inbox.close();
+});
+
+// ---- side chat (sideChatV1, S3 2026-12-18): the PC's /btw, mirrored by the host --------------------------------------
+
+test("a side chat forks the parent's conversation, answers apart from it, and is never listed", async t => {
+  const PARENT = "11111111-1111-4111-8111-111111111111", FORK = "22222222-2222-4222-8222-222222222222";
+  const parentQuery = scriptedQuery({}, PARENT), sideQuery = scriptedQuery({}, FORK);
+  let calls = 0;
+  const f = fixture(t, {}, { queryFn: params => (calls++ === 0 ? parentQuery : sideQuery).queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  const parentUsers = () => f.sessions.log(parent).tail().events.filter(e => e.kind === "user").length;
+  const before = parentUsers();
+
+  const side = await f.sessions.sideChat(parent, "side-1", "what did we decide?");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  assert.notEqual(side, parent);
+  assert.equal(sideQuery.options[0]?.resume, PARENT, "the first turn reads the parent's conversation");
+  assert.equal(sideQuery.options[0]?.forkSession, true, "as a fork: the parent's transcript is not written");
+  assert.equal(sideQuery.options[0]?.permissionMode, "default");
+  assert.equal(parentQuery.users.length, 1, "nothing reached the parent's conversation");
+  assert.equal(parentUsers(), before, "nor its log");
+  assert.deepEqual(f.sessions.list().map(s => s.id), [parent], "a side chat is not listed, as on the PC");
+  assert.equal(f.sessions.has(side), true, "the phone attaches to it by its id");
+  assert.equal(f.sessions.summaryOf(side)?.title, "what did we decide?");
+
+  // A resend of the request answers the same side chat; a follow-up is an ordinary send that continues the fork.
+  assert.equal(await f.sessions.sideChat(parent, "side-1", "what did we decide?"), side);
+  await f.sessions.send(side, "side-2", "and why?");
+  await waitFor(() => sideQuery.users.length === 2);
+  assert.equal(sideQuery.options.length, 1, "one fork, continued");
+  assert.equal(parentQuery.users.length, 1);
+
+  await assert.rejects(f.sessions.sideChat(side, "side-3", "deeper?"), (error: Error & { code?: string }) => error.code === "side_chat_nested");
+  await assert.rejects(f.sessions.sideChat("no-such-session", "side-4", "hi"), /no such session/);
+  await assert.rejects(f.sessions.sideChat(parent, "side-5", "   "), /empty/);
+});
+
+test("a later turn of a side chat resumes its own fork, never the parent again", async t => {
+  const PARENT = "33333333-3333-4333-8333-333333333333", FORK = "44444444-4444-4444-8444-444444444444";
+  const parentQuery = scriptedQuery({}, PARENT), sideQuery = scriptedQuery({}, FORK);
+  let calls = 0;
+  const f = fixture(t, {}, { queryFn: params => (calls++ === 0 ? parentQuery : sideQuery).queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  const side = await f.sessions.sideChat(parent, "side-a", "question");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  // The SDK process ends (a host restart, an idle stop); the next question starts it again.
+  f.sessions.stop(side);
+  await waitFor(() => f.sessions.summaryOf(side)?.state !== "running");
+  await f.sessions.send(side, "side-b", "follow-up");
+  await waitFor(() => sideQuery.options.length === 2);
+  assert.equal(sideQuery.options[1]?.resume, FORK);
+  assert.equal(sideQuery.options[1]?.forkSession, undefined);
 });

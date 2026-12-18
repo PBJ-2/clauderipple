@@ -203,7 +203,7 @@ export class HostServer {
     const desktopProblem = opts.sessions.desktopProblem?.();
     const canWriteAuto = typeof opts.router.setEffortAuto === "function";
     this.hostInfo = { name: opts.hostName, version: opts.version, routerOk: true, queue: true,
-      capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, ...(canWriteAuto ? { effortAuto: true } : {}) },
+      capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, markDoneV1: true, sideChatV1: true, ...(canWriteAuto ? { effortAuto: true } : {}) },
       ...(desktopProblem ? { desktopProblem } : {}) };
     this.http = http.createServer((req, res) => this.serve(req, res));
     this.wss = new WebSocketServer({ noServer: true, maxPayload: FRAME_CAP });
@@ -844,6 +844,10 @@ export class HostServer {
         try { s.markUnread(msg.session); }
         catch (e) { this.send(c, { t: "error", code: "unread", message: (e as Error).message, session: msg.session }); }
         return;
+      case "done":
+        try { s.markDone(msg.session); }
+        catch (e) { this.send(c, { t: "error", code: "done", message: (e as Error).message, session: msg.session }); }
+        return;
       case "history": {
         if (!s.has(msg.session)) return;
         const log = s.log(msg.session);
@@ -1029,6 +1033,7 @@ export class HostServer {
       case "queue_remove": return s.removeQueued(op.session, op.id);
       case "queue_send": return { session: await s.sendQueued(op.session, op.id, { interrupt: op.interrupt === true }) };
       case "queue_resume": s.resumeQueue(op.session); return null;
+      case "side_chat": return { session: await s.sideChat(op.session, op.clientMsgId, op.text) };
       case "blob": {
         if (!s.has(op.session)) throw new Error("no such session");
         const offset = op.offset ?? 0;

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { APP_UNREAD_GRACE_MS, DesktopSidebar, PHONE_GROUP, UNGROUPED, windowsSidebarRoot } from "../src/sidebar.ts";
+import { APP_ROW_WAIT_MS, APP_UNREAD_GRACE_MS, awaitsAppRow, DesktopSidebar, PHONE_GROUP, UNGROUPED, windowsSidebarRoot } from "../src/sidebar.ts";
 import { SidebarStorage } from "../src/sidebar-storage.ts";
 import { sessionGroup, sidebarSections, sidebarState } from "../web/sidebar.ts";
 import { clientFeatures, clientSessions } from "../src/client-compat.ts";
@@ -270,4 +270,112 @@ test("a /clear names no prior id: an app session's record that no app session ho
   const f = fixture(t), cleared = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
   const joined = f.sidebar.join([{ ...summary(id, "host"), desktopBridge: true }, { ...summary(cleared, "host"), desktopBridge: true }, summary("phone", "host")], s => s);
   assert.deepEqual(joined.map(s => s.id), [id, "phone"], "a phone session has no app row and stays");
+});
+
+// ---- list parity with the Claude app's sidebar (S3, 2026-12-18): rows the app records but never shows -------------
+const uuid = (n: number) => `${String(n).padStart(8, "0")}-0000-4000-8000-000000000000`;
+function storeLog(key: string, value: unknown, sequence: bigint): Buffer {
+  const header = Buffer.alloc(12); header.writeBigUInt64LE(sequence); header.writeUInt32LE(1, 8);
+  const batch = Buffer.concat([header, Buffer.from([1]), field(Buffer.from(`_https://claude.ai\0\x01${key}`)), field(Buffer.concat([Buffer.from([1]), Buffer.from(JSON.stringify(value))]))]);
+  const record = Buffer.alloc(7); record.writeUInt16LE(batch.length, 4); record[6] = 1;
+  return Buffer.concat([record, batch]);
+}
+function withRoutines(f: ReturnType<typeof fixture>): void {
+  const scope = `${account}/${org}`;
+  const prefs = f.config.preferences.epitaxyPrefs as Record<string, Record<string, unknown>>;
+  prefs["dframe-code-sections"]![scope] = { sections: [{ id: "routines", kind: "routines", order: 0 }, { id: "g", kind: "manual", name: "사용자 그룹", order: 1 }, { id: "sessions", kind: "sessions", order: 2 }] };
+  f.write("claude_desktop_config.json", f.config);
+}
+const listedIds = (f: ReturnType<typeof fixture>, ids: string[]) => f.sidebar.join(ids.map(cli => summary(cli)), v => v).map(s => s.id);
+
+test("a side chat (/btw fork not moved to top level) is in no view of the list, its archive included", t => {
+  const f = fixture(t);
+  const side = uuid(1), archivedSide = uuid(2), moved = uuid(3);
+  const fork = { spawnedFrom: { sessionId: `local_${id}`, sideSession: true, userFork: true, btw: true } };
+  f.session(side, 300, fork);
+  f.session(archivedSide, 300, { ...fork, isArchived: true });
+  f.session(moved, 300, { ...fork, lineageDetached: true });
+  f.advance();
+  const listed = f.sidebar.join([summary(id), summary(side), summary(archivedSide), summary(moved)], v => v);
+  assert.deepEqual(listed.map(s => s.id).sort(), [id, moved].sort(), "a side chat moved to top level is an ordinary session");
+  assert.equal(f.sidebar.read().dropped?.side_chat, 2);
+  // A session started from another one (start_session, not a /btw fork) is a row of its own, as on the PC.
+  f.session(side, 300, { spawnedFrom: { sessionId: `local_${id}`, sideSession: true } });
+  f.advance();
+  assert.ok(listedIds(f, [side]).includes(side));
+});
+
+test("the Routines section lists one row per scheduled task: its newest live run, under the task's name", t => {
+  const f = fixture(t);
+  withRoutines(f);
+  const [older, newer, archivedNewest, gone, other1] = [uuid(11), uuid(12), uuid(13), uuid(14), uuid(15)];
+  f.session(older, 500, { scheduledTaskId: "task-a", createdAt: 10 });
+  f.session(newer, 400, { scheduledTaskId: "task-a", createdAt: 20 });
+  f.session(archivedNewest, 600, { scheduledTaskId: "task-a", createdAt: 30, isArchived: true });
+  f.session(gone, 700, { scheduledTaskId: "task-deleted", createdAt: 40 });
+  f.session(other1, 100, { scheduledTaskId: "task-b", createdAt: 5 });
+  f.write(`claude-code-sessions/${account}/${org}/scheduled-tasks.json`, { scheduledTasks: [{ id: "task-a", displayName: "매일 점검" }, { id: "task-b", displayName: "" }] });
+  f.advance();
+  const listed = f.sidebar.join([older, newer, archivedNewest, gone, other1].map(cli => summary(cli)), v => v);
+  assert.deepEqual(listed.map(s => s.id), [newer, other1], "the newest live run of each task that still exists; none archived, none of a deleted task");
+  assert.deepEqual(listed.map(s => [s.group, s.title]), [["sidebar:routines", "매일 점검"], ["sidebar:routines", `앱 제목 ${other1[0]}`]], "the task's name, else the run's title");
+  assert.equal(listed.some(s => s.archived), false, "older and archived runs do not reach the phone's archive either");
+  assert.deepEqual(f.sidebar.read().dropped, { routine_run: 2, routine_deleted: 1 });
+  assert.deepEqual(f.sidebar.read().groups.find(g => g.name === "sidebar:routines")?.sessions, [newer, other1]);
+});
+
+test("without a readable scheduled-tasks.json no task counts as deleted", t => {
+  const f = fixture(t);
+  withRoutines(f);
+  f.session(uuid(21), 100, { scheduledTaskId: "task-x", createdAt: 1 });
+  f.advance();
+  assert.deepEqual(listedIds(f, [uuid(21)]), [uuid(21)]);
+});
+
+test("a session the app tombstoned as deleted is not listed even while its record lingers", t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.dir, `deleted_${other}`), "1");
+  f.advance();
+  assert.deepEqual(listedIds(f, [id, other]), [id]);
+  assert.equal(f.sidebar.read().dropped?.deleted, 1);
+});
+
+test("the sidebar's last-activity filter hides old rows of the sessions section, not pinned or grouped ones", t => {
+  const f = fixture(t);
+  const [old, recent, pinnedOld] = [uuid(31), uuid(32), uuid(33)];
+  f.session(old, 1, {}); f.session(recent, 10 * 86_400_000, {}); f.session(pinnedOld, 1, {});
+  const scope = `${account}/${org}`;
+  const prefs = f.config.preferences.epitaxyPrefs as Record<string, unknown>;
+  prefs["starred-local-code-sessions"] = [`local_${pinnedOld}`];
+  (prefs["dframe-code-sections"] as Record<string, unknown>)[scope] = { sections: [{ id: "pinned", kind: "pinned", order: 0 }, { id: "g", kind: "manual", name: "사용자 그룹", order: 1 }, { id: "sessions", kind: "sessions", order: 2 }] };
+  f.write("claude_desktop_config.json", f.config);
+  fs.writeFileSync(path.join(f.storage, "000002.log"), storeLog("dframe-store", { state: { codeActivityDays: 7 } }, 2n));
+  // now: 10 days in. The grouped rows (id, other) are old too but sit in a manual section.
+  const sidebar = new DesktopSidebar({ root: f.root, now: () => 10 * 86_400_000 });
+  const listed = sidebar.join([id, other, old, recent, pinnedOld].map(cli => summary(cli)), v => v).map(s => s.id);
+  assert.deepEqual(listed.sort(), [id, other, recent, pinnedOld].sort());
+  assert.equal(sidebar.read().dropped?.inactive, 1);
+  // 0 (the app's default) filters nothing.
+  fs.writeFileSync(path.join(f.storage, "000003.log"), storeLog("dframe-store", { state: { codeActivityDays: 0 } }, 3n));
+  const all = new DesktopSidebar({ root: f.root, now: () => 10 * 86_400_000 });
+  assert.equal(all.join([old].map(cli => summary(cli)), v => v).length, 1);
+});
+
+test("a session the host runs itself and no app row names is listed only while in use", t => {
+  const f = fixture(t);
+  const day = 24 * 60 * 60 * 1000;
+  const sidebar = new DesktopSidebar({ root: f.root, now: () => 30 * day });
+  const host = (sid: string, at: number, extra: Partial<SessionSummary> = {}): SessionSummary => ({ ...summary(sid, "host"), createdAt: at, updatedAt: at, ...extra });
+  const listed = sidebar.join([
+    host("old-idle", day), host("recent", 30 * day - 60_000), host("old-running", day, { state: "running" }),
+    host("old-asking", day, { pending: 1 }), summary(id),
+  ], v => v).map(s => s.id);
+  assert.deepEqual(listed, ["recent", "old-running", "old-asking", id], "a phone session idle for a day is gone, as it is from the PC");
+});
+
+test("a record the Claude app is starting is listed before its row only until the app names it, or for ten minutes", () => {
+  assert.equal(awaitsAppRow({ starting: true, named: false, createdAt: 0 }, 52 * 86_400_000), true, "not named yet: the app may still be starting it");
+  assert.equal(awaitsAppRow({ starting: true, named: true, createdAt: 0 }, APP_ROW_WAIT_MS - 1), true);
+  assert.equal(awaitsAppRow({ starting: true, named: true, createdAt: 0 }, APP_ROW_WAIT_MS), false, "named and no row since: the app session is gone");
+  assert.equal(awaitsAppRow({ starting: false, named: false, createdAt: 0 }, 0), false);
 });

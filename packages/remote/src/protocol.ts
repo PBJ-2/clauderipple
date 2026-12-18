@@ -712,7 +712,11 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
     effortAuto?: boolean;
     /** This host reads a client's `slowHeartbeat` feature and sizes its stale/visible windows for
      * the SLOW_PING_MS cadence. Absent on an older host: clients keep PING_MS. */
-    slowHeartbeat?: boolean };
+    slowHeartbeat?: boolean;
+    /** The host takes `t: "done"` (Sessions.markDone). Absent on an older host: phones leave "mark done" out. */
+    markDoneV1?: boolean;
+    /** The host takes `op: "side_chat"`. Absent on an older host: phones leave side chat out. */
+    sideChatV1?: boolean };
   /** the mod's mode, effort range and provider limits; absent on older hosts or when the router is down */
   ripple?: RippleStatus;
   /** the host's drift check of the engine's plugin API; absent on older hosts. Old apps ignore it. */
@@ -747,6 +751,9 @@ export type ClientMsg =
   | { t: "archive"; session: string; archived: boolean }
   /** "Mark unread": put the attention back, guessed from what the session is doing now. */
   | { t: "unread"; session: string }
+  /** "Mark done" (host capability `markDoneV1`): a failed, unread or answered-question session reads as done until its
+   * next activity. A live permission request or question is refused (`error` code "done"). */
+  | { t: "done"; session: string }
   | { t: "set_mode"; reqId: string; sessionId: string; mode: PermissionMode }
   | { t: "send"; session: string; clientMsgId: string; text: string; behavior?: SendBehavior; attachments?: Attachment[]; /** Phone epoch ms, diagnostics only. */ sentAt?: number }
   | { t: "decide"; session: string; id: string; decision: "allow" | "allow_always" | "deny"; reqId?: string; message?: string; answers?: Record<string, string> }
@@ -797,7 +804,11 @@ export type ReqOp =
   | { op: "push_unsubscribe" }
   /** Optional native push key travels inside the authenticated E2EE channel, never via Expo. */
   | { op: "expo_push_subscribe"; token: string; lang: "ko" | "en"; platform?: "ios" | "android"; key?: string }
-  | { op: "expo_push_unsubscribe" };
+  | { op: "expo_push_unsubscribe" }
+  /** Side chat (host capability `sideChatV1`): ask about `session` without adding to its conversation. The host forks
+   * the conversation into a session of its own, never listed, and answers `{ session }`, which the phone attaches to;
+   * follow-ups are ordinary `send`s to it. A resent `clientMsgId` answers the same side chat. */
+  | { op: "side_chat"; session: string; clientMsgId: string; text: string };
 
 /** PushSubscription.toJSON() as the browser gives it. */
 export interface PushSubscriptionJSON { endpoint: string; expirationTime?: number | null; keys: { p256dh: string; auth: string } }

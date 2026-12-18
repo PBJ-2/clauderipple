@@ -4,9 +4,10 @@
  * (`itemId` is the queued message's id). `abort` stops the session's running turn (`itemId` is random).
  * `command` runs the slash command `command` (its name, no slash) with `text` as its arguments; a mod
  * that predates it would submit the arguments as a prompt, so it is shown only to a mod that said it
- * knows the kind (`listen`'s capabilities, MOD_CAPS).
+ * knows the kind (`listen`'s capabilities, MOD_CAPS). `done` marks the mod's own Claude app session completed in the app's
+ * sidebar (the person's "mark done" on the phone); offered only to a mod that announced it.
  */
-export type ModKind = "prompt" | "clear" | "abort" | "command";
+export type ModKind = "prompt" | "clear" | "abort" | "command" | "done";
 export interface ModOffer { sessionId: string; itemId: string; text: string; offeredAt: number; kind?: ModKind; command?: string; /** A prompt the person sent while a turn ran: it enters that turn (`steer` cap). */ steer?: true; /**
    * When the host received the person's request, on this computer's clock. With `steer`: the mod steers the
    * prompt only into a turn that started no later; a turn started after it (the one the person meant ended
@@ -31,7 +32,7 @@ export const MOD_MODE_RECENT_MS = 30_000;
 /** What a mod may say it can do when it reads its inbox. Anything else is ignored. */
 /** `applaunch`: it can start a Claude app session for a phone create (desktop-create.ts LAUNCH_CAP); its inbox read then
  * carries `launches`. An older mod's `launch` is ignored like any unknown word: it is offered none. */
-export const MOD_CAPS: readonly string[] = ["command", "steer", "applaunch"];
+export const MOD_CAPS: readonly string[] = ["command", "steer", "applaunch", "done"];
 /**
  * Not a capability: the mod adds it to a read it makes only for a Stop, beside an inbox run that is still busy
  * (a steer waiting for the turn's next step, a slow submit hook). Such a read keeps the Stop's route alive but
@@ -205,7 +206,7 @@ export class ModInbox {
   pending(sessionId: string): ModOffer[] {
     const caps = this.caps.get(sessionId);
     return [...this.offers.values()]
-      .filter(state => !state.claimed && state.offer.sessionId === sessionId && (state.offer.kind !== "command" || caps?.has("command") === true))
+      .filter(state => !state.claimed && state.offer.sessionId === sessionId && (state.offer.kind !== "command" && state.offer.kind !== "done" || caps?.has(state.offer.kind) === true))
       .map(state => ({ ...state.offer }));
   }
 
@@ -338,7 +339,7 @@ export class ModInbox {
 
   /** A message's result counts toward the session's mod health; a stop, a clear and a Stop's refusal do not. */
   private count(offer: ModOffer, outcome: ModOutcome, reason?: ModReason): void {
-    if (offer.kind === "abort" || offer.kind === "clear" || reason === "drop:stopped") return;
+    if (offer.kind === "abort" || offer.kind === "clear" || offer.kind === "done" || reason === "drop:stopped") return;
     if (outcome === "submitted") { this.failures.delete(offer.sessionId); return; }
     const failed = (this.failures.get(offer.sessionId) ?? 0) + 1;
     this.failures.set(offer.sessionId, failed);
