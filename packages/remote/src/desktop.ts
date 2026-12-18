@@ -1453,24 +1453,30 @@ export class DesktopSessions {
       if (size - entry.offset <= SYNC_IMPORT_MAX) { entry.offset = scanLines(fd, size, visit, entry.offset); return entry.tracker; }
       this.scanning.add(id);
       void (async () => {
+        let slice = -1;
         try {
+          // One scanner and one file for the whole pass, as the full import has: a scanner made per slice resumes at
+          // the last whole line, so a line too long for one slice was read again from its start for ever (red team
+          // 2026-12-18 M12). `entry.offset` still moves only over whole lines, for the next pass.
+          const source = this.sources.get(id);
+          if (!source || source.file !== entry.file) return;
+          slice = this.open(source.file);
+          const scanner = new LineScanner(slice, fs.fstatSync(slice).size, entry.offset);
           for (;;) {
             await new Promise<void>(resolve => setImmediate(resolve));
-            if (this.tasks.get(id) !== entry) return;
-            const source = this.sources.get(id);
-            if (!source || source.file !== entry.file) return;
-            const slice = this.open(source.file);
-            try {
-              const scanner = new LineScanner(slice, fs.fstatSync(slice).size, entry.offset);
-              const done = scanner.step(visit, SLICE_MS);
-              entry.offset = scanner.end;
-              if (done) return;
-            } finally { fs.closeSync(slice); }
+            // close() empties `tasks`: a pass that outlives its reader stops here.
+            if (this.tasks.get(id) !== entry || this.sources.get(id)?.file !== entry.file) return;
+            const done = scanner.step(visit, SLICE_MS);
+            entry.offset = scanner.end;
+            if (done) return;
           }
         } catch (error) {
           if (this.tasks.get(id) === entry) this.tasks.delete(id);
           this.opts.log?.(`[tasks] ${id}: ${error instanceof Error ? error.message : String(error)}`);
-        } finally { this.scanning.delete(id); }
+        } finally {
+          if (slice !== -1) try { fs.closeSync(slice); } catch { /* closed */ }
+          this.scanning.delete(id);
+        }
       })();
       return null;
     } finally { fs.closeSync(fd); }
@@ -2234,6 +2240,7 @@ export class DesktopSessions {
     for (const [id, job] of [...this.jobs]) this.cancelJob(id, job);
     for (const cached of this.subImports.values()) this.dispose(cached);
     this.subImports.clear();
+    this.tasks.clear(); // a background task scan under way sees its entry gone and stops
     this.tailSubs.clear();
     this.tailCopies.clear();
     this.tailKeys.clear();

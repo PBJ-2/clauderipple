@@ -237,3 +237,24 @@ test("a tail restarted under a big transcript seeds its state in the background 
   assert.equal(offset, fs.statSync(f.file).size);
   assert.equal(seen[0], `answer ${f.rounds} ${filler}`, "only what came after the offset");
 });
+
+test("the background task scan of a line longer than one slice keeps its place across slices and finishes", { timeout: 30_000 }, async t => {
+  // Red team 2026-12-18 M12: every 12 ms slice made a new scanner that resumed at the last whole line, so a line
+  // too long to read in one slice was read again from its start for ever. Each slice reads one window here (the
+  // clock jumps past the budget after every window), and the line is 20 windows long.
+  const f = fixture(t, 0.01);
+  fs.appendFileSync(f.file, JSON.stringify({ type: "assistant", uuid: "huge", timestamp: "2026-12-02T00:00:00.000Z", message: { id: "m-huge", role: "assistant", content: [{ type: "text", text: "x".repeat(5 * 1024 * 1024) }], stop_reason: "end_turn" } }) + "\n");
+  fs.appendFileSync(f.file, JSON.stringify({ type: "user", uuid: "after", origin: { kind: "human" }, timestamp: "2026-12-02T00:00:05.000Z", message: { role: "user", content: "after the long line" } }) + "\n");
+  assert.ok(fs.statSync(f.file).size > SYNC_IMPORT_MAX);
+  let clock = 0;
+  t.mock.method(performance, "now", () => (clock += 20));
+  assert.ok(f.desktop.has(id));
+  assert.equal(f.desktop.turnStartedAt(id), null, "a first scan of a big transcript runs in the background");
+  const deadline = Date.now() + 5000;
+  let started: number | null = null;
+  while (started === null && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+    started = f.desktop.turnStartedAt(id);
+  }
+  assert.equal(started, Date.parse("2026-12-02T00:00:05.000Z"), "the scan got past the long line to the prompt after it");
+});
