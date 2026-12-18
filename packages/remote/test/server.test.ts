@@ -1199,8 +1199,8 @@ test("hello denies and closes a wrong token, and returns ready with sessions for
   // `queue`: this host keeps what the phone queues, so the app hands it over instead of holding it.
   // `diffScope`: the diff pane may ask for uncommitted work or the branch, not only the host's order.
   // `slowHeartbeat`: the phone may drop its end-to-end checks and presence to SLOW_PING_MS.
-  // `markDoneV1`: the phone may send `t: "done"`.
-  assert.deepEqual(ready.host, { name: "test-host", version: "test-version", routerOk: true, queue: true, capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, markDoneV1: true } });
+  // `markDoneV1`: the phone may send `t: "done"`; `sideChatV1`: `op: "side_chat"`.
+  assert.deepEqual(ready.host, { name: "test-host", version: "test-version", routerOk: true, queue: true, capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, markDoneV1: true, sideChatV1: true } });
   assert.deepEqual(ready.sessions, f.sessions.list());
   assert.equal(ready.sessions[0]?.id, id);
   // A done for a session the host does not have is said back to the phone, not dropped.

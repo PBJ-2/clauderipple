@@ -804,7 +804,11 @@ export type ReqOp =
   | { op: "push_unsubscribe" }
   /** Optional native push key travels inside the authenticated E2EE channel, never via Expo. */
   | { op: "expo_push_subscribe"; token: string; lang: "ko" | "en"; platform?: "ios" | "android"; key?: string }
-  | { op: "expo_push_unsubscribe" };
+  | { op: "expo_push_unsubscribe" }
+  /** Side chat (host capability `sideChatV1`): ask about `session` without adding to its conversation. The host forks
+   * the conversation into a session of its own, never listed, and answers `{ session }`, which the phone attaches to;
+   * follow-ups are ordinary `send`s to it. A resent `clientMsgId` answers the same side chat. */
+  | { op: "side_chat"; session: string; clientMsgId: string; text: string };
 
 /** PushSubscription.toJSON() as the browser gives it. */
 export interface PushSubscriptionJSON { endpoint: string; expirationTime?: number | null; keys: { p256dh: string; auth: string } }

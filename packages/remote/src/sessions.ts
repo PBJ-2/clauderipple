@@ -116,6 +116,13 @@ interface SessionRecord {
   transcriptOffset?: number;
   /** A desktop-first create (desktop-create.ts): the Claude app session a parent's mod started for this record. */
   desktopLaunch?: LaunchState;
+  /**
+   * A side chat (`op: "side_chat"`, sideChatV1): a question about `parent` asked without adding to its conversation. Its
+   * first turn forks the parent's conversation `from` (the CLI id it had then: SDK resume with forkSession), so it sees
+   * everything said so far while the parent's transcript is only read; later turns continue the fork. It is the host's
+   * own session (never handed to the Claude app) and, as the PC does with its /btw side chats, never listed.
+   */
+  sideChat?: { parent: string; from: string };
 }
 
 interface Live {
@@ -904,7 +911,7 @@ export class Sessions {
       // Only transcripts the host is writing right now, or a phone session not yet handed to the
       // desktop app, are hidden; any other one may be open in the app and must stay reachable
       // (a record the host once resumed is rebased onto Remote Control from here).
-      excluded: () => new Set(Array.from(this.records.values()).filter(r => !r.desktopBridge && (this.live.has(r.id) || r.desktopHandoff === "pending" || r.desktopHandoff === "failed")).flatMap(r => r.sdkSessionId ? [r.id, r.sdkSessionId] : [r.id])),
+      excluded: () => new Set(Array.from(this.records.values()).filter(r => !r.desktopBridge && (this.live.has(r.id) || r.desktopHandoff === "pending" || r.desktopHandoff === "failed" || r.sideChat)).flatMap(r => r.sdkSessionId ? [r.id, r.sdkSessionId] : [r.id])),
     });
     this.restoreCursors();
     // Records an earlier host left for one app session are merged in recover(), not here: folding writes the registry,
@@ -1076,7 +1083,7 @@ export class Sessions {
     this.followAppMovesSafely();
     // A session an approval waits on at the Mac reads as waiting, whatever the registry says.
     const waiting = (s: SessionSummary): SessionSummary => this.approvals.active(s.id).length && s.state !== "waiting" ? { ...s, state: "waiting" } : s;
-    const host = Array.from(this.records.values()).sort((a, b) => b.updatedAt - a.updatedAt).map((r) => waiting(this.summary(r)));
+    const host = Array.from(this.records.values()).filter(r => !r.sideChat).sort((a, b) => b.updatedAt - a.updatedAt).map((r) => waiting(this.summary(r)));
     const hostCliIds = new Set([...this.records.values(), ...this.skippedRecords.values()].flatMap(r => r.sdkSessionId ? [r.id, r.sdkSessionId] : [r.id]));
     // The CLI session a /clear in place left behind is the old transcript: the new id is listed instead.
     const sessions = [...host, ...(this.desktop?.list() ?? []).filter(s => !this.records.has(s.id) && !hostCliIds.has(s.id) && !this.moved.has(s.id)).map(s => {
@@ -3969,6 +3976,37 @@ export class Sessions {
     return pending;
   }
 
+  /**
+   * Side chat (`op: "side_chat"`, sideChatV1), as the PC's /btw: a session of its own that forks `parent`'s conversation
+   * as it is now and answers `text` there, so the parent is neither interrupted nor appended to (its transcript is only
+   * read, by the SDK's resume with forkSession). It is the host's own session in the parent's folder and model, with
+   * permission mode `default` (reading is free; anything else asks the phone), never handed to the Claude app and never
+   * listed; the phone attaches to the returned id and asks follow-ups with ordinary sends. A resend of the same
+   * `clientMsgId` answers the side chat it already made.
+   */
+  async sideChat(parent: string, clientMsgId: string, text: string): Promise<string> {
+    if (typeof clientMsgId !== "string" || !/^[\w-]{1,100}$/.test(clientMsgId)) throw new Error("invalid clientMsgId");
+    if (typeof text !== "string" || !text.trim()) throw new Error("empty side chat question");
+    for (const r of this.records.values()) if (r.sideChat && r.createdBy === clientMsgId) return r.id;
+    if (!this.has(parent)) throw new Error("no such session");
+    const record = this.records.get(parent);
+    if (record?.sideChat) throw new CodedError("side_chat_nested", "사이드 채팅 안에서는 새 사이드 채팅을 열 수 없습니다.");
+    const from = record ? record.sdkSessionId : parent;
+    const summary = this.summaryOf(parent);
+    if (!from || !CLI_ID.test(from) || !summary) throw new CodedError("side_chat_unavailable", "이 세션에는 아직 대화가 없어 사이드 채팅을 열 수 없습니다.");
+    const cwd = record?.cwd ?? summary.cwd;
+    if (!(await isDirectory(cwd))) throw new Error(`not a folder: ${cwd}`);
+    const now = this.now();
+    const r: SessionRecord = { id: randomUUID(), sdkSessionId: null, cwd, model: summary.model, effort: summary.effort, permissionMode: "default",
+      title: oneLine(text, 80), createdAt: now, updatedAt: now, state: "starting", createdBy: clientMsgId, contextWindow: null,
+      desktopHandoff: "excluded", sideChat: { parent, from } };
+    this.records.set(r.id, r);
+    this.save();
+    this.append(r.id, { kind: "state", state: "starting" });
+    await this.send(r.id, clientMsgId, text);
+    return r.id;
+  }
+
   /** Match both the bridge organization and the app's current account, never guess between identities. */
   private environmentFor(cwd: string): string | null {
     if (!this.opts.handoff || !this.desktop || (!this.opts.desktopSidebar && !this.opts.environmentRoot)) return null;
@@ -5774,7 +5812,8 @@ export class Sessions {
       env,
       canUseTool: this.canUseTool(r.id),
       stderr: (line: string) => { if (!line.includes("unrecognized_model")) process.stderr.write(`[session ${r.id.slice(0, 8)}] ${line}`); },
-      ...(r.sdkSessionId ? { resume: r.sdkSessionId } : {}),
+      // A side chat's first turn forks its parent's conversation: the parent's transcript is read, never written.
+      ...(r.sdkSessionId ? { resume: r.sdkSessionId } : r.sideChat ? { resume: r.sideChat.from, forkSession: true } : {}),
       ...(this.opts.claudePath ? { pathToClaudeCodeExecutable: this.opts.claudePath } : {}),
     };
     const live: Live = { query: null as unknown as SdkQuery, ready: Promise.resolve(), input, abort, buffer: null, flushTimer: null, current: null, subs: new Map(), ended: new Map(), turnStart: this.now(), restartAfterTurn: false, retried: false, interrupted: false, pendingMessages: [], started: false };

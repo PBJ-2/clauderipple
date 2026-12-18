@@ -465,3 +465,33 @@ test("mark done asks the session's own mod to mark the PC row completed, only a 
   assert.equal(f.sessions.modInbox.claim(offers[0]!.itemId), true, "claimed without touching the send queue");
   assert.equal(sessionGroup(f.row()), "done");
 });
+
+// ---- side chat (sideChatV1, S3 2026-12-18) on a Claude app session ------------------------------------------------
+
+test("a side chat on a Claude app session forks its conversation through the host and touches neither the app nor its list", async t => {
+  const FORK = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  const options: Record<string, unknown>[] = [];
+  const queryFn: SessionsOptions["queryFn"] = params => {
+    options.push(params.options);
+    return {
+      async *[Symbol.asyncIterator]() {
+        for await (const _user of params.prompt) {
+          yield { type: "system", subtype: "init", session_id: FORK };
+          yield { type: "assistant", parent_tool_use_id: null, message: { id: "m1", model: "x", content: [{ type: "text", text: "answer" }] } };
+          yield { type: "result", subtype: "success", is_error: false, duration_ms: 1, num_turns: 1 };
+        }
+      },
+      interrupt: async () => {}, setModel: async () => {}, setPermissionMode: async () => {}, close: () => {},
+    };
+  };
+  const r = reporter();
+  const f = appSession(t, r.directory, undefined, { queryFn });
+  r.send([appRow({ state: "idle" })]);
+  f.sessions.modInbox.listen(CLI, Date.now(), ["command", "steer", "done"]);
+  const side = await f.sessions.sideChat(CLI, "side-app", "summarise this session");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  assert.deepEqual([options[0]?.resume, options[0]?.forkSession], [CLI, true], "the app session's conversation, forked");
+  assert.deepEqual(f.sessions.modInbox.pending(CLI), [], "nothing was offered to the app session's mod");
+  assert.deepEqual(clientSessions(f.sessions.list(), APP_STATE).map(s => s.id), [CLI], "the side chat is in no list");
+  assert.deepEqual(clientSessions(f.sessions.list(), OLD).map(s => s.id), [CLI]);
+});
