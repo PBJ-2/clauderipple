@@ -531,7 +531,7 @@ test("saving a mapping redraws an open Models tab from the stored config", async
 });
 
 test("the review hint names a check target that cannot do the review", () => {
-  const source = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
+  const source = fs.readFileSync(path.join(uiDir, "app.js"), "utf8").replaceAll("\r\n", "\n");
   const from = source.indexOf("const SAFEGUARD_TARGET_TYPES");
   const to = source.indexOf("\n}\n", source.indexOf("function safeguardsUnsupported(")) + 3;
   assert.ok(from > 0 && to > from, "app.js no longer holds safeguardsUnsupported where this test reads it");
