@@ -105,6 +105,29 @@ test("the same refusal from the upstream itself is still counted", async () => {
   }
 });
 
+test("an unresolvable proxy host (off the corporate network) is not counted against the upstream", async () => {
+  const r = await rig({ upstreamProxy: "http://proxy.invalid:3128" }, 443, "upstream.test");
+  try {
+    assert.equal(await r.send(), 502);
+    assert.deepEqual(r.counted(), [], "ENOTFOUND for the proxy says nothing about the upstream");
+  } finally {
+    r.stop();
+  }
+});
+
+test("a host the proxy is bypassed for still counts its own refusal, even on the proxy's port", async () => {
+  // The proxy listens on the very port the upstream refuses on, which once hid the upstream's refusal.
+  // localhost is never proxied, so this connection is direct and its refusal is the upstream's.
+  const dead = await closedPort();
+  const r = await rig({ upstreamProxy: `http://proxy.invalid:${dead}` }, dead);
+  try {
+    assert.equal(await r.send(), 502);
+    assert.deepEqual(r.counted(), ["ECONNREFUSED"]);
+  } finally {
+    r.stop();
+  }
+});
+
 test("a proxy's password is in neither the client's 502 nor the router's logs", async () => {
   // An authenticating proxy that turns the router's credentials down: Node's tunnel error then names
   // the proxy by its whole URL, user:password included.

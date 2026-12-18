@@ -65,7 +65,7 @@ import { AgyUsage, type AgyUsageReading } from "./providers/antigravity-cli/usag
 import { cardReplies, transcriptCwd, workingDirectory } from "./providers/antigravity-cli/transcript.ts";
 import { conversationKey, estimateInputTokens, type AnthropicRequest } from "./providers/chatgpt/translate.ts";
 import { adminPort, outboundProxy, providerFor, searchProviderFor, terminateHosts, webSearchBackend, webSearchNative } from "./config.ts";
-import { agentOptions, isLoopbackHost, isProxyConnectError, proxyKey, redactUrlCredentials, type UpstreamProxyEnv } from "./upstream-proxy.ts";
+import { agentOptions, dialedProxy, isLoopbackHost, proxiedAgent, proxyKey, redactUrlCredentials, type UpstreamProxyEnv } from "./upstream-proxy.ts";
 import type { CertStore } from "./certs.ts";
 import { chatPickerModels, injectPickerModels, isBootstrapPath, targetModelWindow } from "./picker.ts";
 import { effortLevelsForModel } from "./admin.ts";
@@ -387,7 +387,7 @@ export class Proxy {
   private get upstreamAgent(): https.Agent {
     const proxy = this.outboundProxy();
     const key = proxyKey(proxy);
-    if (!this.upstreamAgentFor || this.upstreamAgentFor.key !== key) this.upstreamAgentFor = { key, agent: new https.Agent(agentOptions(proxy)) };
+    if (!this.upstreamAgentFor || this.upstreamAgentFor.key !== key) this.upstreamAgentFor = { key, agent: proxiedAgent(new https.Agent(agentOptions(proxy)), proxy) };
     return this.upstreamAgentFor.agent;
   }
   /** The proxy this router's own outbound connections go through now (see upstream-proxy.ts). */
@@ -2753,8 +2753,9 @@ export class Proxy {
         // handler records it; do not count the ECONNRESET that destroy() caused.
         if (clientAborted) return;
         // A dead proxy is not a stuck upstream: the connectivity check goes round the proxy, finds the
-        // network fine, and would take the whole router down for it.
-        if (target.host === cfg.upstream && !isProxyConnectError(e, this.outboundProxy())) this.deps.health.failure(e);
+        // network fine, and would take the whole router down for it. Whether this attempt went through
+        // one is the agent's own answer for this host, not the proxy setting as it reads now.
+        if (target.host === cfg.upstream && !dialedProxy(target.agent, target.protocol, target.host, target.port)) this.deps.health.failure(e);
         // Nothing reached the provider, so this says nothing about the credential — but it does say
         // the route is unusable for a moment, and a pool with somewhere else to go should use it.
         if (penalised) chargeCredential(penalised.provider, penalised.id, 0);
@@ -3649,7 +3650,7 @@ export class Proxy {
     const key = `${provider}|${protocol}|${proxyKey(proxy)}`;
     let a = this.providerAgents.get(key);
     if (!a) {
-      a = protocol === "https:" ? new https.Agent(agentOptions(proxy)) : new http.Agent(agentOptions(proxy));
+      a = proxiedAgent(protocol === "https:" ? new https.Agent(agentOptions(proxy)) : new http.Agent(agentOptions(proxy)), proxy);
       this.providerAgents.set(key, a);
     }
     return a;

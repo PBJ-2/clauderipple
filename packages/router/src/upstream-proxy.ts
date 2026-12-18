@@ -1,3 +1,4 @@
+import { isIPv4 } from "node:net";
 import { EnvHttpProxyAgent, fetch as undiciFetch } from "undici";
 
 // Which proxy, if any, the router's own outbound connections go through.
@@ -108,19 +109,48 @@ export function agentOptions(proxy: UpstreamProxyEnv | undefined): { keepAlive: 
   return { keepAlive: true, maxSockets: MAX_SOCKETS, ...(proxy ? { proxyEnv: proxy } : {}) };
 }
 
-/**
- * True when `e` is a failure to reach the proxy itself rather than the upstream behind it: the
- * socket error carries the port it dialled, and that is the proxy's. Such an error says nothing
- * about whether the upstream is stuck, so it must not count toward the router's health verdict.
- */
-export function isProxyConnectError(e: unknown, proxy: UpstreamProxyEnv | undefined): boolean {
-  if (!proxy) return false;
-  const { port } = e as { port?: unknown };
-  if (typeof port !== "number") return false;
-  return [proxy.HTTPS_PROXY, proxy.HTTP_PROXY].some((value) => {
-    const parsed = value ? parseProxyUrl(value) : undefined;
-    return parsed?.ok === true && port === Number(parsed.url.port || (parsed.url.protocol === "https:" ? 443 : 80));
+/** The proxy settings each of the router's agents was built with; an agent not here dials direct. */
+const agentProxies = new WeakMap<object, UpstreamProxyEnv>();
+
+/** `agent`, remembered as one built with `proxy` (see `dialedProxy`). */
+export function proxiedAgent<A extends object>(agent: A, proxy: UpstreamProxyEnv | undefined): A {
+  if (proxy) agentProxies.set(agent, proxy);
+  return agent;
+}
+
+/** Node's NO_PROXY rule (ProxyConfig.shouldUseProxy, Node 24.15), so the verdict here is the agent's own. */
+function bypassed(noProxy: string | undefined, hostname: string, port: number): boolean {
+  if (!noProxy) return false;
+  const host = hostname.toLowerCase();
+  const hostWithPort = `${host}:${port}`;
+  return noProxy.split(",").map((entry) => entry.trim().toLowerCase()).some((entry) => {
+    if (entry === "*" || entry === host || entry === hostWithPort) return true;
+    if (entry.startsWith(".") && host.endsWith(entry.slice(1))) return true;
+    if (entry.startsWith("*.") && host.endsWith(entry.slice(1))) return true;
+    const [start, end] = entry.split("-").map((part) => part.trim());
+    if (start && end && isIPv4(host) && isIPv4(start) && isIPv4(end)) {
+      const n = (ip: string): number => ip.split(".").reduce((sum, octet) => sum * 256 + Number(octet), 0);
+      return n(host) >= n(start) && n(host) <= n(end);
+    }
+    return false;
   });
+}
+
+/**
+ * The proxy a request made on `agent` to `host:port` goes through, or undefined when it is dialled
+ * directly: the agent carries no proxy, it has none for this scheme, or NO_PROXY exempts the host.
+ *
+ * Read from the agent the request was actually given, so a proxy setting changed while the request
+ * was in flight does not change the answer. A failure of a request that went through a proxy says
+ * nothing about whether the upstream or this process is stuck (the proxy may be closed, refuse the
+ * tunnel, be unresolvable off the corporate network, or never answer), so it must not count toward
+ * the router's health verdict; a direct one counts as it always has.
+ */
+export function dialedProxy(agent: object | undefined, protocol: "http:" | "https:", host: string, port: number): string | undefined {
+  const proxy = agent ? agentProxies.get(agent) : undefined;
+  const url = protocol === "https:" ? proxy?.HTTPS_PROXY : proxy?.HTTP_PROXY;
+  if (!url || bypassed(proxy?.NO_PROXY, host.replace(/^\[|\]$/g, ""), port)) return undefined;
+  return url;
 }
 
 const dispatchers = new Map<string, EnvHttpProxyAgent>();
