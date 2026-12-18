@@ -135,6 +135,8 @@ async function fixture(t: TestContext, extra: Partial<ServerOptions> = {}, deskt
   const fake = scriptedQuery();
   const peers: Peer[] = [];
   const diagnostics: string[] = [];
+  /** The timing lines (`[attach]`, `[ready]`), apart from the diagnostics most tests expect none of. */
+  const timings: string[] = [];
   let server: HostServer | undefined;
   let closing = false;
   const sessions = new Sessions({ dir, router, permissions, queryFn: queryFn ?? fake.queryFn, coalesceMs: 5, ...(desktopProjects ? { desktopProjects, desktopProcesses: desktopProcesses ?? (() => ""), ...(extra.now ? { now: extra.now } : {}) } : {}),
@@ -152,7 +154,7 @@ async function fixture(t: TestContext, extra: Partial<ServerOptions> = {}, deskt
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   server = new HostServer({ listen: "127.0.0.1", port: 0, token, webDir, sessions, router,
-    hostName: "test-host", version: "test-version", recentCli: async () => [], log: line => diagnostics.push(line), ...extra,
+    hostName: "test-host", version: "test-version", recentCli: async () => [], log: line => (/^\[(attach|ready)\] /.test(line) ? timings : diagnostics).push(line), ...extra,
   });
   await server.listen();
   const port = server.address().port;
@@ -174,7 +176,7 @@ async function fixture(t: TestContext, extra: Partial<ServerOptions> = {}, deskt
     await waitFor(() => sessions.list().find(session => session.id === id)?.state === "idle");
     return id;
   };
-  return { dir, cwd, sessions, fake, server, port, diagnostics, connect, auth, create };
+  return { dir, cwd, sessions, fake, server, port, diagnostics, timings, connect, auth, create };
 }
 
 test("idle refresh reservation refuses in-flight commands and blocks new turns and queued polling", async t => {
@@ -1178,10 +1180,10 @@ function readAll(sessions: Sessions, id: string): SessionEvent[] {
   }
 }
 
-function seedLargeLog(sessions: Sessions, id: string): SessionEvent[] {
+function seedLargeLog(sessions: Sessions, id: string, count = 120): SessionEvent[] {
   const log = sessions.log(id);
   let bytes = 0;
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < count; i++) {
     const event = log.append({ kind: "tool_result", toolUseId: `tool-${i}`, ok: true, text: `${i}:` + "x".repeat(20 * 1024) });
     bytes += Buffer.byteLength(JSON.stringify(event)) + 1;
   }
@@ -1975,10 +1977,56 @@ test("history pages a >=2 MiB log back to seq 1 with bounded frames and every vi
   assert.deepEqual(f.diagnostics, []);
 });
 
-test("large catch-up from afterSeq=1 sends a tail rather than replaying a >=2 MiB log", { timeout: TEST_TIMEOUT }, async t => {
+test("a phone opening a big Claude app transcript gets its end at once, then the whole conversation's tail under the new epoch", { timeout: TEST_TIMEOUT }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cold-open-wire-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const id = "cccccccc-0000-4000-8000-00000000c01d";
+  fs.mkdirSync(path.join(root, "project"));
+  const lines: string[] = [JSON.stringify({ type: "user", uuid: "u-0", cwd: "/synthetic/project", timestamp: "2026-12-01T00:00:00Z", message: { content: "first prompt" } })];
+  for (let i = 0; lines.length * 3_000 < 9 * 1024 * 1024; i++) lines.push(JSON.stringify({ type: "assistant", uuid: `a-${i}`, timestamp: "2026-12-01T00:00:01Z", message: { id: `m-${i}`, model: "test", content: [{ type: "text", text: `${i} ${"x".repeat(2_900)}` }] } }));
+  fs.writeFileSync(path.join(root, "project", `${id}.jsonl`), lines.join("\n") + "\n");
+  const f = await fixture(t, {}, root);
+  const peer = await f.auth();
+  peer.send({ t: "attach", session: id });
+  const first = (await peer.take("events")).msg;
+  assert.equal(first.tail?.hasOlder, true, "older history is still being read: the phone may page later");
+  const newest = first.events.at(-1);
+  assert.ok(newest?.kind === "assistant" && typeof newest.text === "string" && newest.text.startsWith(`${lines.length - 2} `));
+  assert.ok(f.timings.some(line => line.startsWith(`[attach] ${id} cold-preview `)), f.timings.join("\n"));
+  // The whole import takes the preview's place: the phone is sent the tail of the whole log, a new epoch.
+  const second = (await peer.take("events", msg => msg.epoch !== first.epoch)).msg;
+  assert.equal(second.tail?.hasOlder, true);
+  assert.deepEqual(second.events.at(-1)?.kind, "assistant");
+  assert.equal(f.sessions.log(id).epoch, second.epoch);
+  const oldest = f.sessions.log(id).readAfter(0).events[0];
+  assert.ok(oldest?.kind === "user" && oldest.text === "first prompt", "the whole conversation is there to page back to");
+  // Opening it again reads nothing.
+  const other = await f.auth();
+  other.send({ t: "attach", session: id });
+  assert.equal((await other.take("events")).msg.epoch, second.epoch);
+  assert.ok(f.timings.some(line => line.startsWith(`[attach] ${id} warm `)), f.timings.join("\n"));
+});
+
+test("a reconnect that missed >=2 MiB is replayed exactly, so the phone keeps the rows it has", { timeout: TEST_TIMEOUT }, async t => {
   const f = await fixture(t);
   const id = await f.create();
-  seedLargeLog(f.sessions, id);
+  const expected = seedLargeLog(f.sessions, id);
+  const log = f.sessions.log(id);
+  const peer = await f.auth();
+  peer.send({ t: "attach", session: id, epoch: log.epoch, afterSeq: 1 });
+  // The replay pauses while the socket is backed up (HIGH_WATER) and goes on when it drains.
+  const frames: HostFrame<"events">[] = [];
+  await waitFor(() => { frames.push(...peer.eventFrames()); return frames.at(-1)?.msg.events.at(-1)?.seq === log.lastSeq; });
+  assert.ok(frames.length > 4, "more than the old 4-frame limit");
+  assert.ok(frames.every(frame => frame.bytes <= FRAME_CAP && !Object.hasOwn(frame.msg, "tail")));
+  assert.deepEqual(frames.flatMap(frame => frame.msg.events), expected.filter(event => event.seq > 1));
+  assert.ok(f.timings.some(line => line.startsWith(`[attach] ${id} warm `) && line.includes("resume from=1")), f.timings.join("\n"));
+});
+
+test("a reconnect gap over the replay bound gets the tail marked as a continuation of the phone's epoch, and history fills the gap", { timeout: TEST_TIMEOUT }, async t => {
+  const f = await fixture(t);
+  const id = await f.create();
+  const expected = seedLargeLog(f.sessions, id, 240);
   const log = f.sessions.log(id);
   const peer = await f.auth();
   peer.send({ t: "attach", session: id, epoch: log.epoch, afterSeq: 1 });
@@ -1987,10 +2035,24 @@ test("large catch-up from afterSeq=1 sends a tail rather than replaying a >=2 Mi
   assert.equal(frames.length, 1);
   const frame = frames[0]!;
   assert.ok(frame.bytes <= FRAME_CAP);
-  assert.deepEqual(frame.msg.tail, { hasOlder: true });
+  assert.deepEqual(frame.msg.tail, { hasOlder: true, keepThrough: 1 });
+  assert.equal(frame.msg.epoch, log.epoch);
   assert.equal(frame.msg.more, false);
   assert.deepEqual(frame.msg.events, log.tail().events);
-  assert.ok(frame.msg.events[0]!.seq > 2);
+  // The phone merges: its rows through seq 1, the tail, and what history gives back down to keepThrough.
+  const rows = new Map<number, SessionEvent>([[1, expected[0]!], ...frame.msg.events.map(event => [event.seq, event] as [number, SessionEvent])]);
+  let before = frame.msg.events[0]!.seq;
+  for (let page = 0; before > 2; page++) {
+    assert.ok(page < 100);
+    const reqId = `gap-${page}`;
+    peer.send({ t: "history", session: id, epoch: log.epoch, beforeSeq: before, reqId });
+    const history = (await peer.take("history", msg => msg.reqId === reqId)).msg;
+    assert.ok(history.events.length);
+    for (const event of history.events) rows.set(event.seq, event);
+    before = history.events[0]!.seq;
+  }
+  assert.deepEqual([...rows.values()].sort((a, b) => a.seq - b.seq), expected);
+  assert.ok(f.timings.some(line => line.includes("tail keepThrough=1")), f.timings.join("\n"));
 });
 
 test("sequential socket create retries ack the same session and start one query", { timeout: TEST_TIMEOUT }, async t => {

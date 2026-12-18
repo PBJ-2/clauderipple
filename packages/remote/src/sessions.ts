@@ -580,6 +580,10 @@ export class Sessions {
   private creating = new Map<string, Promise<string>>();
   private handingOff = new Map<string, { messages: SdkUserMessage[] }>();
   private shuttingDown = false;
+  /** Live Remote Control sessions a phone opened whose record waits for their big transcript's background import. */
+  private bridgeAfterImport = new Set<string>();
+  /** Set by recordLog: `log` makes a live Remote Control session's record now, however big its transcript. */
+  private wholeNow = false;
   private file: string;
   /**
    * How far each tailed transcript has been read. A tail advances several times a second while a turn
@@ -893,7 +897,8 @@ export class Sessions {
     }) : null;
     this.desktop = opts.desktopProjects === undefined ? null : new DesktopSessions({
       ...(this.sidebar ? { sidebarIds: () => new Set(this.sidebar!.read().sessions.keys()) } : {}),
-      projects: opts.desktopProjects, now: this.now, summarize, figures: id => this.desktopFigures.get(id), userId: (id, uuid, text) => this.appUserId(id, uuid, text), userPhotos: (id, text) => readModPhotoText(this.photoRoot, id, text) ?? undefined, held: id => this.heldFor(id),
+      projects: opts.desktopProjects, now: this.now, summarize, figures: id => this.desktopFigures.get(id),
+      onImported: id => this.desktopImported(id), log: line => (this.opts.log ?? console.error)(line), userId: (id, uuid, text) => this.appUserId(id, uuid, text), userPhotos: (id, text) => readModPhotoText(this.photoRoot, id, text) ?? undefined, held: id => this.heldFor(id),
       // A message another session delivered names its sender by app id; the app's records say how the two relate.
       ...(this.desktopSettings ? { appRecords: {
         appIdFor: (cliId: string) => this.desktopSettings?.appSessionIdFor(cliId),
@@ -2292,6 +2297,10 @@ export class Sessions {
       if (this.recordForCli(id)) throw new Error("no such session");
       const process = this.desktop?.liveProcess(id);
       if (process?.bridgeSessionId && this.desktop?.has(id)) {
+        // A big transcript is not read whole on the loop: the phone is served its end now, and the record (whose log
+        // is the snapshot read in the background, moved in place) follows once that is done (desktopImported).
+        if (!this.wholeNow && !this.desktop.importReady(id)) { this.bridgeAfterImport.add(id); return this.desktop.log(id); }
+        this.bridgeAfterImport.delete(id);
         this.continueDesktop(id, "", true);
         this.ensureBridge(id, process.bridgeSessionId);
         return this.logs.get(id)!;
@@ -2303,6 +2312,50 @@ export class Sessions {
     if (!log) { log = EventLog.open({ dir: path.join(this.opts.dir, "sessions", id), now: this.now }); this.logs.set(id, log); }
     return log;
   }
+
+  /**
+   * A big transcript's background import is in place (DesktopSessions.preview): a live Remote Control session a phone
+   * opened becomes the record it would have become at once, and phones on the preview are sent the whole log's tail
+   * (a new epoch; the server re-attaches them). Never throws: it runs from the import's own task.
+   */
+  private desktopImported(id: string): void {
+    if (this.shuttingDown) return;
+    const report = (error: unknown) => (this.opts.log ?? console.error)(`[import] ${id}: ${error instanceof Error ? error.message : String(error)}`);
+    try {
+      const process = this.desktop?.liveProcess(id);
+      if (this.bridgeAfterImport.delete(id) && !this.records.has(id) && process?.bridgeSessionId && this.desktop?.has(id) && !this.recordForCli(id)) {
+        // Its notice is appended to the new log, which tells the phones (a new epoch: they are sent its tail); the
+        // bridge's connect re-reads the approvals already waiting.
+        this.continueDesktop(id, "", true);
+        this.ensureBridge(id, process.bridgeSessionId);
+        return;
+      }
+    } catch (error) { report(error); }
+    // Not a record (or it could not become one): the phones on the preview are sent the whole snapshot's tail.
+    try {
+      if (this.records.has(id) || !this.desktop?.has(id)) return;
+      // As tailDesktop: the newest event names the session to the server, which sees the new epoch and sends the tail.
+      const last = this.desktop.log(id).tail().events.filter(event => event.kind !== "permission" && event.kind !== "permission_decided").at(-1);
+      if (last) this.opts.onEvent(id, last);
+      this.opts.onSessions();
+    } catch (error) { report(error); }
+  }
+
+  /** `log`, but a live Remote Control session becomes its record now even while its big transcript is still being read
+   * (the rest is read at once): a stop or a settings change goes through the bridge, which needs the record. */
+  private recordLog(id: string): EventLog {
+    this.wholeNow = true;
+    try { return this.log(id); } finally { this.wholeNow = false; }
+  }
+
+  /** Whether opening `id` now reads nothing big: its log is open, or its snapshot is whole and current. */
+  logWarm(id: string): boolean {
+    if (this.logs.has(id)) return true;
+    return !this.records.has(id) && !!this.desktop?.snapshot(id) && !this.desktop.previewing(id);
+  }
+
+  /** Whether `id` is served from a preview of its transcript's end while the whole of it is read (older pages follow). */
+  previewing(id: string): boolean { return !this.records.has(id) && !!this.desktop?.previewing(id); }
 
   /**
    * A Claude app session's persisted log holds, for each file the host once refused, that refusal
@@ -5140,6 +5193,9 @@ export class Sessions {
     // A Mac session the host never opened has no record yet: import it (bridge mode) first.
     if (!this.records.has(id)) {
       try { this.log(id); } catch { return; }
+      // A big transcript is still being read (a preview is served): the record, and its bridge with the approvals
+      // already waiting (ensureBridge replays them), follow in desktopImported.
+      if (!this.records.has(id)) return;
     }
     this.ensureBridge(id, bridgeId);
     await this.syncBridgeApprovals(id, bridgeId);
@@ -5388,7 +5444,7 @@ export class Sessions {
       return;
     }
     const bridgeId = this.desktop?.liveProcess(desktopId)?.bridgeSessionId;
-    if (!this.bridges.has(id) && bridgeId) { this.log(id); this.ensureBridge(id, bridgeId); }
+    if (!this.bridges.has(id) && bridgeId) { this.recordLog(id); this.ensureBridge(id, bridgeId); }
     const connection = this.bridges.get(id);
     if (connection) {
       if (connection.failed) throw new DesktopBlockedError();
@@ -5511,7 +5567,7 @@ export class Sessions {
     const desktopId = r?.sdkSessionId ?? id;
     const bridgeId = r?.environmentBridgeId ?? this.desktop?.liveProcess(desktopId)?.bridgeSessionId;
     if (bridgeId) {
-      this.log(id);
+      this.recordLog(id);
       if (r && !r.desktopBridge) this.rebaseDesktop(r);
       this.ensureBridge(id, bridgeId);
       return bridgeId;
