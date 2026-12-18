@@ -11,6 +11,7 @@ import { deliveredFiles, EventLog, imageBlobId } from "./eventlog.ts";
 import { creationDateToFileTime, parseFileTime, processCommands, processSnapshot, sameFileTime, type ProcessSnapshot } from "./processes.ts";
 import { fileImages, messageContent, rememberScratchpad, scratchpadOf, sessionFileTool, unshownFiles, type ImageMediaType, type ImageSink } from "./images.ts";
 import { narrationBody } from "./narration.ts";
+import type { LiveFragment } from "./desktop-observation.ts";
 import { artifactOf } from "./artifact.ts";
 import { PERMISSION_MODES, type BackgroundTask, type Delivery, type EventBody, type Figures, type PermissionMode, type PlanStep, type SessionSummary, type ToolCall } from "./protocol.ts";
 import { WRAP_TOOL, wrapUpFields, type WrapUpFields } from "./wrap-up.ts";
@@ -362,6 +363,63 @@ export const streamKey = (message: string, index: number): string => `${message}
 export class MessageKeys {
   private lines = new Map<string, string[]>();
   private aliases = new Map<string, string>();
+  // turn.step has no API message id. Join the first prefix to the next matching main-loop line, in
+  // block order, then pin the UUID permanently like an RC alias. Keep bounded prefixes, not replies.
+  private live = new Map<string, { key: string; rcKey?: string; index: number; kind: string; prefix: string; length: number; startedAt: number; done: boolean }>();
+  private recent = new Map<string, { kind: string; prefix: string; at: number; taken: boolean }>();
+
+  fragment(fragment: LiveFragment, producer: string, rc?: { key: string; text: string; sent: number; kind: string }): { key: string; text: string } | undefined {
+    const { kind, index, offset, text, startedAt } = fragment;
+    const token = `mod:${producer}:${fragment.turnId}:${fragment.step}:${index}`;
+    let block = this.live.get(token);
+    if (!block) {
+      if (offset !== 0) return;
+      const prefix = text.slice(0, 256);
+      const final = [...this.recent.entries()].find(([key, row]) => !row.taken && row.at >= startedAt && row.kind === kind &&
+        key.endsWith(`:${index}`) && row.prefix.startsWith(prefix));
+      if (final) final[1].taken = true;
+      // Never inherit the preceding step's RC block just because both answers start the same way.
+      const shared = rc?.kind === kind && rc.sent > 0 && !this.recent.has(rc.key) &&
+        ![...this.live.values()].some(other => other.rcKey === rc.key) && (text.startsWith(rc.text) || rc.text.startsWith(text));
+      block = { key: shared ? rc.key : token, ...(shared ? { rcKey: rc.key } : {}), index, kind,
+        prefix: shared && rc.sent > text.length ? rc.text.slice(0, Math.min(rc.sent, 256)) : prefix,
+        length: shared ? rc.sent : 0, startedAt, done: !!final };
+      this.live.set(token, block);
+      if (this.live.size > 64) this.live.delete(this.live.keys().next().value!);
+    }
+    if (block.done || block.kind !== kind || offset > block.length || offset + text.length <= block.length) return;
+    const added = text.slice(block.length - offset);
+    block.length = offset + text.length;
+    if (block.prefix.length < 256 && offset <= block.prefix.length) block.prefix = (block.prefix.slice(0, offset) + text).slice(0, 256);
+    return { key: block.key, text: added };
+  }
+
+  /** Bind an RC block only once. Either transport may get ahead or drop a push, so let the longer
+   * contiguous prefix win. A completed block suppresses only replays of its exact API key. */
+  fromRC(index: number, kind: string, text: string, key: string): { key: string; text: string } | undefined {
+    if (this.recent.has(key)) return { key, text: "" };
+    const prefix = text.slice(0, 256);
+    const block = [...this.live.values()].find(b => b.rcKey === key) ?? [...this.live.values()].find(b =>
+      !b.done && !b.rcKey && b.index === index && b.kind === kind && (prefix.startsWith(b.prefix) || b.prefix.startsWith(prefix)));
+    if (!block) return;
+    block.rcKey = key;
+    const added = block.done ? "" : text.slice(block.length);
+    if (added) { block.length = text.length; block.prefix = prefix; }
+    return { key: block.key, text: added };
+  }
+
+  final(message: string, uuid: string, kind: string, text: string, at: number | null): void {
+    if (!text) return;
+    const prefix = text.slice(0, 256);
+    const key = this.key(message, uuid);
+    if (key.startsWith("mod:")) return; // a rewrite of a line already pinned to the mod
+    const match = [...this.live.values()].find(block => !block.done && block.kind === kind &&
+      (block.rcKey ? block.rcKey === key : key.endsWith(`:${block.index}`) && (at === null || at >= block.startedAt) && prefix.startsWith(block.prefix)));
+    if (match) { match.done = true; match.rcKey = key; this.alias(uuid, match.key); }
+    this.recent.set(key, { kind, prefix, at: at ?? Date.now(), taken: !!match });
+    if (this.recent.size > 32) this.recent.delete(this.recent.keys().next().value!);
+  }
+
   /** Record `uuid` as the next line of `message` (a line seen again keeps its place). */
   note(message: string, uuid: string): void {
     let list = this.lines.get(message);
@@ -374,6 +432,7 @@ export class MessageKeys {
   }
   /** The stream named the key of the block line `uuid` holds. */
   alias(uuid: string, key: string): void {
+    if (this.aliases.get(uuid)?.startsWith("mod:")) return;
     this.aliases.set(uuid, key);
     if (this.aliases.size > 512) this.aliases.delete(this.aliases.keys().next().value!);
   }
@@ -592,6 +651,12 @@ function convertLine(line: string, cwd: string, summarize: Summarize, sink?: Ima
   } else if (r.type === "assistant" && message && Array.isArray(message.content)) {
     const tools: ToolCall[] = [];
     const msg = str(r.uuid) || str(message.id);
+    if (subs?.keys && messageId && src && !sidechain) {
+      for (const value of message.content) {
+        const block = object(value);
+        if (block?.type === "text" || block?.type === "thinking") subs.keys.final(messageId, src, block.type, str(block[block.type]), at);
+      }
+    }
     // A thinking line takes the key its words streamed under, as a text line does (sessions.ts DesktopStream
     // streams thinking blocks live), so it replaces that row in place and the phone shows the block once.
     const thinkingMsg = !!subs?.keys && !!messageId && !!src && !sidechain && message.content.some(value => object(value)?.type === "thinking") ? subs.keys.key(messageId, src) : msg;
@@ -1080,7 +1145,7 @@ export class DesktopSessions {
     } finally { fs.closeSync(fd); }
   }
 
-  private keysFor(id: string): MessageKeys {
+  keysFor(id: string): MessageKeys {
     let keys = this.tailKeys.get(id);
     if (!keys) { keys = new MessageKeys(); this.tailKeys.set(id, keys); }
     return keys;

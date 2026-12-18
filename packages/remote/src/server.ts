@@ -328,9 +328,10 @@ export class HostServer {
    * up to BATCH_MS, so a burst leaves as one frame. A permission request or decision, or a call that names no
    * event, goes now; whatever the window held goes first, because pump sends from the client's cursor in seq order.
    */
-  onEvent(session: string, event?: SessionEvent): void {
+  onEvent(session: string, event?: SessionEvent, coalesced = false): void {
     const snapshot = this.opts.sessions.summaryOf(session)?.origin === "desktop";
-    const urgent = !event || URGENT_EVENTS.has(event.kind);
+    // Mod words have already waited for company, even when they share an RC key.
+    const urgent = !event || coalesced || URGENT_EVENTS.has(event.kind);
     // A snapshot log keeps its epoch while the transcript only grows, so a phone already on that
     // epoch is sent just the new events; only a rebuilt snapshot (new epoch) restarts from its tail.
     let epoch: string | undefined;

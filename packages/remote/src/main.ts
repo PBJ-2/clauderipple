@@ -243,8 +243,8 @@ async function runHost(): Promise<void> {
     ...(handoff ? { handoff } : {}),
     log,
     // A Claude app turn that closed on a wrap_up question pushes that question, not its result.
-    onEvent: (id, event) => {
-      server?.onEvent(id, event);
+    onEvent: (id, event, coalesced) => {
+      server?.onEvent(id, event, coalesced);
       const push = sessions?.pushEvent(id, event) ?? event;
       void notifier.onEvent(id, push);
       void expoNotifier.onEvent(id, push);

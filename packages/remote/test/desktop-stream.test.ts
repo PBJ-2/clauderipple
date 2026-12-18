@@ -93,6 +93,91 @@ test("mod completion does not dismiss an open approval or deliver past it", asyn
   assert.equal(f.sessions.modInbox.pending(bridgeId)[0]?.itemId, "queued");
 });
 
+for (const source of ["mod", "rc", "offline", "transcript"]) test(`mod text, RC and final line share a row (${source} first)`, async t => {
+  const received: SessionEvent[] = [];
+  const f = bridgeFixture(t, { onEvent: (_, event) => { if (event) received.push(event); } });
+  if (source === "offline") delete f.registry.get(bridgeId)!.bridgeSessionId;
+  const log = f.sessions.log(bridgeId);
+  f.sessions.watchAttached(new Set([bridgeId]));
+  await tick(); await tick();
+  const report = reporter(f);
+  report("requesting");
+  const push = (offset: number, text: string) => report("responding", { live: [{ turnId: "turn", step: 0, index: 0, offset, text, kind: "text", startedAt: f.now() }] });
+  const rc = async () => {
+    f.emitEphemeral(start("msg")); f.emitEphemeral(textBlock(0)); f.emitEphemeral(words(0, "one"));
+    await wait(70);
+  };
+  const finish = async () => {
+    fs.appendFileSync(f.file, transcript("final", "msg", { type: "text", text: "one two" }));
+    await f.sessions.pollDesktop();
+  };
+  if (source === "rc") await rc();
+  if (source === "transcript") await finish();
+  const startAt = performance.now();
+  push(0, "one");
+  if (source === "mod") {
+    assert.equal(log.tail().events.at(-1)?.kind, "delta");
+    t.diagnostic(`activity→delta ${(performance.now() - startAt).toFixed(2)}ms`);
+    await rc();
+  }
+  push(0, "one"); push(3, " two");
+  if (source === "mod" || source === "rc") {
+    f.emitEphemeral(words(0, " two"));
+    f.emit(durable("final", "msg", [{ type: "text", text: "one two" }]));
+    await wait(70);
+  }
+  if (source !== "transcript") await finish();
+  push(7, " late");
+  const events = f.sessions.log(bridgeId).tail().events;
+  assert.equal(received.map(e => e.kind === "delta" ? e.text : "").join(""), source === "transcript" ? "" : "one two");
+  const rows = timelineItems(reduce(received)).filter(item => item.type === "assistant");
+  assert.equal(timelineItems(reduce(events)).filter(item => item.type === "assistant").length, 1);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.text, "one two");
+  assert.equal(rows[0]!.streaming, false);
+});
+
+test("RC fills a missing suffix but replay and a subsequent answer with the same prefix stay distinct", async t => {
+  const { f, appended } = await opened(t);
+  const report = reporter(f);
+  const block = { kind: "text" as const, turnId: "turn", step: 0, index: 0, startedAt: f.now() };
+  report("responding", { live: [{ ...block, offset: 0, text: "Yes" }] });
+  report(null, { live: [{ ...block, offset: 6, text: "gap" }] });
+  const speak = async (id: string) => {
+    f.emitEphemeral(start(id)); f.emitEphemeral(textBlock(0)); f.emitEphemeral(words(0, "Yes!")); f.emitEphemeral(stop(0));
+    await tick(); await tick();
+  };
+  await speak("first");
+  report(null, { live: [{ ...block, offset: 3, text: "!" }] });
+  fs.appendFileSync(f.file, transcript("row", "first", { type: "text", text: "Yes!" }));
+  await f.sessions.pollDesktop();
+  await speak("first");
+  await speak("second");
+  assert.deepEqual(deltas(appended), ["mod:mod:0:turn:0:0=Yes", "mod:mod:0:turn:0:0=!", "second:0=Yes!"]);
+  assert.equal(timelineItems(reduce(appended)).filter(item => item.type === "assistant").length, 2);
+});
+
+test("without RC, main thinking and text keep separate rows through completion and late transcript", async t => {
+  const events: SessionEvent[] = [];
+  const f = bridgeFixture(t, { onEvent: (_, e) => { if (e) events.push(e); } });
+  delete f.registry.get(bridgeId)!.bridgeSessionId;
+  f.sessions.log(bridgeId);
+  f.sessions.watchAttached(new Set([bridgeId]));
+  const report = reporter(f);
+  const block = { turnId: "turn", step: 0, offset: 0, startedAt: f.now() };
+  report("responding", { live: [{ ...block, kind: "thinking", index: 0, text: "Plan" }] });
+  report("idle", { live: [{ ...block, kind: "text", index: 1, text: "Answer" }] });
+  assert.deepEqual(events.filter(e => e.kind === "thinking" || e.kind === "delta").map(e => e.text), ["Plan", "Answer"]);
+  fs.appendFileSync(f.file, transcript("thought", "m", { type: "thinking", thinking: "Plan" }) + transcript("reply", "m", { type: "text", text: "Answer" }));
+  await f.sessions.pollDesktop();
+  for (const source of [events, f.sessions.log(bridgeId).tail().events]) {
+    const view = reduce(source);
+    const rows = view.items.filter(item => item.type === "assistant" || item.type === "thinking");
+    assert.deepEqual(rows.map(item => [item.text, item.streaming]), [["Plan", false], ["Answer", false]]);
+    assert.deepEqual(timelineItems(view).filter(item => item.type === "assistant").map(item => item.text), ["Answer"]);
+  }
+});
+
 test("a Claude app turn's words reach the log as they are written, and the transcript line replaces that row in place", async t => {
   const { f, appended } = await opened(t);
   f.emitEphemeral(start("msg_1"));

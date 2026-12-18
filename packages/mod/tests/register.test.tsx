@@ -5764,6 +5764,38 @@ test('live activity: the step stream passes through once, in order, with its res
   expect(pushes).toHaveLength(1)
   expect(pushes[0]!).toMatchObject({ session: 'session-test', generation: 0, seq: 1, status: { turnId: 'turn-1', phase: 'building', tool: { id: 'toolu_read1', name: 'Read' }, caption: null } })
   expect(pushes[0]!.tools).toBeUndefined()
+  expect(pushes[0]!).toMatchObject({ live: [
+    { turnId: 'turn-1', step: 0, index: 0, offset: 0, kind: 'thinking', text: 'Let me look.' },
+    { turnId: 'turn-1', step: 0, index: 1, offset: 0, kind: 'text', text: 'Reading the notes.' },
+  ] })
+})
+
+test('live activity: the open stream flushes every 50 ms; a legacy refusal loses neither status nor tool rows', async () => {
+  const timers: (() => Promise<void> | void)[] = []
+  const bodies: (ActivityBody & { live?: { text: string; offset: number }[] })[] = []
+  let refuse = false
+  const recorder = new ActivityRecorder({
+    now: async () => NOW, after: (ms, fn) => { if (ms === 50) timers.push(fn) }, session: async () => ({ id: 'cli-1', cwd: '/work' }),
+    post: async body => { bodies.push(JSON.parse(body)); return { status: refuse && body.includes('"live"') ? 400 : 200 } }, generation: () => 0,
+  }, 'p-test')
+  const run = async () => { await recorder.idle(); expect(timers).toHaveLength(1); await timers.shift()!() }
+  recorder.turnStart('turn')
+  recorder.stepStart('turn')
+  const words = (text: string, agent?: string) => recorder.chunk('turn', 0, agent, { kind: 'text', index: 0, text })
+  words('a'); words('hidden', 'worker'); words('b')
+  await run()
+  expect(bodies[0]!.live).toHaveLength(1)
+  expect(bodies[0]!.live![0]).toMatchObject({ offset: 0, text: 'ab' })
+  words('c'.repeat(8193))
+  await run()
+  expect(bodies[1]!.live!.map(x => [x.offset, x.text.length])).toEqual([[2, 8192], [8194, 1]])
+  refuse = true
+  words('last'); recorder.toolStart('toolu_1', 'Read', { file_path: '/a' })
+  await run(); await run()
+  expect(bodies[2]!.live![0]).toMatchObject({ offset: 8195, text: 'last' })
+  expect(bodies[3]!.live).toBeUndefined()
+  expect(bodies[3]!.status).toEqual(bodies[2]!.status)
+  expect(bodies[3]!.tools![0]).toMatchObject({ id: 'toolu_1', state: 'running' })
 })
 
 test('live activity: parallel calls keep a row each with its own duration, and the line names the newest open call', async ($, on) => {

@@ -154,7 +154,7 @@ export interface SessionsOptions {
   claudePath?: string;
   handoff?: HandoffRunner;
   log?: (line: string) => void;
-  onEvent: (session: string, event: SessionEvent) => void;
+  onEvent: (session: string, event: SessionEvent, coalesced?: boolean) => void;
   onSessions: () => void;
   /** A turn finished/failed, or an approval is waiting, on a Mac session the host is not tailing.
    * Fired only while `away`, and never appended to a log (main sends it to the pushes). */
@@ -2027,6 +2027,20 @@ export class Sessions {
     if (!outcome.ok || !this.desktop || this.shuttingDown || this.live.has(id)) return outcome;
     const status = body.status;
     const turn = store.activity(id)?.turnId;
+    if (body.live && this.attached.has(id) && !this.moved.has(id) && !this.retired.has(id) &&
+        (this.records.has(id) || this.desktop.snapshot(body.session))) {
+      const keys = this.desktop.keysFor(body.session);
+      for (const block of body.live) {
+        if (block.turnId !== turn && !(status?.phase === "idle" && status.turnId === block.turnId)) continue;
+        const stream = this.desktopStreams.get(id);
+        const delta = keys.fragment(block, `${body.producer}:${body.generation}`, stream?.blocks.get(block.index));
+        if (!delta) continue;
+        try {
+          this.appendFor(id, block.kind === "text" ? { kind: "delta", msg: delta.key, text: delta.text }
+            : { kind: "thinking", msg: delta.key, block: 0, text: delta.text, delta: true, ...(!stream?.legacyProgress && { desktopLive: true as const }) }, true, true);
+        } catch { this.opts.log?.("[desktop stream] preview write failed; awaiting transcript"); break; }
+      }
+    }
     if (!status || status.phase !== "idle" && turn !== status.turnId) return outcome;
     const running = status.phase !== "idle";
     if (!this.desktop.modTurn(body.session, running, body.sentAt)) return outcome;
@@ -2466,7 +2480,7 @@ export class Sessions {
   }
 
   /** `touch` false: the host noticing a session is no longer live is not the session being used (a restart moved every old one to "now"). */
-  private append(id: string, body: EventBody, touch = true): SessionEvent {
+  private append(id: string, body: EventBody, touch = true, coalesced = false): SessionEvent {
     const previous = this.taskPlans.get(id);
     const beforePlan = (previous?.tracker.version ?? 0) + (previous?.activity.version ?? 0);
     const event = this.log(id).append(body);
@@ -2475,7 +2489,7 @@ export class Sessions {
     const current = r && !r.desktopBridge && taskEvent ? this.taskState(id) : null;
     const planChanged = current && current.tracker.version + current.activity.version !== beforePlan;
     if (r && touch) r.updatedAt = this.now();
-    this.opts.onEvent(id, event);
+    this.opts.onEvent(id, event, coalesced);
     if (planChanged) this.opts.onSessions();
     return event;
   }
@@ -3895,11 +3909,11 @@ export class Sessions {
    * app snapshot the phone reads (built now if none is cached yet, so the event is not lost to a
    * reader that has not asked for the session yet).
    */
-  private appendFor(id: string, event: EventBody, touch = true): void {
-    if (this.records.has(id)) { this.append(id, event, touch); return; }
+  private appendFor(id: string, event: EventBody, touch = true, coalesced = false): void {
+    if (this.records.has(id)) { this.append(id, event, touch, coalesced); return; }
     if (!this.desktop?.has(id)) return;
     const snapshot = this.desktop.snapshot(id) ?? this.desktop.log(id);
-    this.opts.onEvent(id, snapshot.append(event));
+    this.opts.onEvent(id, snapshot.append(event), coalesced);
   }
 
   // ---- what the phone asks for --------------------------------------------------------------
@@ -5077,13 +5091,15 @@ export class Sessions {
       }
     }
     stream.heldSince = null;
-    for (const [, block] of [...stream.blocks.entries()].sort(([a], [b]) => a - b)) {
+    for (const [index, block] of [...stream.blocks.entries()].sort(([a], [b]) => a - b)) {
       if (stream.written.has(block.key)) { block.sent = block.text.length; continue; }
       if (block.text.length <= block.sent) continue;
-      const text = block.text.slice(block.sent);
+      const joined = this.desktop?.keysFor(r.sdkSessionId ?? id).fromRC(index, block.kind, block.text, block.key);
+      const msg = joined?.key ?? block.key, text = joined?.text ?? block.text.slice(block.sent);
       block.sent = block.text.length;
+      if (!text) continue;
       // Runs from a timer: a failed write is logged, never thrown (the transcript still brings the words).
-      try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg: block.key, block: 0, text, delta: true, ...(!stream.legacyProgress && { desktopLive: true as const }) } : { kind: "delta", msg: block.key, text }); }
+      try { this.append(id, block.kind === "thinking" ? { kind: "thinking", msg, block: 0, text, delta: true, ...(!stream.legacyProgress && { desktopLive: true as const }) } : { kind: "delta", msg, text }); }
       catch (error) { (this.opts.log ?? console.error)(`[desktop stream] ${id}: ${String(error)}`); return; }
     }
   }

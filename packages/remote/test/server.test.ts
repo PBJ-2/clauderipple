@@ -2342,6 +2342,20 @@ test("a burst of ordinary events leaves as one frame per 80 ms window, in seq or
   assert.deepEqual(frames[0]!.events.map(e => (e.kind === "delta" ? e.text : "")), Array.from({ length: 30 }, (_, i) => String(i)));
 });
 
+test("coalesced mod text reaches an attached phone without another batching window", async t => {
+  const f = await memoryHost(t);
+  f.peer.receive({ t: "attach", session: f.id });
+  await f.peer.take("events");
+  const log = f.sessions.log(f.id);
+  for (const text of ["one", " two"]) {
+    f.server.onEvent(f.id, log.append({ kind: "delta", msg: "rc:0", text }), true);
+    assert.deepEqual(eventFrames(f.peer, f.id).flatMap(frame => frame.events.map(e => e.kind === "delta" && e.text)), [text]);
+    t.mock.timers.tick(50);
+  }
+  t.mock.timers.tick(80);
+  assert.deepEqual(eventFrames(f.peer, f.id), []);
+});
+
 test("continuous writes cannot starve delivery: each window ends on schedule with every event once", { timeout: TEST_TIMEOUT }, async t => {
   const f = await memoryHost(t);
   f.peer.receive({ t: "attach", session: f.id });

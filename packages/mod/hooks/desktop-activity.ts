@@ -10,7 +10,7 @@
 // Pure of the engine: register.tsx supplies the transport (`ActivityTransport`) and calls the observers.
 
 /** Pushes wait this long for company, so a burst of transitions leaves as one body. */
-export const ACTIVITY_FLUSH_MS = 60
+export const ACTIVITY_FLUSH_MS = 50
 /** While a main turn runs, its status is sent again this often, so the host can tell a quiet tool from a gone mod. */
 export const ACTIVITY_HEARTBEAT_MS = 5_000
 /** After a failed push, the next one waits this long (404: a router or host that predates the route). */
@@ -88,7 +88,8 @@ export function utf8Bytes(text: string): number {
 }
 
 /** A chunk of a step's stream, as far as this module reads one (TurnStepChunk). */
-export type StepChunk = { kind: string; index?: number; id?: string; name?: string; json?: string }
+export type StepChunk = { kind: string; index?: number; id?: string; name?: string; json?: string; text?: string }
+type LiveBlock = { turnId: string; step: number; index: number; kind: 'text' | 'thinking'; offset: number; text: string; startedAt: number }
 
 /**
  * The step's stream, observed as it passes: every chunk yielded once, in order, then the same return value; `throw`
@@ -145,6 +146,10 @@ export class ActivityRecorder {
   private ended: { turnId: string; conv: number } | null = null
   private caption: { text: string; key: string } | null = null
   private readonly rows = new Map<string, Row>()
+  // Only unsent main-loop words, in block order. The transcript is authoritative after a gap.
+  private readonly live = new Map<number, LiveBlock[]>()
+  private liveBlock: LiveBlock | undefined
+  private liveCompatUntil = 0
   private readonly sent = new Map<string, number>()
   /** rows whose state the host last took was `running`: what its `running` count should match */
   private readonly sentRunning = new Set<string>()
@@ -214,6 +219,8 @@ export class ActivityRecorder {
   private stop(): void {
     this.off = true
     this.rows.clear()
+    this.live.clear()
+    this.liveBlock = undefined
     this.sent.clear()
     this.sentRunning.clear()
     this.main = null
@@ -258,6 +265,7 @@ export class ActivityRecorder {
     if (agentId) return
     this.queue((now, conv) => {
       const main = this.ensureMain(turnId, now, conv)
+      if (now >= this.liveCompatUntil) this.liveCompatUntil = 0
       if (main.phase === 'requesting') return
       this.phase(main, 'requesting', now)
     })
@@ -283,6 +291,32 @@ export class ActivityRecorder {
       return
     }
     if (agentId) return
+    const { kind, index, text } = chunk
+    if ((kind === 'text' || kind === 'thinking') && typeof index === 'number' && text) {
+      // Follow stepStart on the same chain; no engine reads or HTTP per token. Never look up a later conversation.
+      this.chain = this.chain.then(() => {
+        const main = this.main
+        if (!main || main.turnId !== turnId || this.off || this.liveCompatUntil) return
+        const blocks = this.live.get(main.conv) ?? []
+        let block = this.liveBlock
+        if (!block || block.turnId !== turnId || block.step !== step || block.index !== index || block.kind !== kind) {
+          block = this.liveBlock = { turnId, step, index, kind, offset: 0, text: '', startedAt: main.phaseAt }
+        }
+        for (let pos = 0; pos < text.length;) {
+          if (block.text.length === 8192) block = this.liveBlock = { ...block, offset: block.offset + block.text.length, text: '' }
+          if (!block.text) {
+            // Bound backpressure. Advance over discarded words; a receiver never joins text across a gap.
+            if (blocks.length >= 16) { block.offset += text.length - pos; break }
+            blocks.push(block)
+            this.live.set(main.conv, blocks)
+          }
+          const part = text.slice(pos, pos + 8192 - block.text.length)
+          block.text += part
+          pos += part.length
+        }
+        this.schedule()
+      }).catch(error => { this.t.failed?.('live activity', error) })
+    }
     const next: Phase | null = chunk.kind === 'thinking' ? 'thinking' : chunk.kind === 'text' ? 'responding' : null
     if (!next || this.main?.turnId === turnId && this.main.phase === next) return
     this.queue((now, conv) => { const main = this.ensureMain(turnId, now, conv); if (main.phase !== next) this.phase(main, next, now) })
@@ -516,6 +550,7 @@ export class ActivityRecorder {
     if (now < this.retryAt) { this.flushQueued = true; this.t.after(this.retryAt - now, () => this.flush()); return }
     const dirty = [...this.rows.entries()].filter(([key, row]) => this.sent.get(key) !== row.version)
     const convs = new Set(dirty.map(([, row]) => row.conv))
+    for (const conv of this.live.keys()) convs.add(conv)
     if (this.ended) convs.add(this.ended.conv)
     if (this.statusDirty && this.main) convs.add(this.main.conv)
     if (!convs.size) { this.statusDirty = false; return }
@@ -538,6 +573,7 @@ export class ActivityRecorder {
     if (session === undefined) {
       // No id was read for it (or it was forgotten, past CONVERSATIONS_KEPT): its work is not another conversation's.
       for (const [key] of mine) { this.rows.delete(key); this.sent.delete(key); this.sentRunning.delete(key) }
+      this.live.delete(conv)
       if (this.ended?.conv === conv) this.ended = null
       if (this.main?.conv === conv) this.statusDirty = false
       this.t.failed?.('activity', `conversation ${conv} has no session id; ${mine.length} rows dropped`)
@@ -574,7 +610,21 @@ export class ActivityRecorder {
       rows.push([key, row, wire])
     }
     if (rows.length < mine.length) again = true
-    const body = { ...head, ...(rows.length ? { tools: rows.map(([, , wire]) => wire) } : {}) }
+    // A fragment is expendable, unlike a tool row or turn end. Detach it before awaiting the POST;
+    // the next fragment starts at its UTF-16 offset and cannot be mistaken for a prefix after a lost push.
+    const live: LiveBlock[] = []
+    const blocks = this.live.get(conv) ?? []
+    for (const block of blocks) {
+      const size = utf8Bytes(JSON.stringify(block)) + 1
+      if (bytes + size + 16 > PUSH_BYTES) break
+      bytes += size
+      live.push({ ...block })
+      block.offset += block.text.length
+      block.text = ''
+    }
+    blocks.splice(0, live.length)
+    if (!blocks.length) this.live.delete(conv); else again = true
+    const body = { ...head, ...(rows.length ? { tools: rows.map(([, , wire]) => wire) } : {}), ...(live.length ? { live } : {}) }
     this.seq++
     if (mainHere) this.statusDirty = false
     let answer: PostAnswer = { status: 0 }
@@ -614,6 +664,13 @@ export class ActivityRecorder {
         }
         this.resynced = mismatch
       }
+    } else if ((answer.status === 400 || answer.status === 413) && live.length) {
+      // An older router or host has a strict allowlist. Restore the ordinary status/rows immediately.
+      this.liveCompatUntil = now + ACTIVITY_COMPAT_MS
+      this.live.clear()
+      this.liveBlock = undefined
+      if (mainHere) this.statusDirty = true
+      again = true
     } else if (answer.status === 400 && carriesNew) {
       // A router or host from before `untimed` refuses it: the same rows go again without it, never dropped for it.
       if (mainHere) this.statusDirty = true
