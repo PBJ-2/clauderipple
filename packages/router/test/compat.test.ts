@@ -47,6 +47,12 @@ test("sanitizeForCompatible removes Anthropic-only request features and expands 
   assert.equal((input.tools[0] as { defer_loading?: boolean }).defer_loading, true, "input remains pure");
 });
 
+test("a model's own ladder keeps Anthropic effort even when the provider declares none", () => {
+  const caps = resolveCompatibleCaps(undefined, { effortLevels: ["low", "medium", "high", "xhigh"] });
+  const result = sanitizeForCompatible({ output_config: { effort: "xhigh" } }, caps);
+  assert.deepEqual(result.json.output_config, { effort: "xhigh" });
+});
+
 test("sanitizeForCompatible drops adaptive thinking and effort under strict defaults", () => {
   const result = sanitizeForCompatible({
     thinking: { type: "adaptive", display: "updates", block_binding: {} },

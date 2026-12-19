@@ -510,8 +510,11 @@ function providerSaveHarness(initial = saveFixture(), probe: Promise<ProbeResult
     ${dashboardBlock('function effortSelect(', 'function routeFromTarget(')}
     ${dashboardBlock('function allKnownModelIds(', 'function updateSlotSummary(')}
     ${dashboardBlock('function inputRow(', 'function anthropicSourceText(')}
+    ${dashboardBlock('function defaultModelWire(', 'async function startMeasurement')}
     const effortLevelsFor = () => ['low', 'high'], fallbackEffortLevels = () => [], hasModelEffortData = () => false, modelEffortTag = () => '';
-    const pickerModeOn = () => true, probeProvider = (name, draft) => { h.probes.push(clone(draft)); return h.probe; }, api = () => h.probe;
+    const probeStates = new Map();
+    const pickerModeOn = () => true, probeProvider = async (name, draft) => { h.probes.push(clone(draft)); return h.probe; };
+    const api = (url) => url === '/api/providers/model-id-warnings' ? Promise.resolve({ warnings: [] }) : h.probe;
     const setTimeout = () => 0, startChatgptLogin = () => {}, closeModal = () => {};
     const showModal = form => { h.root = form; }, toast = (message, error) => { if (error) h.errors.push(message); };
     ${dashboardBlock('function configSaved(', '// A save sends')}

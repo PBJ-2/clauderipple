@@ -848,6 +848,17 @@ must preserve **Data: Artificial Analysis (artificialanalysis.ai)** attribution.
   Prefix rules stay useful for what no provider declares yet (`gpt-` catches a model
   released today). A model reaching a provider this way carries no per-model context
   window unless it is also in `cli.extraModels` or a slot — the same as a direct rule.
+  **Declared ids that contain `@` (2026-12-19).** `@` cuts the effort off a requested id,
+  but a gateway such as magpie also names a context variant with one
+  (`cursor/claude-sonnet-5-5@1m`). Cutting at the first `@` left `cursor/claude-sonnet-5-5`,
+  which no provider declares, and Claude Code's model switch answered 400. `splitModelEffort`
+  (targets.ts) is now the one cut: the whole id if a provider declares it, else the tail after
+  the last `@` that leaves a declared id (`x@1m@high` is `x@1m` at `high`), else the first `@`
+  as before for an id nothing declares. `decide`, `qualifiedModel`, `declaredBy`, marker alias
+  targets, the smallFast side-request check, and the picker's effort menu (`effortLevelsForModel`)
+  use it. Picker windows, `resolvedModelWindow`, bootstrap's agent ids and the ChatGPT catalogue
+  resolver also use `modelBase`; other `split("@")[0]` sites may still read the first `@`.
+  Tests: `model-id-at-suffix.test.ts`.
   - **The GUI stopped writing a rule per ticked model** at the same time, since ticking
     one is no longer what makes it route. It writes one only for an id more than one
     provider offers, and keeps an existing one for such an id **even when nothing ticks
@@ -2276,6 +2287,11 @@ what we do not have yet — so that adding a provider does not start with readin
   `effortLevels` overrides provider defaults, including `[]` for “no effort”. When
   an OpenRouter `/models` entry has `supported_parameters`,
   `reasoning_effort` maps to `[low, medium, high]`; its absence maps to `[]`.
+  A listing that states `reasoning_levels` (or `supported_reasoning_levels`) is taken as that
+  model's ladder, including an empty list, and `context_length` / `context_window` as its window.
+  A hand-entered Anthropic-compatible provider is listed at `{url}/v1/models`. Magpie accepts an
+  effort nobody defines, so measuring the ladder by refusal saved `[]` (2026-12-19); the list is
+  read instead, and an empty ladder already saved is replaced when the list states levels.
   Vendors that do not report that field keep their configured fallback. For the
   OpenCode presets (`opencode-go`, `opencode-zen`) a model's ladder comes from
   models.dev — the catalogue OpenCode's own client reads, whose `reasoning_options`
@@ -2288,6 +2304,13 @@ what we do not have yet — so that adding a provider does not start with readin
   before (`catalog.ts`, `capabilities.ts`). Chat wire
   forwards Anthropic `stop_sequences` as `stop`; Responses wire deliberately omits
   them because its common stateless schema has no corresponding universal field.
+  **Connection test (2026-12-19).** `probeModel` (per provider, optional) names the model the test
+  calls; absent, it is the first saved model. Only the test reads it, routing never does. A
+  hand-entered provider's test also reads its model list first; a 401/403 on that guessed URL does
+  not decide the result (the test request does), whereas a preset's own list still reads as
+  `bad-key`. The dashboard never writes a default wire on save: `applyMeasurements` fills a wire
+  only when none is saved, so a stamped `chat` would stop a Responses-only model from ever being
+  recorded as such and bring back the 503 → 529 of a model sent to the wrong wire.
 - **Reasoning replay (both wires, 2026-10-14).** A reasoning model on either wire
   expects its own previous reasoning back on the next turn of a tool loop, and does
   badly without it. Measured on OpenCode Go's Muse at `xhigh`, same task, 3 runs

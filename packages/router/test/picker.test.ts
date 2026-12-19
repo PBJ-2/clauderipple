@@ -118,7 +118,7 @@ test("a routed model's effort menu is narrowed to the levels it takes, with high
     }],
   };
   const levels: Record<string, string[]> = { "deepseek-v4.1-flash": ["low", "high", "max"], "mimo": [], "odd": ["none", "minimal"], "kimi-k3": ["max"] };
-  injectPickerModels(j, ["deepseek-v4.1-flash", "mimo", "odd", "kimi-k3", "unknown", "gpt-x@medium"].map((model) => ({ model, name: model })), undefined, (model) => model === "gpt-x" ? ["low", "medium"] : levels[model]);
+  injectPickerModels(j, ["deepseek-v4.1-flash", "mimo", "odd", "kimi-k3", "unknown", "gpt-x@medium"].map((model) => ({ model, name: model })), undefined, (model) => model === "gpt-x@medium" || model === "gpt-x" ? ["low", "medium"] : levels[model]);
   const by = Object.fromEntries(j.model_selector_config[0]!.models.map((m) => [m.id, m as { thinking?: { type?: string; effort_options: { id: string; name: string; recommended?: boolean }[] } }]));
   assert.deepEqual(by["deepseek-v4.1-flash"]!.thinking, { type: "effort", effort_options: [{ id: "low", name: "LOW" }, { id: "high", name: "HIGH", recommended: true }, { id: "max", name: "MAX" }] }, "the template's own labels, three of them");
   assert.equal("thinking" in by["mimo"]!, false, "no effort → no effort menu");

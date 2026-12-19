@@ -1,6 +1,10 @@
 # Test-fixture secrets confirmed by the developer (2026-12-15). Real hits stay flagged:
 
-# packages/router/src/providers/google/antigravity.ts is not listed on purpose.
+# packages/router/src/providers/google/antigravity.ts:23 is the upstream client's own public
+# credential, confirmed by the developer (2026-12-19). Listed for the commit that added it and for
+# the working tree; a different line or rule in that file stays flagged.
+e69294672e1fcca1ae8cf12b8b3d60af410e08a7:packages/router/src/providers/google/antigravity.ts:generic-api-key:23
+packages/router/src/providers/google/antigravity.ts:generic-api-key:23
 
 3c7f93f943218b77306291a3e9fb4c16140d57bd:packages/router/test/admin.test.ts:generic-api-key:230
 3f279e9c57e841927112b5f37f223a59867c480b:packages/remote/test/push-approval-body.test.ts:aws-access-token:56

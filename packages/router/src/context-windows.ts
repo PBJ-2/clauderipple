@@ -3,6 +3,7 @@ import type { Config } from "./config.ts";
 import { homeDir } from "./config.ts";
 import { bootstrapModels, bootstrapWindows, CLI_WINDOW_MAX } from "./bootstrap.ts";
 import { declaredBy, resolve } from "./routing.ts";
+import { modelBase } from "./targets.ts";
 import { chatgptModelWindow } from "./providers/chatgpt/windows.ts";
 import { claudeSettingsPath } from "./mod-settings.ts";
 import { effectiveCompactWindow, readCompactSettings, syncCompactWindows } from "../../cli/src/compact-windows.ts";
@@ -39,7 +40,7 @@ export function contextWindowSnapshot(cfg: Config, natives: { id: string; contex
     const capacity = resolved.contextWindow;
     const cliCapacity = resolved.provider && cfg.providers[resolved.provider]?.type !== "anthropic" && capacity !== null ? Math.min(capacity, CLI_WINDOW_MAX) : capacity;
     resolvedWindows[id] = { ...resolved, compactWindow: effectiveCompactWindow(id, cliCapacity, settings, record.store) };
-    const base = id.split("@")[0]!;
+    const base = modelBase(id, cfg);
     if (!resolved.provider && declaredBy(base, cfg).length > 1) return;
     const route = cfg.routes[base] ?? cfg.routes[base.replace(/-\d{8}$/, "")];
     const live = chatgptModelWindow(cfg, id);

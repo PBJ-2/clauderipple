@@ -1,5 +1,56 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A provider can name the model its connection test calls (`probeModel`).** Absent, the test takes
+  the first saved model, so a gateway whose first model is slow to answer (magpie's Cursor models)
+  read as unreachable. The provider form has a "test model" dropdown for it. Only the test reads it;
+  routing never does.
+
+### Changed
+
+- **A hand-entered provider's connection test now reads the gateway's model list.** It fetches
+  `{url}/v1/models` (Anthropic-compatible) or `{url}/models` (OpenAI-compatible) before the test
+  request. A 401/403 on that guessed URL no longer decides the result: the test request does. A
+  preset's own list still reads a 401/403 as a bad key.
+
+### Fixed
+
+- **Saving provider models no longer leaves a stale disconnect or measures needlessly.** An
+  Anthropic-compatible model whose effort the gateway already listed is no longer measured just for
+  want of a wire (its base speaks Messages); an OpenAI-compatible one still is, since its base serves
+  Chat and Responses side by side. No default wire is ever written on save, so a measurement can
+  still record what the model really speaks. The dashboard re-probes the provider after save instead
+  of leaving a stale failure on screen.
+
+- **Context windows and picker lookups honour declared model ids that contain `@`.** `resolvedModelWindow`,
+  `pickerWindowOverride`, bootstrap and the ChatGPT live catalogue now cut ids with `modelBase`, not
+  at the first `@`.
+
+- **Provider probes accept magpie's "knows no model" refusal as connectivity.** An empty test model
+  no longer reads as a dead endpoint.
+
+- **The dashboard warns before saving model ids whose `@` would have been read as effort.** The full
+  string is registered on save; an informational toast names ids that would have split until then.
+
+- **A gateway's own model list now supplies effort levels and context windows.** A hand-entered
+  Anthropic-compatible provider never fetched `/v1/models`, and the parser ignored
+  `reasoning_levels`. A gateway that accepts an unknown effort was then measured as taking none,
+  so `cursor/grok-4.7@500k` showed as not supporting reasoning effort and with an unknown context.
+  The list is read on probe, on measurement, once at start for models already saved that way, and
+  again when that provider is edited, so the model checklist shows the gateway's own ladders.
+  Anthropic Messages, Chat Completions and Responses each send the model's saved ladder.
+  A ladder someone set to specific levels is left alone. The picker effort menu reads that
+  same ladder for a declared id that itself contains `@`, such as `cursor/grok-4.7@500k`.
+
+- **Model ids that carry their own `@` route again.** A gateway such as magpie names a context
+  variant `cursor/claude-sonnet-5-5@1m`; the router read `@1m` as an effort, looked for
+  `cursor/claude-sonnet-5-5`, found no provider declaring it, and answered 400 when the model
+  was switched to in Claude Code. A declared id is now taken whole, and an effort after it
+  (`…@1m@high`) is still split off. Ids nothing declares, and plain `model@effort`, read as before.
+
 ## 0.12.86 — 2026-12-15
 
 ### Fixed

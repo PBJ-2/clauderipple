@@ -102,6 +102,12 @@ export type AnthropicCompatibleProvider = ProviderLabel & {
   preset?: string;
   /** Optional model entries offered by the GUI as suggestions. */
   models?: ProviderModel[];
+  /**
+   * The model a connection test calls. Absent, the test takes the first saved model; a gateway whose
+   * first model is slow to answer (magpie's Cursor models, measured 2026-12-19) then reads as
+   * unreachable. Only the test reads it; routing never does.
+   */
+  probeModel?: string;
   /** Prefix the system prompt with a one-line identity so the model knows what it is. Default true. */
   identity?: boolean;
   /** Fixed text appended to the system prompt. Must stay constant across turns or the prompt cache breaks. */
@@ -165,6 +171,8 @@ export type OpenAiCompatibleProvider = ProviderLabel & {
   preset?: string;
   /** Optional model entries offered by the GUI as suggestions. */
   models?: ProviderModel[];
+  /** The model a connection test calls (see `AnthropicCompatibleProvider.probeModel`). */
+  probeModel?: string;
   /** Prefix the system prompt with a one-line identity so the model knows what it is. Default true. */
   identity?: boolean;
   /** Fixed text appended to the system prompt. Must stay constant across turns or the prompt cache breaks. */
@@ -1032,6 +1040,7 @@ export function validate(c: Config): string[] {
     }
     if (p.type === "anthropic-compatible") {
       if (!/^https?:\/\//.test(p.url)) errors.push(`provider ${name}: url must start with http:// or https://`);
+      if (p.probeModel !== undefined && (typeof p.probeModel !== "string" || !p.probeModel.trim())) errors.push(`provider ${name}: probeModel must be a non-empty string`);
       if (p.preset !== undefined && typeof p.preset !== "string") errors.push(`provider ${name}: preset must be a string`);
       if (p.models !== undefined && !validModels(p.models)) {
         errors.push(`provider ${name}: ${MODELS_SHAPE}`);
@@ -1060,6 +1069,7 @@ export function validate(c: Config): string[] {
     } else if (p.type === "openai-compatible") {
       if (!/^https?:\/\//.test(p.url)) errors.push(`provider ${name}: url must start with http:// or https://`);
       if (p.wire !== undefined && p.wire !== "chat" && p.wire !== "responses") errors.push(`provider ${name}: wire must be "chat" or "responses"`);
+      if (p.probeModel !== undefined && (typeof p.probeModel !== "string" || !p.probeModel.trim())) errors.push(`provider ${name}: probeModel must be a non-empty string`);
       if (p.preset !== undefined && typeof p.preset !== "string") errors.push(`provider ${name}: preset must be a string`);
       if (p.headers !== undefined && (!p.headers || typeof p.headers !== "object" || Array.isArray(p.headers) || Object.values(p.headers).some((value) => typeof value !== "string"))) {
         errors.push(`provider ${name}: headers must be a string record`);

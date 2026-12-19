@@ -92,11 +92,15 @@ export function ingressOnly(cfg: Config, name: string): boolean {
  * the provider half (`anthropic#3f2a9c1b:claude-opus-5-5`) and is returned beside the bare model:
  * it selects a stored account at send time and never reaches the upstream. */
 export function qualifiedModel(id: string, cfg: Config): { provider: string; model: string; accountPin?: string } | null {
-  const pinned = pinnedModel(id);
+  return exactQualified(modelBase(id, cfg), cfg);
+}
+
+/** `qualifiedModel` for an id whose effort is already off: `@` in it belongs to the model. */
+function exactQualified(base: string, cfg: Config): { provider: string; model: string; accountPin?: string } | null {
+  const pinned = pinnedBase(base);
   if (pinned) {
     return Object.hasOwn(cfg.providers, pinned.provider) && rawDeclaredBy(pinned.model, cfg).includes(pinned.provider) ? pinned : null;
   }
-  const base = id.split("@")[0]!;
   const colon = base.indexOf(":");
   if (colon <= 0) return null;
   const provider = base.slice(0, colon);
@@ -110,16 +114,79 @@ export function qualifiedModel(id: string, cfg: Config): { provider: string; mod
  * upstream id. Parsed without the config; `qualifiedModel` checks the provider declares the model.
  */
 export function pinnedModel(id: string): { provider: string; model: string; accountPin: string } | null {
-  const base = id.split("@")[0]!;
+  return pinnedBase(id.split("@")[0]!);
+}
+
+function pinnedBase(base: string): { provider: string; model: string; accountPin: string } | null {
   const m = /^([A-Za-z0-9._-]+)#([A-Za-z0-9._-]+):(.+)$/.exec(base);
   return m ? { provider: m[1]!, model: m[3]!, accountPin: m[2]! } : null;
+}
+
+/** Whether `candidate`, taken whole, is an id some provider declares (bare or `provider:model`). */
+function isDeclaredId(candidate: string, cfg: Config): boolean {
+  return rawDeclaredBy(candidate, cfg).length > 0 || exactQualified(candidate, cfg) !== null;
+}
+
+/**
+ * Cut a requested id into the model and its effort: `<model>` or `<model>@<effort>`.
+ *
+ * `@` is the effort separator, but a gateway can also put one inside a model id: magpie names a
+ * context variant `cursor/claude-sonnet-5-5@1m`. Cutting at the first `@` left the model half
+ * declared by nobody. So a declared id wins whole, then the cut moves left one `@` at a time (the
+ * effort is the tail after the last `@` that leaves a declared id, so `x@1m@high` is `x@1m` at
+ * `high`). An id nothing declares keeps the old reading, cut at the first `@`: a prefix rule or a
+ * marker target may still place it.
+ */
+export function splitModelEffort(id: string, cfg: Config): { base: string; effort: string | undefined } {
+  const first = id.indexOf("@");
+  if (first <= 0) return { base: id, effort: undefined };
+  if (isDeclaredId(id, cfg)) return { base: id, effort: undefined };
+  for (let at = id.lastIndexOf("@"); at > 0; at = id.lastIndexOf("@", at - 1)) {
+    const candidate = id.slice(0, at);
+    if (isDeclaredId(candidate, cfg)) return { base: candidate, effort: id.slice(at + 1) || undefined };
+  }
+  return { base: id.slice(0, first), effort: id.slice(first + 1) || undefined };
+}
+
+/** The model half of a requested id (see `splitModelEffort`). */
+export function modelBase(id: string, cfg: Config): string {
+  return splitModelEffort(id, cfg).base;
+}
+
+export type ModelIdSaveWarning = { id: string; code: "would-split" | "unroutable" };
+
+/**
+ * Warnings before saving models on a provider: an id with `@` that nothing declares whole yet would
+ * have been read as `<model>@<effort>` until this save registers the full string; one that stays
+ * unroutable after the save should not be written.
+ */
+export function modelIdsSaveWarnings(cfg: Config, providerName: string, incoming: { id: string }[]): ModelIdSaveWarning[] {
+  const out: ModelIdSaveWarning[] = [];
+  if (!incoming.length || !cfg.providers[providerName]) return out;
+  const tentative = structuredClone(cfg);
+  const provider = tentative.providers[providerName]!;
+  const existing = new Map((provider.models ?? []).map((m) => [m.id, m]));
+  provider.models = incoming.map((m) => ({ ...existing.get(m.id), ...m, id: m.id }));
+  for (const { id } of incoming) {
+    if (!id.includes("@")) continue;
+    if (isDeclaredId(id, tentative)) {
+      if (!isDeclaredId(id, cfg)) {
+        const before = splitModelEffort(id, cfg);
+        if (before.base !== id) out.push({ id, code: "would-split" });
+      }
+      continue;
+    }
+    out.push({ id, code: "unroutable" });
+  }
+  return out;
 }
 
 /** Declared owners, including ingress-only providers. Qualified ids select one declared owner;
  * dated and undated forms match just as they do for slots. Never guess an ambiguous bare id. */
 export function declaredBy(id: string, cfg: Config): string[] {
-  const qualified = qualifiedModel(id, cfg);
-  return qualified ? [qualified.provider] : rawDeclaredBy(id.split("@")[0]!, cfg);
+  const base = modelBase(id, cfg);
+  const qualified = exactQualified(base, cfg);
+  return qualified ? [qualified.provider] : rawDeclaredBy(base, cfg);
 }
 
 export function rawDeclaredBy(id: string, cfg: Config): string[] {

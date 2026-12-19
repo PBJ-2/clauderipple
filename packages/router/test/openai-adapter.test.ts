@@ -186,6 +186,24 @@ test("adapter uses a model-level effort capability before its provider default",
   assert.equal(seen.at(-1)?.body.reasoning_effort, undefined);
 });
 
+test("a hand-entered provider sends a model's own ladder on Chat and on Responses", async () => {
+  configuredEffort = "high";
+  const cfg = {
+    type: "openai-compatible" as const,
+    url: `http://127.0.0.1:${upstreamPort}/v1`,
+    caps: { reasoning: "none" as const, effortLevels: [] as string[] },
+    models: [{ id: "vendor-model", effortLevels: ["low", "medium", "high", "xhigh"] }],
+  };
+  mode = "chat";
+  adapter = new OpenAiCompatibleAdapter("fake", { ...cfg, wire: "chat" }, log);
+  assert.equal((await call(request)).status, 200);
+  assert.equal(seen.at(-1)?.body.reasoning_effort, "high");
+  mode = "responses";
+  adapter = new OpenAiCompatibleAdapter("fake", { ...cfg, wire: "responses" }, log);
+  assert.equal((await call(request)).status, 200);
+  assert.deepEqual(seen.at(-1)?.body.reasoning, { effort: "high" });
+});
+
 test("adapter clamps effort to the configured model-level list", async () => {
   mode = "chat";
   configuredEffort = "high";

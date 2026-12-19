@@ -24,7 +24,7 @@ import { Logger } from "./log.ts";
 import { UpstreamHealth, EXIT_UPSTREAM_UNREACHABLE, checkConnectivity } from "./health.ts";
 import { HoldGate } from "./hold.ts";
 import { Proxy } from "./proxy.ts";
-import { adoptNewClaudeModels, backfillContextWindows, measureUnsettledModels, startAdmin, type AdminDeps } from "./admin.ts";
+import { adoptNewClaudeModels, backfillContextWindows, backfillListedModelFacts, measureUnsettledModels, startAdmin, type AdminDeps } from "./admin.ts";
 import { loadModelCatalog } from "./catalog.ts";
 import { openRequestLog } from "./requestlog.ts";
 import { OpenAiIngress } from "./ingress/server.ts";
@@ -418,6 +418,9 @@ proxy
     // written into models already saved without one (a one-shot pass), then a few one-token requests
     // per model whose effort nobody has measured yet, so effort works without the owner re-saving the
     // provider. The backfill runs first so its write lands before the measured jobs re-read the config.
+    // The list is one GET and is what corrects a gateway saved as taking no effort, so it is not
+    // held for the minute the per-model probes wait.
+    void backfillListedModelFacts(adminDeps).catch((e: Error) => log!.warn(`listed model facts: ${e.message}`));
     setTimeout(() => {
       void backfillContextWindows(adminDeps)
         .catch((e: Error) => log!.warn(`context windows: ${e.message}`))
