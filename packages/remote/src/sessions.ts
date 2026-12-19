@@ -115,6 +115,13 @@ interface SessionRecord {
   environmentRefused?: { id: string; reason: string; at: number };
   appSettingsBirthRequested?: boolean;
   appSettingsGuard?: AppSettingsGuard;
+  /**
+   * The permission mode the phone had when the session was handed to the Claude app, still to be applied there: `claude
+   * --desktop --resume` carries no mode, so the app opens the session in its own. Saved with the record so a host restart
+   * before it lands does not drop it; `issued` marks that the change was already asked for (never asked twice). `at` is the
+   * handoff's time, for the limits on waiting for a bridge or the mod.
+   */
+  appModeToApply?: { mode: PermissionMode; at: number; issued?: boolean };
   transcriptOffset?: number;
   /** A desktop-first create (desktop-create.ts): the Claude app session a parent's mod started for this record. */
   desktopLaunch?: LaunchState;
@@ -383,6 +390,12 @@ const STEER_LISTED_MS = 2_000;
 const MODE_READBACK_MS = 4_000;
 /** What a mode read-back leaves of the lane's deadline, for the answer to go out before the lane ends it. */
 const MODE_READBACK_MARGIN_MS = 500;
+/** A handed-off session's mode is applied once its app session has a bridge. Without the mod's report of the app's own mode, how long to wait for one before asking blind. */
+const APP_MODE_MOD_GRACE_MS = 20_000;
+/** How long after the handoff a bridge may take to appear (Remote Control off in the app: never) before the phone is told the mode was not applied. */
+const APP_MODE_GIVE_UP_MS = 5 * 60_000;
+const APP_MODE_FAILED = "Claude 앱에 권한 모드를 적용하지 못했습니다. Claude 앱에서 직접 변경해 주세요.";
+const APP_MODE_UNKNOWN = "Claude 앱에 권한 모드가 적용되었는지 확인할 수 없습니다. Claude 앱에서 확인한 뒤 필요하면 직접 변경해 주세요.";
 const ENVIRONMENT_MODE = "선택한 권한 모드를 Claude 앱에 적용하지 못해 첫 메시지를 전송하지 않았습니다. Claude 앱에서 권한 모드를 확인한 뒤 다시 보내 주세요.";
 const APP_STOP = "이 세션은 Claude 앱에서 실행 중입니다. Claude 앱에서 직접 중지해 주세요.";
 /** The stricter permission mode the person picked was not confirmed by the app's worker. */
@@ -602,6 +615,8 @@ export class Sessions {
   /** Side chat requests in flight, by clientMsgId (sideChat): a retry rides the first instead of forking again. */
   private sideChats = new Map<string, { parent: string; fingerprint: string; pending: Promise<string> }>();
   private handingOff = new Map<string, { messages: SdkUserMessage[] }>();
+  /** Records whose handed-off mode is being applied now (see `appModeToApply`). */
+  private appModeApplying = new Set<string>();
   private shuttingDown = false;
   /** Live Remote Control sessions a phone opened whose record waits for their big transcript's background import. */
   private bridgeAfterImport = new Set<string>();
@@ -1043,10 +1058,54 @@ export class Sessions {
     this.opts.onSessions();
   }
 
+  /**
+   * The mode a session had on the phone, put on its Claude app session after a handoff (`appModeToApply`). Once, and
+   * only once the app session has a bridge: the mode goes through the same change as a phone's own (changeMode: the
+   * bridge's `set_permission_mode`, read back by the mod). When the mod reports the app's mode and it already is the
+   * wanted one, nothing is sent. The flag is dropped as soon as the change was asked for, so a person who then changes the
+   * mode on the computer is never overruled; a restart after the ask does not ask again. With no bridge (Remote Control off
+   * in the app) nothing can change it: the phone is told, once, instead of the app's own mode differing unannounced.
+   */
+  private applyAppMode(r: SessionRecord): void {
+    const want = r.appModeToApply;
+    const cliId = r.sdkSessionId;
+    if (!want || !cliId || this.appModeApplying.has(r.id) || this.shuttingDown) return;
+    const now = this.now();
+    const reports = this.modInbox.reportsMode(cliId, now);
+    const finish = (notice?: string): void => {
+      delete r.appModeToApply;
+      this.save();
+      if (notice && this.has(r.id)) { this.append(r.id, { kind: "notice", code: "desktop_settings_failed", text: notice }, false); this.opts.onSessions(); }
+    };
+    // Asked for before a host restart: whether it landed is not known to this process. Never asked twice.
+    if (want.issued) { finish(reports && this.modInbox.lastMode(cliId) !== want.mode ? APP_MODE_UNKNOWN : undefined); return; }
+    const bridgeId = r.environmentBridgeId ?? this.desktop?.liveProcess(cliId)?.bridgeSessionId;
+    if (bridgeId && reports && this.modInbox.lastMode(cliId) === want.mode) { finish(); return; }
+    if (now - want.at >= APP_MODE_GIVE_UP_MS) { finish(APP_MODE_FAILED); return; }
+    if (!bridgeId || this.live.has(r.id) || this.handingOff.has(r.id)) return;
+    // The mod reports the app's own mode within a second or two of the session opening: wait for it before asking blind.
+    if (!reports && now - want.at < APP_MODE_MOD_GRACE_MS) return;
+    want.issued = true;
+    this.save();
+    this.appModeApplying.add(r.id);
+    void this.inSessionLane(r.id, async turn => {
+      // A writer came back while the lane waited: changeMode would only record the mode, never ask the app.
+      if (this.live.has(r.id) || this.handingOff.has(r.id)) throw new SettingsBlockedError();
+      return this.changeMode(r.id, want.mode, turn);
+    }).then(unconfirmed => finish(unconfirmed ? APP_MODE_UNKNOWN : undefined), error => {
+      if (this.shuttingDown) return;
+      (this.opts.log ?? console.error)(`[desktop handoff ${r.id}] mode ${want.mode} not applied: ${error instanceof Error ? error.message : String(error)}`);
+      // Nothing was asked of the app (blocked before the change): tried again at the next poll, until the give-up time.
+      if (error instanceof SettingsBlockedError) { delete want.issued; this.save(); return; }
+      finish(error instanceof OutcomeUnknownError ? APP_MODE_UNKNOWN : APP_MODE_FAILED);
+    }).finally(() => this.appModeApplying.delete(r.id));
+  }
+
   private syncDesktopSettings(): void {
     for (const record of this.records.values()) {
       const cliId = record.sdkSessionId;
       if (!cliId) continue;
+      if (record.appModeToApply) this.applyAppMode(record);
       const app = this.desktopSettings?.appSettingsFor(cliId);
       if (!app) continue;
       if (!record.appSettingsBirthRequested && (record.environmentBridgeId || record.desktopHandoff === "attempted")) {
@@ -2451,7 +2510,11 @@ export class Sessions {
     // The desktop launcher confirms opening, not permissions. Retain the SDK choice for a
     // future host resume, but do not advertise it as the app's current mode after handoff.
     const hostMode = this.live.has(r.id) || r.desktopHandoff !== "attempted" && r.desktopHandoff !== "opening";
-    const mode = r.desktopBridge ? r.confirmedSettings?.permissionMode ?? this.desktop?.permissionMode(r.sdkSessionId ?? r.id)
+    // A handed-off session's mode not yet put on the app (appModeToApply): until the app writes a line of its own the transcript
+    // still names the phone's mode, not the app's, so the mod's report of its engine's mode comes first when there is one.
+    const reported = r.appModeToApply && r.desktopBridge && this.modInbox.reportsMode(r.sdkSessionId ?? r.id, this.now()) ? PERMISSION_MODES.find(m => m === this.modInbox.lastMode(r.sdkSessionId ?? r.id)) : undefined;
+    const mode = reported ? reported
+      : r.desktopBridge ? r.confirmedSettings?.permissionMode ?? this.desktop?.permissionMode(r.sdkSessionId ?? r.id)
       : hostMode ? r.confirmedSettings?.permissionMode ?? r.permissionMode ?? "auto" : undefined;
     const status = r.desktopBridge ? this.statusLine(r.id) : null;
     return { plan, tasks: taskList.length, taskList, taskHistory, backgroundKnown: activity?.known ?? false, activityAt: activity?.at ?? null, ...(r.desktopBridge ? { desktopBridge: true, turnStartedAt, ...(process ? { background: this.background(process) } : {}) } : {}), origin: "host", readOnly: false, controls: this.sessionControls(r.id), id: r.id, title: r.title, cwd: r.cwd, ...this.effectiveSettings(r), ...(mode ? { permissionMode: mode } : {}), ...(status ? { status } : {}), state, ...(r.desktopLaunch ? { desktopCreate: launchSummary(r.desktopLaunch) } : {}), pending: this.opts.permissions.pending(r.id).length, ...this.queueSummary(r.id), ...(this.archived.has(r.id) ? { archived: true } : {}), attention: this.attention.get(r.id) ?? null, createdAt: r.createdAt, updatedAt: r.updatedAt, lastSeq: log.lastSeq, epoch: log.epoch,
@@ -5848,6 +5911,9 @@ export class Sessions {
     if (!this.has(id)) return Promise.reject(new Error("no such session"));
     try { this.refuseWhileLaunching(id); } catch (error) { return Promise.reject(error); }
     return this.settings.run(id, reqId, JSON.stringify(["mode", mode]), "permissionMode", () => this.inSessionLane(id, async turn => {
+      // The phone's own choice now outranks the mode a handoff still meant to put on the app.
+      const record = this.records.get(id);
+      if (record?.appModeToApply && !this.appModeApplying.has(id)) { delete record.appModeToApply; this.save(); }
       const unconfirmed = await this.changeMode(id, mode, turn);
       turn.check();
       return unconfirmed ?? { status: "applied", permissionMode: mode };
@@ -6578,6 +6644,8 @@ export class Sessions {
         delete r.desktopHandoffError;
         delete r.desktopHandoffRetryAt;
         this.markTranscriptEnd(r);
+        // The launcher carries no mode: the app opens the session in its own. Put the phone's back once its bridge is there.
+        r.appModeToApply = { mode: r.confirmedSettings?.permissionMode ?? r.permissionMode ?? "auto", at: this.now() };
         this.save();
         this.append(r.id, { kind: "notice", code: "desktop_handoff_requested" }, false);
         (this.opts.log ?? console.error)(`[desktop handoff ${r.id}] ${result}`);

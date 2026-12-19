@@ -6772,3 +6772,28 @@ keepThrough=N|current events= bytes= lastSeq=`; `[ready] <client> hello->ready <
 `steer=1` on `[mod inbox]` lines; `[approval] id= ask=<ms> card=<ms> | answer=<ms> state=` (no prompt or tool input);
 `[activity] push n= p50= p90= max=` once a minute over `now - sentAt` of accepted pushes. These are the measurements that
 were missing for §11a's baseline (evidence §A "Missing log points").
+
+### 11b. A handed-off session keeps its permission mode (2026-12-19)
+
+**Observed.** A session made on the phone in 권한 무시 (`bypassPermissions`) was handed to the Claude app and then asked for
+approvals on the computer: `claude --desktop --resume <id>` carries nothing about the mode, so the app opened it in its own.
+Only model and effort were applied to the app after a handoff (`syncDesktopSettings`); the record's `permissionMode` was kept
+for a later host resume but never reached the app. `claude --help` (CLI at the time) lists `--permission-mode` and
+`--allow-dangerously-skip-permissions`, but says nothing of them for `--desktop` (only `--continue`/`--resume <id>` pick the
+session), and the app's reading of them could not be tested without opening real app sessions, so the verified path is used.
+
+**What the host does.** When the launcher confirms the handoff, the record gets `appModeToApply: { mode, at, issued? }` (the
+mode confirmed on the record, else its launch mode). `applyAppMode` (run by `syncDesktopSettings` on every poll) waits for the
+app session's bridge, then runs the phone's own `changeMode` once: the bridge's `set_permission_mode`, read back by the mod
+(`modInbox.readMode`). If the mod already reports the wanted mode nothing is sent; with no mod report it asks blind only
+`APP_MODE_MOD_GRACE_MS` (20 s) after the handoff. The flag is saved as `issued` before the ask and dropped when it answers,
+so it is never asked twice, a person's later change in the app is never overruled, and a host restart before the bridge
+appears keeps it while one after the ask does not repeat it (it says "cannot confirm" if the mod then reports another mode).
+A mode the app refused or the mod did not read back, or no bridge within `APP_MODE_GIVE_UP_MS` (5 min; Remote Control off),
+appends one `desktop_settings_failed` notice ("Claude 앱에 권한 모드를 적용하지 못했습니다…" / "…적용되었는지 확인할 수
+없습니다…"). A mode the phone sets itself first (`setMode`) drops the pending one. Until it lands, a bridged record's list
+mode is the mod's own report when it has one (the transcript still names the phone's mode until the app writes a line).
+Bypass needs the record launched with it (`bypassAllowed`): an app session that was not cannot take it, which shows as a refused
+change. Desktop-first creation needs no such step: the mod's `start_session` already carries `permission_mode`, reads the
+child's actual one back (`childSettings`), and `applyLaunchSettings` records it and says when it differs.
+Tests: `test/sessions.test.ts` "handoff of a bypass session…" and the `handed-off session` mode cases.

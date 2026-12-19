@@ -124,7 +124,7 @@ function controlledQueries(readInputs = true, waitForExit = false) {
   return { queryFn, queries };
 }
 
-function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {}, extra: Partial<Pick<SessionsOptions, "handoff" | "log" | "queryFn" | "desktopProjects" | "desktopRegistry" | "desktopExternalRegistry" | "desktopProcesses" | "bridgeClient" | "desktopSidebar" | "now" | "onSessions" | "onLoginProblem" | "environmentRoot" | "environmentWaitMs" | "environmentPollMs" | "environmentModeMs" | "modOfferMs" | "modResultMs" | "modCommandResultMs" | "away" | "onListed">> = {}) {
+function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {}, extra: Partial<Pick<SessionsOptions, "handoff" | "log" | "queryFn" | "desktopProjects" | "desktopRegistry" | "desktopExternalRegistry" | "desktopProcesses" | "bridgeClient" | "desktopSidebar" | "now" | "onSessions" | "onLoginProblem" | "environmentRoot" | "environmentWaitMs" | "environmentPollMs" | "environmentModeMs" | "modOfferMs" | "modeReadbackMs" | "modResultMs" | "modCommandResultMs" | "away" | "onListed">> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-sessions-"));
   const cwd = path.join(dir, "project");
   fs.mkdirSync(cwd);
@@ -5361,4 +5361,181 @@ test("R2 M9: a side chat record found with no trace of its first send is not ans
   await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
   assert.equal(parentQuery.options.length, 2);
   assert.equal(records.has(stale.id), false);
+});
+
+// `claude --desktop --resume` carries no permission mode: the app opens the handed-off session in its own. The host puts the
+// phone's mode back once the app session has a bridge (appModeToApply), once, and says so when it could not.
+async function handedOffForMode(t: TestContext, options: { control?: (mode: string, inbox: ModInbox) => unknown; appMode?: string | null; handoff?: boolean } = {}) {
+  const projects = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-mode-"));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const sdkId = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+  const registry = new Map<string, DesktopProcess>();
+  const boundary = controlledQueries();
+  const asked: string[] = [];
+  let now = Date.now();
+  let sessions: Sessions | undefined;
+  const bridgeClient = new BridgeClient({ auth: () => ({ accessToken: "fixture-token", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+    if (String(url).includes("/events/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+    return Response.json({ data: [], worker_status: "idle" });
+  } });
+  bridgeClient.control = async (_id, _requestId, request) => {
+    if (request.subtype !== "set_permission_mode") return;
+    asked.push(String(request.mode));
+    await options.control?.(String(request.mode), sessions!.modInbox);
+  };
+  const f = fixture(t, {}, { queryFn: boundary.queryFn, desktopProjects: projects, desktopRegistry: () => registry, desktopProcesses: () => "", bridgeClient, now: () => now,
+    modeReadbackMs: 40, handoff: async () => "opened", log() {} });
+  sessions = f.sessions;
+  const id = await f.sessions.create({ clientMsgId: "create-mode", cwd: f.cwd, model: "claude-test", effort: "high", text: "ping", permissionMode: "bypassPermissions" });
+  await waitFor(() => boundary.queries.length === 1);
+  fs.mkdirSync(path.join(projects, "project"));
+  fs.writeFileSync(path.join(projects, "project", `${sdkId}.jsonl`), JSON.stringify({ type: "user", uuid: "first", cwd: f.cwd, permissionMode: "bypassPermissions", message: { content: "ping" } }) + "\n");
+  boundary.queries[0]!.emit({ type: "system", subtype: "init", session_id: sdkId });
+  boundary.queries[0]!.emit({ type: "result", subtype: "success" });
+  await waitFor(() => f.sessions.log(id).tail().events.some(e => e.kind === "notice" && e.code === "desktop_handoff_requested"));
+  const records = () => JSON.parse(fs.readFileSync(path.join(f.dir, "sessions.json"), "utf8")) as { appModeToApply?: { mode: string; at: number; issued?: boolean } }[];
+  const notices = (s: Sessions = f.sessions) => s.log(id).tail().events.filter(e => e.kind === "notice" && e.code === "desktop_settings_failed").map(e => (e as { text?: string }).text ?? "");
+  const openBridge = () => { registry.set(sdkId, { sessionId: sdkId, pid: 42, status: "idle", bridgeSessionId: "bridge" }); };
+  const report = (mode: string, inbox: ModInbox = f.sessions.modInbox) => inbox.listen(sdkId, now, [], mode);
+  const poll = async (s: Sessions = f.sessions) => { await s.pollDesktop(); await delay(80); await s.pollDesktop(); };
+  return { ...f, id, sdkId, registry, asked, records, notices, openBridge, report, poll, advance: (ms: number) => { now += ms; }, projects, boundary, clock: () => now };
+}
+
+test("a handoff of a bypass session puts bypass on the app session once its bridge is there, and never again", async t => {
+  const f = await handedOffForMode(t, { control: (mode, inbox) => setTimeout(() => inbox.listen("dddddddd-dddd-dddd-dddd-dddddddddddd", Date.now(), [], mode), 5) });
+  assert.deepEqual(f.records()[0]!.appModeToApply && { mode: f.records()[0]!.appModeToApply!.mode }, { mode: "bypassPermissions" }, "saved with the record at the handoff");
+  assert.equal(f.sessions.summaryOf(f.id)?.permissionMode, undefined, "the launcher confirms opening, not the mode");
+  await f.poll();
+  assert.deepEqual(f.asked, [], "no bridge yet: nothing is asked of the app");
+  f.openBridge();
+  f.report("default");
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+  assert.equal(f.records()[0]!.appModeToApply, undefined, "dropped once asked");
+  assert.equal(f.sessions.summaryOf(f.id)?.permissionMode, "bypassPermissions", "the mode the mod read back");
+  assert.deepEqual(f.notices(), []);
+  await f.poll(); await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"], "applied once");
+});
+
+test("a handed-off session whose app already reports the wanted mode is not asked", async t => {
+  const f = await handedOffForMode(t);
+  f.openBridge();
+  f.report("bypassPermissions");
+  await f.poll();
+  assert.deepEqual(f.asked, []);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+  assert.deepEqual(f.notices(), []);
+});
+
+test("a handed-off session's mode the mod does not read back is reported to the phone, once, and not asked again", async t => {
+  // The app's engine keeps reporting its own mode after the bridge's answer.
+  const f = await handedOffForMode(t);
+  f.openBridge();
+  f.report("default");
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+  assert.deepEqual(f.notices(), ["Claude 앱에 권한 모드가 적용되었는지 확인할 수 없습니다. Claude 앱에서 확인한 뒤 필요하면 직접 변경해 주세요."]);
+  await f.poll(); await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+  assert.equal(f.notices().length, 1);
+});
+
+test("a handed-off session's mode the app refuses is reported as not applied", async t => {
+  const f = await handedOffForMode(t, { control: () => { throw new Error("refused"); } });
+  f.openBridge();
+  f.report("default");
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+  assert.deepEqual(f.notices(), ["Claude 앱에 권한 모드를 적용하지 못했습니다. Claude 앱에서 직접 변경해 주세요."]);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+});
+
+test("a mode a person sets in the app after the handoff is never put back", async t => {
+  const f = await handedOffForMode(t, { control: (mode, inbox) => setTimeout(() => inbox.listen("dddddddd-dddd-dddd-dddd-dddddddddddd", Date.now(), [], mode), 5) });
+  f.openBridge();
+  f.report("default");
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+  f.report("plan");
+  await f.poll(); await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"], "the person's later change stands");
+  assert.deepEqual(f.notices(), []);
+});
+
+test("a handed-off session without the mod's report is asked blind after the grace time, not before", async t => {
+  const f = await handedOffForMode(t);
+  f.openBridge();
+  await f.poll();
+  assert.deepEqual(f.asked, [], "the mod may still report the app's own mode");
+  f.advance(21_000);
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"], "no report to read back: the bridge's answer stands");
+  assert.deepEqual(f.notices(), []);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+});
+
+test("a handed-off session with no bridge is told, once, that its mode could not be applied", async t => {
+  const f = await handedOffForMode(t);
+  await f.poll();
+  f.advance(4 * 60_000);
+  await f.poll();
+  assert.deepEqual(f.notices(), [], "still inside the wait for a bridge");
+  f.advance(61_000);
+  await f.poll(); await f.poll();
+  assert.deepEqual(f.asked, []);
+  assert.deepEqual(f.notices(), ["Claude 앱에 권한 모드를 적용하지 못했습니다. Claude 앱에서 직접 변경해 주세요."]);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+});
+
+test("a host restart before the bridge appears keeps the mode to apply; one after it was asked does not ask again", async t => {
+  const f = await handedOffForMode(t, { control: (mode, inbox) => setTimeout(() => inbox.listen("dddddddd-dddd-dddd-dddd-dddddddddddd", Date.now(), [], mode), 5) });
+  f.sessions.shutdown();
+  assert.equal(f.records()[0]!.appModeToApply?.mode, "bypassPermissions");
+  const reopen = () => {
+    const calls: string[] = [];
+    const client = new BridgeClient({ auth: () => ({ accessToken: "fixture-token", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+      if (String(url).includes("/events/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+      return Response.json({ data: [], worker_status: "idle" });
+    } });
+    let again: Sessions;
+    client.control = async (_id, _requestId, request) => { if (request.subtype === "set_permission_mode") { calls.push(String(request.mode)); const mode = String(request.mode); setTimeout(() => again.modInbox.listen(f.sdkId, Date.now(), [], mode), 5); } };
+    again = new Sessions({ dir: f.dir, router, permissions: f.permissions, queryFn: () => { throw new Error("must not spawn another SDK writer"); }, desktopProjects: f.projects,
+      desktopRegistry: () => f.registry, desktopProcesses: () => "", bridgeClient: client, modeReadbackMs: 40, log() {}, onEvent() {}, onSessions() {} });
+    f.instances.push(again);
+    again.recover();
+    return { again, calls };
+  };
+  const first = reopen();
+  await first.again.pollDesktop();
+  assert.deepEqual(first.calls, [], "no bridge yet");
+  f.openBridge();
+  first.again.modInbox.listen(f.sdkId, Date.now(), [], "default");
+  await first.again.pollDesktop(); await delay(80); await first.again.pollDesktop();
+  assert.deepEqual(first.calls, ["bypassPermissions"], "applied after the restart");
+  first.again.shutdown();
+  // The ask was made, then the host went down before it knew the outcome: the flag is on the record as issued.
+  const file = path.join(f.dir, "sessions.json");
+  const rows = JSON.parse(fs.readFileSync(file, "utf8")) as { appModeToApply?: unknown }[];
+  rows[0]!.appModeToApply = { mode: "bypassPermissions", at: Date.now(), issued: true };
+  fs.writeFileSync(file, JSON.stringify(rows));
+  const second = reopen();
+  second.again.modInbox.listen(f.sdkId, Date.now(), [], "default");
+  await second.again.pollDesktop(); await delay(80); await second.again.pollDesktop();
+  assert.deepEqual(second.calls, [], "never asked twice");
+  assert.deepEqual(f.notices(second.again), ["Claude 앱에 권한 모드가 적용되었는지 확인할 수 없습니다. Claude 앱에서 확인한 뒤 필요하면 직접 변경해 주세요."]);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+});
+
+test("a mode the phone sets itself after the handoff outranks the one the handoff meant to apply", async t => {
+  const f = await handedOffForMode(t, { control: (mode, inbox) => setTimeout(() => inbox.listen("dddddddd-dddd-dddd-dddd-dddddddddddd", Date.now(), [], mode), 5) });
+  f.openBridge();
+  f.report("default");
+  await f.sessions.setMode(f.id, "plan");
+  assert.deepEqual(f.asked, ["plan"]);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+  await f.poll(); await f.poll();
+  assert.deepEqual(f.asked, ["plan"], "bypass is not applied on top of the phone's choice");
 });
