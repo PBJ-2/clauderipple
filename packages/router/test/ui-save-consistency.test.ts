@@ -505,6 +505,41 @@ test('the current Claude card uses the pool pause controls without rename, remov
   assert.equal(refreshed, 2);
 });
 
+test('only an Anthropic-compatible listed model skips measurement for want of a wire, and no default is ever saved', () => {
+  const fns = new Function(`
+    ${block('function modelsOf(', 'function labelOf(')}
+    ${block('function defaultModelWire(', 'async function startMeasurement')}
+    return { defaultModelWire, withDefaultModelWires, modelsNeedingMeasurement };
+  `)() as {
+    defaultModelWire: (p: { type: string; wire?: string }) => string | undefined;
+    withDefaultModelWires: (models: { id: string; wire?: string }[], p: { type: string; wire?: string }) => { id: string; wire?: string }[];
+    modelsNeedingMeasurement: (p: { type: string; models: { id: string; effortLevels?: string[]; wire?: string }[] }) => string[];
+  };
+  assert.equal(fns.defaultModelWire({ type: 'anthropic-compatible' }), 'anthropic');
+  // An OpenAI-compatible base serves Chat and Responses side by side: no wire can be assumed.
+  assert.equal(fns.defaultModelWire({ type: 'openai-compatible' }), undefined);
+  assert.equal(fns.defaultModelWire({ type: 'openai-compatible', wire: 'responses' }), undefined);
+  assert.deepEqual(
+    fns.modelsNeedingMeasurement({ type: 'openai-compatible', models: [{ id: 'codex-only', effortLevels: ['low'] }] }),
+    ['codex-only'],
+    'a listed OpenAI-compatible model with no saved wire is still measured',
+  );
+  // The save handler writes the checked models as they are, never stamped with a default wire.
+  assert.doesNotMatch(source, /provider\.models = withDefaultModelWires\(/);
+  const listed = [{ id: 'cursor/grok@500k', effortLevels: ['low', 'high'], contextWindow: 500_000 }];
+  const stamped = fns.withDefaultModelWires(listed, { type: 'anthropic-compatible' });
+  assert.deepEqual(stamped, [{ id: 'cursor/grok@500k', effortLevels: ['low', 'high'], contextWindow: 500_000, wire: 'anthropic' }]);
+  assert.deepEqual(
+    fns.modelsNeedingMeasurement({ type: 'anthropic-compatible', models: stamped }),
+    [],
+    'listed effort plus inferable wire should not trigger background measurement',
+  );
+  assert.deepEqual(
+    fns.modelsNeedingMeasurement({ type: 'anthropic-compatible', models: [{ id: 'plain' }] }),
+    ['plain'],
+  );
+});
+
 test('the dashboard recognises Ollama so an empty ladder there is measured, not a decision', () => {
   const isOllama = new Function(`${block('function isOllamaProvider', 'async function startMeasurement')}\nreturn isOllamaProvider;`)() as (provider: unknown) => boolean;
   for (const provider of [{ preset: 'ollama' }, { url: 'https://ollama.com/v1' }, { url: 'https://ollama.com' }, { url: 'http://127.0.0.1:11434/v1' }, { url: 'http://localhost:11434' }]) {
@@ -528,4 +563,6 @@ test('saving refreshed ACP effort levels keeps other measured fields and custom 
     { id: 'a', effortLevels: ['low', 'high'], contextWindow: 100_000 }, { id: 'b', effortLevels: [] }, { id: 'custom' },
   ]);
   assert.deepEqual(merge(picked, saved)[0].effortLevels, ['low']);
+  const stale = { models: [{ id: 'a', effortLevels: [] }] };
+  assert.deepEqual(merge([{ id: 'a', effortLevels: ['low', 'high'] }], stale)[0].effortLevels, ['low', 'high'], 'an empty saved ladder yields to the list');
 });

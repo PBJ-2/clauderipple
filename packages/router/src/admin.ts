@@ -61,7 +61,7 @@ import type { RestartReport } from "./restart-wait.ts";
 import type { RequestLog, RequestRecord } from "./requestlog.ts";
 import { PRESETS, type ProviderPreset } from "./presets.ts";
 import type { WorkerBridge, WorkerOutcomeStatus } from "./providers/antigravity-cli/workers.ts";
-import { answersWebSearch, effortLevels, targetWarnings } from "./targets.ts";
+import { answersWebSearch, effortLevels, modelBase, modelIdsSaveWarnings, targetWarnings } from "./targets.ts";
 export { effortLevels } from "./targets.ts";
 import { redactErrorText, redactTokenLike } from "./redact.ts";
 import { CHATGPT_FALLBACK_MODELS } from "./providers/chatgpt/catalog.ts";
@@ -752,8 +752,10 @@ let googleOAuth: GoogleOAuthSession | null = null;
 /** One routed model's ladder, from the provider that declares it — what the picker's effort menu
  * should offer for it. Undefined when no provider declares the id: the menu is then left alone. */
 export function effortLevelsForModel(cfg: Config, modelId: string): string[] | undefined {
-  const base = modelId.split("@")[0]!;
-  const target = resolve(base, {}, cfg) ?? resolve(cfg.aliases[base] ?? base, {}, cfg);
+  // A declared id can itself contain `@` (`cursor/grok-4.7@500k`). Cutting at the first `@`
+  // looked up a model nobody declares, and the picker then kept Claude's own effort menu.
+  const base = modelBase(modelId, cfg);
+  const target = resolve(modelId, {}, cfg) ?? resolve(cfg.aliases[base] ?? base, {}, cfg);
   if (!target) return undefined;
   const own = effortLevels(cfg).providers[target.provider];
   const id = cfg.providers[target.provider]?.models?.find(m => m.id === target.model || m.id.replace(/-\d{8}$/, "") === target.model.replace(/-\d{8}$/, ""))?.id ?? target.model;
@@ -1758,27 +1760,84 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Levels a listing states outright. An empty array is a statement that the model takes none. */
+function listedEffortLevels(item: Record<string, unknown>): string[] | undefined {
+  const plain = item.reasoning_levels;
+  if (Array.isArray(plain) && plain.every((level) => typeof level === "string")) {
+    return plain.map((level) => level.trim()).filter(Boolean);
+  }
+  const objects = item.supported_reasoning_levels;
+  if (!Array.isArray(objects)) return undefined;
+  const levels = objects.flatMap((entry) => {
+    if (typeof entry === "string" && entry.trim()) return [entry.trim()];
+    if (entry && typeof entry === "object" && typeof (entry as { effort?: unknown }).effort === "string") {
+      const effort = (entry as { effort: string }).effort.trim();
+      return effort ? [effort] : [];
+    }
+    return [];
+  });
+  // A non-empty array that yielded nothing readable is not a statement.
+  return objects.length === 0 || levels.length > 0 ? levels : undefined;
+}
+
+function listedContextWindow(item: Record<string, unknown>): number | undefined {
+  for (const key of ["context_length", "context_window"] as const) {
+    const value = item[key];
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.floor(value);
+  }
+  return undefined;
+}
+
 function parsedModels(value: unknown): ModelEntry[] {
   const data = value && typeof value === "object" && Array.isArray((value as { data?: unknown }).data) ? (value as { data: unknown[] }).data : [];
   return data.flatMap((item) => {
     if (!item || typeof item !== "object") return [];
-    const r = item as { id?: unknown; name?: unknown; supported_parameters?: unknown; context_length?: unknown };
+    const r = item as Record<string, unknown> & { id?: unknown; name?: unknown; supported_parameters?: unknown };
     if (typeof r.id !== "string") return [];
     const supported = Array.isArray(r.supported_parameters) && r.supported_parameters.every((value) => typeof value === "string")
       ? r.supported_parameters as string[]
       : undefined;
+    // A gateway such as magpie states the ladder itself. That list wins over `supported_parameters`,
+    // which only says whether some reasoning field exists, not which levels the model takes.
+    const stated = listedEffortLevels(r);
     // OpenRouter and several other OpenAI-compatible vendors report each model's real context
     // window here. Taking it means a routed model gets its own window without anyone typing it.
-    const contextWindow = typeof r.context_length === "number" && Number.isFinite(r.context_length) && r.context_length > 0
-      ? Math.floor(r.context_length)
-      : undefined;
+    const contextWindow = listedContextWindow(r);
+    const effortLevels = stated ?? (supported ? (supported.includes("reasoning_effort") ? ["low", "medium", "high"] : []) : undefined);
     return [{
       id: r.id,
       ...(typeof r.name === "string" ? { name: r.name } : {}),
-      ...(supported ? { effortLevels: supported.includes("reasoning_effort") ? ["low", "medium", "high"] : [] } : {}),
+      ...(effortLevels ? { effortLevels } : {}),
       ...(contextWindow ? { contextWindow } : {}),
     }];
   });
+}
+
+/**
+ * Where a hand-entered provider lists its models. An Anthropic-compatible base serves `/v1/models`
+ * beside `/v1/messages`; an OpenAI-compatible base (already ending in `/v1`) serves `/models`.
+ * A preset provider is left alone: its probe already names the list, and measurement reads the
+ * catalogue. Guessing a URL for a preset that declares none would also hit endpoints that have no list.
+ */
+function modelsListUrl(provider: Provider): string | undefined {
+  if (provider.type !== "anthropic-compatible" && provider.type !== "openai-compatible") return undefined;
+  if ("preset" in provider && provider.preset) return undefined;
+  const base = provider.url.replace(/\/+$/, "");
+  return provider.type === "anthropic-compatible" ? `${base}/v1/models` : `${base}/models`;
+}
+
+/** The provider's own model list, or undefined when it has none or the read failed. */
+async function readListedModels(provider: Provider, fetchImpl: (url: string, init: RequestInit) => Promise<Response>): Promise<ModelEntry[] | undefined> {
+  const url = modelsListUrl(provider);
+  if (!url) return undefined;
+  const headers = "headers" in provider && provider.headers ? { ...provider.headers } : {};
+  try {
+    const response = await fetchImpl(url, { headers });
+    if (!response.ok) return undefined;
+    return parsedModels(await response.json());
+  } catch {
+    return undefined;
+  }
 }
 
 function snippet(text: string): string {
@@ -1791,8 +1850,8 @@ function snippet(text: string): string {
  * 400 — abliteration.ai answers "Requested model was not found." (issue #42) — so 404 counts too,
  * but only with a model named in the body: a bare 404 is a wrong URL.
  */
-function refusedForModel(status: number, detail: string): boolean {
-  return (status === 400 || status === 404) && /model.{0,80}(not.?found|invalid|unsupported|does not exist)|unknown.{0,20}model/i.test(detail);
+export function refusedForModel(status: number, detail: string): boolean {
+  return (status === 400 || status === 404) && /knows no model|model.{0,80}(not.?found|invalid|unsupported|does not exist)|unknown.{0,20}model/i.test(detail);
 }
 
 /**
@@ -1864,7 +1923,10 @@ async function probeProvider(body: ProbeRequest, probeFetch: (url: string, init:
   if (body.modelsUrl) {
     try {
       const response = await probeFetch(body.modelsUrl, { headers: authHeaders(source, body.modelsAuthHeader) });
-      if (response.status === 401 || response.status === 403) return { ok: false, auth: "bad-key", models: [], error: `models endpoint returned ${response.status}` };
+      // A preset names its own list, so a refusal there is the vendor's verdict on the key. A
+      // hand-entered provider's list URL is only a guess (`{url}/v1/models`), and a gateway can
+      // refuse that path while serving the messages endpoint: the real request below decides.
+      if ((response.status === 401 || response.status === 403) && body.preset) return { ok: false, auth: "bad-key", models: [], error: `models endpoint returned ${response.status}` };
       if (response.ok) models = withPresetOverrides(parsedModels(await response.json()), body.preset);
       else modelsError = `models endpoint returned ${response.status}`;
     } catch (e) {
@@ -2139,6 +2201,73 @@ export function measureUnsettledModels(deps: AdminDeps): number {
 }
 
 /**
+ * Fill effort and context from the provider's own model list, for models already saved without them.
+ *
+ * A hand-entered gateway was never asked for `/v1/models`, so a later measurement that the gateway
+ * answered with 200 saved `effortLevels: []` — "does not take effort" — and no context window.
+ * The list is the vendor's statement, so an empty ladder it contradicts is replaced. A ladder
+ * someone set to a non-empty list, and a window already saved, stay. Returns the `provider/model`
+ * ids it changed.
+ */
+export async function backfillListedModelFacts(deps: AdminDeps): Promise<string[]> {
+  const lists = new Map<string, ModelEntry[]>();
+  for (const [name, provider] of Object.entries(deps.config().providers)) {
+    if (provider.type !== "openai-compatible" && provider.type !== "anthropic-compatible") continue;
+    if (ollamaBase(provider)) continue;
+    const fetchImpl = deps.measureFetch ?? measureFetchFor(provider.type);
+    const listed = await readListedModels(provider, fetchImpl);
+    if (listed?.length) lists.set(name, listed);
+  }
+  if (lists.size === 0) return [];
+  let warning: string | undefined;
+  const result = withFileLock(deps.configFile, () => {
+    let current: Config;
+    try {
+      current = JSON.parse(fs.readFileSync(deps.configFile, "utf8")) as Config;
+    } catch (e) {
+      warning = `admin: listed model facts not backfilled: could not read config: ${errorText(e)}`;
+      return { filled: [] as string[], logs: [] as string[] };
+    }
+    const filled: string[] = [];
+    const logs: string[] = [];
+    for (const [name, listed] of lists) {
+      const provider = current.providers[name];
+      if (!provider?.models) continue;
+      for (const model of provider.models) {
+        const fact = listed.find((entry) => entry.id === model.id);
+        if (!fact) continue;
+        let changed = false;
+        // Missing, or the empty ladder a refused-effort probe wrote. A non-empty saved ladder stands.
+        // An empty list the gateway itself states is left empty: rewriting [] over [] changes nothing.
+        const blankEffort = model.effortLevels === undefined || model.effortLevels.length === 0;
+        if (blankEffort && fact.effortLevels !== undefined && (model.effortLevels === undefined || fact.effortLevels.length > 0)) {
+          model.effortLevels = fact.effortLevels;
+          changed = true;
+        }
+        if (model.contextWindow == null && fact.contextWindow !== undefined) {
+          model.contextWindow = fact.contextWindow;
+          changed = true;
+        }
+        if (!changed) continue;
+        filled.push(`${name}/${model.id}`);
+        logs.push(`admin: ${name}/${model.id} facts from the model list`);
+      }
+    }
+    if (filled.length === 0) return { filled, logs };
+    const errors = validate(current);
+    if (errors.length > 0) {
+      warning = `admin: listed model facts not backfilled: config did not validate: ${errors[0]}`;
+      return { filled: [] as string[], logs: [] as string[] };
+    }
+    writeConfigFileLocked(deps.configFile, current);
+    return { filled, logs };
+  });
+  if (warning) deps.log.warn(warning);
+  for (const line of result.logs) deps.log.info(line);
+  return result.filled;
+}
+
+/**
  * Give models already saved without a context window the one the catalogue states.
  *
  * OpenCode's `/models` reports ids alone, so a provider set up before the catalogue's `limit.context`
@@ -2268,13 +2397,17 @@ async function runMeasureJob(jobId: string, providerName: string, models: string
   const preset = "preset" in provider ? provider.preset : undefined;
   const ollama = ollamaBase(provider);
   const catalog = deps.modelCatalog ? await deps.modelCatalog().catch(() => undefined) : undefined;
+  // One list for the job. A gateway that states each model's ladder and window is believed over a
+  // probe: magpie accepts an effort nobody defines, which `discoverLadder` reads as "no effort".
+  const gatewayList = ollama ? undefined : await readListedModels(provider, fetchImpl);
   const measureOne = async (id: string): Promise<void> => {
     const listed = catalogEntry(catalog, preset, id);
+    const gateway = gatewayList?.find((model) => model.id === id);
     // Per model, not once per job: the order depends on what the preset recorded for this id.
     const candidates = measureCandidates(provider, id, listed?.wire);
     // A ladder the catalogue states is taken as stated; the wire is still asked, once, because that
     // one request is also what finds a model the plan refuses (403 FreeTierError, DataPolicyError).
-    const stated = ladder.length > 0 || discover ? listed?.effortLevels : undefined;
+    const stated = ladder.length > 0 || discover ? (listed?.effortLevels ?? gateway?.effortLevels) : undefined;
     const known = stated !== undefined;
     // Ollama states thinking levels and the context length itself; a probe cannot see either, and
     // its unknown-field probe measures every thinking model as taking no effort. Its own `/api/show`
@@ -2290,7 +2423,7 @@ async function runMeasureJob(jobId: string, providerName: string, models: string
     // The wire was answered, so the model exists: the catalogue's own window travels with the result
     // and is written only into a model that has none (see applyMeasurements). A provider without a
     // catalogue block of its own is matched by id instead (`catalogueWindow`).
-    const window = listed?.contextWindow ?? catalogueWindow(catalog, id);
+    const window = listed?.contextWindow ?? gateway?.contextWindow ?? catalogueWindow(catalog, id);
     if (measured.wire && window !== undefined) measured.contextWindow = window;
     job.results.push(measured);
     job.done++;
@@ -2304,7 +2437,7 @@ async function runMeasureJob(jobId: string, providerName: string, models: string
     for (let id = queue.shift(); id !== undefined; id = queue.shift()) await measureOne(id);
   }));
   try {
-    const outcome = applyMeasurements(deps.configFile, providerName, job.results, { replaceEmptyEffort: ollama !== null });
+    const outcome = applyMeasurements(deps.configFile, providerName, job.results, { replaceEmptyEffort: ollama !== null || gatewayList !== undefined });
     if ("error" in outcome) {
       MEASURE_JOBS.set(jobId, { ...job, state: "failed", error: outcome.error, finishedAt: Date.now() });
       deps.log.warn(`admin: measurement for ${providerName} was not applied: ${outcome.error}`);
@@ -3041,6 +3174,33 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
       }
       if (pathname === "/api/effort-levels" && method === "GET") {
         sendJson(res, 200, effortLevels(deps.config()));
+        return;
+      }
+      if (pathname === "/api/providers/model-id-warnings" && method === "POST") {
+        let raw: Buffer;
+        try {
+          raw = await readBody(req);
+        } catch (e) {
+          sendJson(res, 400, { error: (e as Error).message });
+          return;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw.toString("utf8"));
+        } catch {
+          sendJson(res, 400, { error: "invalid JSON" });
+          return;
+        }
+        const body = parsed as { provider?: unknown; models?: unknown };
+        const providerName = typeof body.provider === "string" ? body.provider : "";
+        const models = Array.isArray(body.models)
+          ? body.models.filter((m): m is { id: string } => !!m && typeof m === "object" && typeof (m as { id?: unknown }).id === "string")
+          : [];
+        if (!providerName || !deps.config().providers[providerName]) {
+          sendJson(res, 400, { error: "expected { provider, models: [{ id }] }" });
+          return;
+        }
+        sendJson(res, 200, { warnings: modelIdsSaveWarnings(deps.config(), providerName, models) });
         return;
       }
       if (pathname === "/api/providers/probe" && method === "POST") {

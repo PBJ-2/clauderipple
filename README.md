@@ -163,6 +163,12 @@ Claude Desktop fully and reopen it, and start new Claude Code sessions: both rea
 only at start. ClaudeRipple never closes, opens or restarts them for you; when to do it is your call. `clauderipple direct off`, or the same button, switches back. Other models are
 unavailable while it is on. The dashboard keeps two things apart there: what the settings say, and what is in effect (a live check of the path through ClaudeRipple, plus when the last request went through it).
 
+### ClaudeRipple is not running and Claude Code will not start. How do I get Claude back?
+
+While `settings.json` points at ClaudeRipple, Claude Code needs the router to be up, official models included. In a normal terminal (not inside Claude Code), either start it again (`npm start`), or go back to Claude's own connection with `npm run cli -- direct on`, which only edits local files and works with the router down. Then reopen Claude yourself.
+
+If even that cannot run (the checkout is gone, say), open `~/.claude/settings.json` and delete `HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS` from its `env` block; the `settings.json.bak-clauderipple-*` files next to it are earlier copies to compare with. Reopen Claude afterwards.
+
 ### What if api.anthropic.com is only reachable through a proxy (Clash, a corporate gateway)?
 
 Say so in `config.json` (`clauderipple config` prints its path) and restart:
@@ -563,18 +569,29 @@ ClaudeRipple never sees a password, and no platform needs administrator rights.
 > `pgrep -f claude-desktop` prints nothing) or the picker will silently not change.
 
 <details>
-<summary>From source (Node 24)</summary>
+<summary>From source (Node 24.5 or newer)</summary>
 
 ```bash
-git clone https://github.com/PBJ-2/clauderipple && cd clauderipple && npm install
-node packages/cli/src/index.ts install   # certs, settings.json env, supervisor (launchd / Task Scheduler), end-to-end probe
-node packages/cli/src/index.ts ui        # open the local GUI in your browser
+git clone https://github.com/PBJ-2/clauderipple && cd clauderipple
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install   # the tray's ~270MB Electron is fetched separately, below
+npm run cli -- install   # certs, settings.json env, supervisor (launchd / Task Scheduler), end-to-end probe
+npm run cli -- ui        # open the local GUI in your browser
 ```
 
+The router then runs from this checkout, so `npm restart` is all it takes to pick up a change
+to the code. Daily use: `npm start`, `npm stop`, `npm restart`, and `npm run cli -- <command>`
+for the rest: `status`, `doctor`, `repair`, `logs -f`, `login`, `logout`, `claude-login`,
+`claude-logout`, `picker on|off`, `agent-title on|off`, `mod on|off`, `codex on|off`, `update`,
+`image "<prompt>"` (the `//cli` line in `package.json` lists them too). The menu-bar app is
+optional: `npm run cli -- tray --install` fetches its Electron once, then `npm run cli -- tray`.
+`npm run router` runs the router in the foreground for debugging; stop the service first, since
+both hold port 8790.
+
+If `api.anthropic.com` is only reachable through a proxy, the install probe fails with a 403 until
+you set `upstreamProxy` ([how](#what-if-apianthropiccom-is-only-reachable-through-a-proxy-clash-a-corporate-gateway)),
+then run `npm run cli -- install` again.
+
 `uninstall` reverses everything and restores `~/.claude/settings.json` from a backup.
-Other commands: `status`, `start`, `stop`, `restart`, `logs -f`, `login`, `logout`,
-`claude-login`, `claude-logout`, `picker on|off`, `agent-title on|off`, `mod on|off`,
-`codex on|off`, `update`, `image "<prompt>"`.
 </details>
 
 ## Clients

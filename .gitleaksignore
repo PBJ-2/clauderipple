@@ -1,0 +1,49 @@
+# Test-fixture secrets confirmed by the developer (2026-12-15). Real hits stay flagged:
+
+# packages/router/src/providers/google/antigravity.ts:23 is the upstream client's own public
+# credential, confirmed by the developer (2026-12-19). Listed for the commit that added it and for
+# the working tree; a different line or rule in that file stays flagged.
+e69294672e1fcca1ae8cf12b8b3d60af410e08a7:packages/router/src/providers/google/antigravity.ts:generic-api-key:23
+packages/router/src/providers/google/antigravity.ts:generic-api-key:23
+
+3c7f93f943218b77306291a3e9fb4c16140d57bd:packages/router/test/admin.test.ts:generic-api-key:230
+3f279e9c57e841927112b5f37f223a59867c480b:packages/remote/test/push-approval-body.test.ts:aws-access-token:56
+3f279e9c57e841927112b5f37f223a59867c480b:packages/remote/test/push-approval-body.test.ts:curl-auth-header:48
+3f279e9c57e841927112b5f37f223a59867c480b:packages/remote/test/push-approval-body.test.ts:curl-auth-header:49
+3f279e9c57e841927112b5f37f223a59867c480b:packages/remote/test/push-approval-body.test.ts:curl-auth-header:54
+3f279e9c57e841927112b5f37f223a59867c480b:packages/remote/test/push-approval-body.test.ts:curl-auth-user:49
+3f279e9c57e841927112b5f37f223a59867c480b:packages/remote/test/push-approval-body.test.ts:generic-api-key:59
+53f80cc3bf147c7709497ef11d5530a58865a477:packages/remote/test/push-approval-body.test.ts:curl-auth-user:64
+53f80cc3bf147c7709497ef11d5530a58865a477:packages/remote/test/push-approval-body.test.ts:curl-auth-user:65
+53f80cc3bf147c7709497ef11d5530a58865a477:packages/remote/test/push-approval-body.test.ts:curl-auth-user:66
+53f80cc3bf147c7709497ef11d5530a58865a477:packages/remote/test/push-approval-body.test.ts:curl-auth-user:67
+53f80cc3bf147c7709497ef11d5530a58865a477:packages/remote/test/push-approval-body.test.ts:curl-auth-user:68
+7da5baeea99e08549472d91df7c5713d96d84bbc:packages/router/test/proxy-headers.test.ts:generic-api-key:130
+9c8ce93d151818fd407c64eb1f4d78fd80e11b2f:packages/remote/test/activity.test.ts:curl-auth-header:362
+9ce16732974b437eccb7c368d6d1a4b0c62de065:packages/router/test/antigravity-links.test.ts:generic-api-key:361
+a3d03ae084760338328bb0389f9a4d878a580011:packages/router/test/ingress-chatgpt.test.ts:generic-api-key:146
+b9bdd21cf096f33a3a986dd7b6774e1b0ccdb3a4:packages/router/test/anthropic-account-proxy.test.ts:generic-api-key:344
+c0addfe6a6dec270072c0076efa8a4bd8110e186:packages/remote/test/push-approval-body.test.ts:curl-auth-user:61
+c0addfe6a6dec270072c0076efa8a4bd8110e186:packages/remote/test/push-approval-body.test.ts:curl-auth-user:62
+c0addfe6a6dec270072c0076efa8a4bd8110e186:packages/remote/test/push-approval-body.test.ts:curl-auth-user:63
+c54f5ae704691cfabf0c11e7d5549567797fd34a:packages/remote/test/activity.test.ts:curl-auth-header:116
+e6cb4ec4eb444e83a2649dbf39f4831bf9f607eb:packages/router/test/admin.test.ts:jwt:2236
+packages/remote/test/activity.test.ts:curl-auth-header:144
+packages/remote/test/activity.test.ts:curl-auth-header:398
+packages/remote/test/push-approval-body.test.ts:aws-access-token:56
+packages/remote/test/push-approval-body.test.ts:curl-auth-header:48
+packages/remote/test/push-approval-body.test.ts:curl-auth-header:49
+packages/remote/test/push-approval-body.test.ts:curl-auth-header:54
+packages/remote/test/push-approval-body.test.ts:curl-auth-user:49
+packages/remote/test/push-approval-body.test.ts:curl-auth-user:59
+packages/remote/test/push-approval-body.test.ts:curl-auth-user:65
+packages/remote/test/push-approval-body.test.ts:curl-auth-user:66
+packages/remote/test/push-approval-body.test.ts:curl-auth-user:67
+packages/remote/test/push-approval-body.test.ts:curl-auth-user:68
+packages/remote/test/push-approval-body.test.ts:generic-api-key:59
+packages/router/test/admin.test.ts:generic-api-key:601
+packages/router/test/admin.test.ts:jwt:2394
+packages/router/test/anthropic-account-proxy.test.ts:generic-api-key:803
+packages/router/test/antigravity-links.test.ts:generic-api-key:388
+packages/router/test/ingress-chatgpt.test.ts:generic-api-key:230
+packages/router/test/proxy-headers.test.ts:generic-api-key:206

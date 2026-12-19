@@ -13,6 +13,7 @@
 
 import type { Config, ProviderModel } from "../../config.ts";
 import { declaredBy, qualifiedModel } from "../../routing.ts";
+import { modelBase } from "../../targets.ts";
 
 /** chatgpt model slug → effective window the live catalogue stated. */
 const windows = new Map<string, number>();
@@ -40,7 +41,7 @@ const isChatgpt = (cfg: Config, provider: string): boolean => cfg.providers[prov
  * or as a route's target counts as served by that provider.
  */
 export function chatgptModelWindow(cfg: Config, model: string): number | undefined {
-  const base = model.split("@")[0]!;
+  const base = modelBase(model, cfg);
   const qualified = qualifiedModel(base, cfg);
   if (qualified) return isChatgpt(cfg, qualified.provider) ? windows.get(qualified.model) ?? windows.get(qualified.model.replace(/-\d{8}$/, "")) : undefined;
   // The same order `resolve` uses — prefix rule, then picker slot, then the provider that declares
@@ -51,7 +52,7 @@ export function chatgptModelWindow(cfg: Config, model: string): number | undefin
   if (route) {
     if (!isChatgpt(cfg, route.provider)) return undefined;
     const target = cfg.aliases[route.model] ?? route.model;
-    return windows.get(target.split("@")[0]!);
+    return windows.get(modelBase(target, cfg));
   }
   // An alias is a marker name; the window belongs to the model it names.
   for (const id of new Set([cfg.aliases[base] ?? base, base])) {

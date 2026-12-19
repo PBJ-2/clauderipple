@@ -11,7 +11,7 @@
 //   Quoted anywhere else, a marker is prose (issue #13).
 
 import type { Config } from "./config.ts";
-import { bareOwners, claudePoolProvider, ingressOnly, qualifiedModel, rawDeclaredBy, soleOwner } from "./targets.ts";
+import { bareOwners, claudePoolProvider, ingressOnly, modelBase, qualifiedModel, rawDeclaredBy, soleOwner, splitModelEffort } from "./targets.ts";
 export { qualifiedModel, declaredBy, pinnedModel } from "./targets.ts";
 import { isWebFetchRequest } from "./webfetch.ts";
 import { webSearchQuery } from "./websearch.ts";
@@ -116,7 +116,7 @@ export function isSmallFastSideRequest(
 ): boolean {
   const slot = cfg.cli.models?.smallFast;
   if (!slot || subagent || typeof model !== "string" || !json) return false;
-  if (model.split("@")[0] !== slot.split("@")[0]) return false;
+  if (modelBase(model, cfg) !== modelBase(slot, cfg)) return false;
   if (kind === "compaction") return false;
   if (kind !== "turn") return true;
   if (requestClass !== undefined) return requestClass === "auxiliary";
@@ -181,17 +181,19 @@ function scanMarker(body: unknown): { name: string; effort?: string } | null {
   return null;
 }
 
-export function markerOverride(body: unknown, aliases: Record<string, string>): { model: string; effort?: string } | null {
-  return resolveMarker(scanMarker(body), aliases);
+export function markerOverride(body: unknown, aliases: Record<string, string>, cfg?: Config): { model: string; effort?: string } | null {
+  return resolveMarker(scanMarker(body), aliases, cfg);
 }
 
 /** Resolve the same scan result used for routing and refusal diagnostics. */
-function resolveMarker(hit: ReturnType<typeof scanMarker>, aliases: Record<string, string>): { model: string; effort?: string } | null {
+function resolveMarker(hit: ReturnType<typeof scanMarker>, aliases: Record<string, string>, cfg?: Config): { model: string; effort?: string } | null {
   if (!hit) return null;
   const target = aliases[hit.name] ?? hit.name;
-  const [model, suffix] = target.split("@");
+  // An alias may point at an id that carries its own `@` (a gateway's `…@1m`); with the config the
+  // cut follows the declared ids, without it the first `@` is the effort's.
+  const { base: model, effort: suffix } = cfg ? splitModelEffort(target, cfg) : { base: target.split("@")[0]!, effort: target.split("@")[1] };
   const effort = hit.effort ?? suffix;
-  return effort ? { model: model!, effort } : { model: model! };
+  return effort ? { model, effort } : { model };
 }
 
 /**
@@ -225,17 +227,12 @@ export function decide(model: unknown, body: unknown, cfg: Config, kind: Request
     }
   }
 
-  let base = model;
-  let effort: string | undefined;
-  const at = model.indexOf("@");
-  if (at > 0) {
-    base = model.slice(0, at);
-    effort = model.slice(at + 1) || undefined;
-  }
+  // `@` cuts the effort off, except inside a declared id that carries one (`…@1m`, targets.ts).
+  const { base, effort } = splitModelEffort(model, cfg);
 
   const marker = scanMarker(body);
   const aliased = marker ? cfg.aliases[marker.name] : undefined;
-  const ov = resolveMarker(marker, cfg.aliases);
+  const ov = resolveMarker(marker, cfg.aliases, cfg);
   // The model the request names in the end: the marker's (through its alias), else the requested one.
   const effective = ov?.model ?? base;
   // Set on a route whose effort the marker chose. A thread `continue` carries no marker, and the

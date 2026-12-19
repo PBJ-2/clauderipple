@@ -2027,6 +2027,21 @@ function classifierFollowsTo(config) {
   return provider && provider.type !== "anthropic" ? found : null;
 }
 
+// The router's own Auto mode review (autoModeSafeguards) can only ask a provider that speaks Messages:
+// Claude itself or an Anthropic-compatible one. A check aimed at any other kind, directly or through
+// where Sonnet 5 is routed, ends as "unavailable" and the action is asked about as before, which is
+// safe but looks like the switch does nothing. These are the providers the review cannot use.
+const SAFEGUARD_TARGET_TYPES = new Set(["anthropic", "anthropic-compatible"]);
+function safeguardsUnsupported(config) {
+  if (!config || config.autoModeSafeguards !== true) return [];
+  const providers = config.providers || {};
+  const rows = classifierRowsOf(config.autoModeClassifier);
+  const names = [rows.first, rows.rest, classifierFollowsTo(config)]
+    .filter((target) => target && providers[target.provider] && !SAFEGUARD_TARGET_TYPES.has(providers[target.provider].type))
+    .map((target) => target.provider);
+  return [...new Set(names)];
+}
+
 // A Claude account-pool provider answers with whatever the signed-in account can use, so one without
 // a model list is offered with the Claude catalogue. A list would make it the routing owner of those
 // ids for every request, not just this one, which is why a classifier's own provider has none.
@@ -2085,10 +2100,55 @@ function renderAutoClassifier() {
   if (!box || !currentConfig) return;
   const rows = classifierRowsShown();
   const groups = classifierGroups(currentConfig);
-  box.replaceChildren(classifierRow("first", rows.first, groups), classifierRow("rest", rows.rest, groups));
+  const safeguards = modSwitch("auto-safeguards", safeguardsShown(), t("classifier.safeguards"), toggleSafeguards);
+  box.replaceChildren(classifierRow("first", rows.first, groups), classifierRow("rest", rows.rest, groups), cell(t("classifier.safeguards"), safeguards, t("classifier.safeguardsHelp"), "switch-top"));
+  const unsupported = safeguardsUnsupported(currentConfig);
+  const safeguardsNote = $("#client-auto-safeguards-note");
+  if (safeguardsNote) {
+    safeguardsNote.hidden = unsupported.length === 0;
+    safeguardsNote.textContent = unsupported.length ? t("classifier.safeguardsUnsupported", { names: unsupported.join(", ") }) : "";
+  }
   const note = $("#client-auto-classifier-note");
   const pool = Object.values(currentConfig.providers || {}).some((provider) => provider.type === "anthropic" && isTargetProvider(provider));
   if (note) note.hidden = pool;
+}
+
+// Whether the router answers Claude Code's server-side Auto mode review for a routed model itself
+// (config autoModeSafeguards). It reuses the two checks above, so nothing else is chosen here.
+// The switch is a safety setting, so its saves follow the classifier rows' rules: one at a time on the
+// same queue, and a click that a newer click has overtaken is dropped, so the last click is what is
+// stored (a 409 replay of an older "on" could otherwise land after a newer "off" and leave it on).
+// Until it is stored the switch is drawn from the click, as the status refresh redraws it too.
+let safeguardsPending = null;
+let safeguardsGeneration = 0;
+function safeguardsShown() {
+  return safeguardsPending !== null ? safeguardsPending : currentConfig.autoModeSafeguards === true;
+}
+function toggleSafeguards(enabled) {
+  safeguardsPending = enabled;
+  const generation = ++safeguardsGeneration;
+  classifierSaving = classifierSaving.then(async () => {
+    if (generation !== safeguardsGeneration) return;
+    try {
+      const next = clone(await latestConfig());
+      if (generation !== safeguardsGeneration) return;
+      if (enabled) next.autoModeSafeguards = true;
+      else delete next.autoModeSafeguards;
+      const out = await configRequest(next);
+      currentConfig = next;
+      if (generation !== safeguardsGeneration) return;
+      safeguardsPending = null;
+      renderAutoClassifier();
+      configSaved(out, t("classifier.safeguardsSaved"));
+    } catch (error) {
+      if (generation === safeguardsGeneration) {
+        safeguardsPending = null;
+        renderAutoClassifier();
+      }
+      toast(t("common.saveFailed"), true, error.message);
+    }
+  });
+  return classifierSaving;
 }
 
 function classifierRowValue(stage) {
@@ -3396,7 +3456,7 @@ async function probeProvider(name, provider, onComplete) {
         type: provider.type,
         url: provider.url,
         headers,
-        modelsUrl: provider.modelsUrl || (provider.preset && presetById(provider.preset) && presetById(provider.preset).modelsUrl),
+        modelsUrl: provider.modelsUrl || (provider.preset && presetById(provider.preset) && presetById(provider.preset).modelsUrl) || (!provider.preset && provider.type === "anthropic-compatible" && provider.url ? `${String(provider.url).replace(/\/+$/, "")}/v1/models` : undefined) || (!provider.preset && provider.type === "openai-compatible" && provider.url ? `${String(provider.url).replace(/\/+$/, "")}/models` : undefined),
         modelsAuthHeader: provider.modelsAuthHeader || (provider.preset && presetById(provider.preset) && presetById(provider.preset).modelsAuthHeader),
         // The router reads the preset's fallback list to tag each discovered model with the wire it
         // speaks, since /models reports ids alone and one plan can serve several wires.
@@ -3445,6 +3505,39 @@ function measureSummary(results) {
 }
 
 /**
+ * The wire a model can be assumed on without asking, for deciding whether to measure it. Only an
+ * Anthropic-compatible provider has one: its base speaks Messages. An OpenAI-compatible base serves
+ * Chat Completions and Responses side by side, so a model there with no saved wire is a real
+ * unknown that only a measurement settles. Never written to the config: a stamped default would
+ * stop the measurement from recording what the model actually speaks (applyMeasurements fills a
+ * wire only when none is saved).
+ */
+function defaultModelWire(provider) {
+  if (provider?.type === "anthropic-compatible") return "anthropic";
+  return undefined;
+}
+
+function withDefaultModelWires(models, provider) {
+  const wire = defaultModelWire(provider);
+  if (!wire) return models;
+  return models.map((model) => (model.wire ? model : { ...model, wire }));
+}
+
+/** Ids still missing effort or an inferable wire — not merely unset on a listed model. */
+function modelsNeedingMeasurement(provider) {
+  if (!provider || (provider.type !== "openai-compatible" && provider.type !== "anthropic-compatible")) return [];
+  const ollama = isOllamaProvider(provider);
+  return withDefaultModelWires(modelsOf(provider), provider)
+    .filter((model) => {
+      if (ollama && Array.isArray(model.effortLevels) && model.effortLevels.length === 0) return true;
+      if (model.effortLevels === undefined) return true;
+      if (!model.wire) return true;
+      return false;
+    })
+    .map((model) => model.id);
+}
+
+/**
  * Whether this provider is Ollama (the local daemon or the cloud endpoint).
  *
  * Ollama states a model's thinking levels and context length in its own `/api/show`, beside the
@@ -3468,11 +3561,7 @@ function isOllamaProvider(provider) {
  * Ollama's empty ladder is the exception — see `isOllamaProvider`.
  */
 async function startMeasurement(providerName, provider) {
-  if (!provider || (provider.type !== "openai-compatible" && provider.type !== "anthropic-compatible")) return;
-  const ollama = isOllamaProvider(provider);
-  const models = modelsOf(provider)
-    .filter((model) => !model.wire || !model.effortLevels || (ollama && Array.isArray(model.effortLevels) && model.effortLevels.length === 0))
-    .map((model) => model.id);
+  const models = modelsNeedingMeasurement(provider);
   if (models.length === 0) return;
   let jobId;
   try {
@@ -5100,11 +5189,18 @@ function modelOverrideFields(model) {
 // measurement may have landed since. So a model the router already has keeps the router's values.
 function withSavedModelFields(models, saved, refreshedEfforts) {
   const known = new Map(modelsOf(saved).map((model) => [model.id, model]));
-  return models.map(model => ({
-    ...model,
-    ...modelOverrideFields(known.get(model.id) || {}),
-    ...(refreshedEfforts?.has(model.id) ? { effortLevels: refreshedEfforts.get(model.id) } : {}),
-  }));
+  return models.map(model => {
+    const savedModel = known.get(model.id) || {};
+    const fields = modelOverrideFields(savedModel);
+    // An empty ladder saved before the gateway's list was read is not a decision: the fresh list's
+    // own levels replace it. A non-empty saved ladder still wins.
+    if (Array.isArray(fields.effortLevels) && fields.effortLevels.length === 0 && Array.isArray(model.effortLevels) && model.effortLevels.length > 0) delete fields.effortLevels;
+    return {
+      ...model,
+      ...fields,
+      ...(refreshedEfforts?.has(model.id) ? { effortLevels: refreshedEfforts.get(model.id) } : {}),
+    };
+  });
 }
 function modelChecklist(models, checked, options = {}) {
   models = [...models];
@@ -5923,6 +6019,23 @@ function openProviderForm(options) {
     hasModelEffortData({ models: initialModels }) ? null : el("small", { text: t("providers.effortLevels", { levels: providerEffortLevels.length ? providerEffortLevels.join(" · ") : t("providers.effortNone") }) }),
     modelsBox,
   ]);
+  // Which model the connection test calls. Empty means the first ticked one, as before; a gateway
+  // whose first model is slow to answer (magpie's Cursor models) then failed the test's time limit
+  // while every real turn on it worked.
+  const probeModelSelect = el("select", {});
+  function refreshProbeModels() {
+    if (isChatgpt) return;
+    const picker = modelArea.querySelector(".model-picker");
+    const ids = (picker && picker.selected ? picker.selected() : foundModels).map((model) => model.id);
+    // A saved choice that is no longer ticked stays selectable, so opening the form does not silently drop it.
+    const saved = probeModelSelect.value || (existing && existing.probeModel) || "";
+    if (saved && !ids.includes(saved)) ids.unshift(saved);
+    const keep = probeModelSelect.dataset.touched ? probeModelSelect.value : saved;
+    probeModelSelect.replaceChildren(selectOption("", t("providers.probeModelAuto")), ...ids.map((id) => selectOption(id, id)));
+    probeModelSelect.value = keep && ids.includes(keep) ? keep : "";
+  }
+  probeModelSelect.addEventListener("change", () => { probeModelSelect.dataset.touched = "1"; });
+  const probeModelField = isChatgpt ? null : inputRow(t("providers.probeModel"), probeModelSelect, t("providers.probeModelHelp"));
   const result = el("div", { class: "probe-result" });
   const probeButton = el("button", { class: "btn secondary", type: "button", text: t("providers.check") });
   const advanced = el("details", { class: "details" });
@@ -6012,6 +6125,7 @@ function openProviderForm(options) {
     !isChatgpt ? probeButton : null,
     result,
     modelArea,
+    probeModelField,
     el("label", { class: "check picker-check" }, [pickerInput, el("span", { text: t("providers.showInPicker") })]),
     pickerModeOn() ? null : hint(t("providers.pickerOffHint")),
     advanced,
@@ -6048,27 +6162,32 @@ function openProviderForm(options) {
       // A vendor that asks for a session header keys its prompt cache on it, so carry it from the
       // preset rather than leaving the user to discover the bill.
       ...(preset && preset.sessionHeader ? { sessionHeader: preset.sessionHeader } : {}),
+      ...(probeModelSelect.value ? { probeModel: probeModelSelect.value } : {}),
       ...(openAiNow() ? { wire: wireNow(), caps: { effortLevels: (preset && preset.effortLevels) || [], reasoning: preset && preset.effortLevels && preset.effortLevels.length ? "effort" : "none" } } : {}),
       ...(Object.keys(readHeaders()).length ? { headers: readHeaders() } : {}),
     };
   }
   function probeDraft() {
     const d = draftProvider();
-    if (preset) { d.modelsUrl = preset.modelsUrl; d.modelsAuthHeader = preset.modelsAuthHeader; d.probeModel = (preset.fallbackModels || [])[0] && preset.fallbackModels[0].id; }
+    // The chosen test model wins over the preset's and the first ticked one. The list is still read.
+    if (probeModelSelect.value) d.probeModel = probeModelSelect.value;
+    if (preset) { d.modelsUrl = preset.modelsUrl; d.modelsAuthHeader = preset.modelsAuthHeader; if (!d.probeModel) d.probeModel = (preset.fallbackModels || [])[0] && preset.fallbackModels[0].id; }
     // With nothing to list models from, test with a model the user ticked rather than a made-up id
     // the provider is bound to refuse.
     else {
       const ticked = modelArea.querySelector(".model-picker").selected();
-      if (ticked.length) d.probeModel = ticked[0].id;
+      if (!d.probeModel && ticked.length) d.probeModel = ticked[0].id;
       // OpenAI-compatible APIs list their models beside the endpoints, so a hand-entered one need
-      // not have every id typed in.
+      // not have every id typed in. An Anthropic-compatible base lists them at /v1/models.
       if (d.type === "openai-compatible" && d.url) d.modelsUrl = `${d.url.replace(/\/+$/, "")}/models`;
+      if (d.type === "anthropic-compatible" && d.url) d.modelsUrl = `${d.url.replace(/\/+$/, "")}/v1/models`;
     }
     return d;
   }
   let modelsListed = Boolean(existing);
   let modelsEdited = false;
-  modelArea.addEventListener("change", () => { modelsEdited = true; });
+  modelArea.addEventListener("change", () => { modelsEdited = true; refreshProbeModels(); });
+  refreshProbeModels();
   async function runProbe() {
     const draft = probeDraft();
     if (!draft.url || !/^https?:\/\//.test(draft.url)) { toast(t("providers.urlRequired"), true); return; }
@@ -6095,11 +6214,13 @@ function openProviderForm(options) {
     modelArea.querySelector(".model-picker").replaceWith(modelChecklist(foundModels, keep, checklistOptions));
     const listHint = listed ? (foundModels.length > 12 ? t("providers.modelsFoundMany") : t("providers.modelsFound")) : preset ? t("providers.modelsFallback") : t("providers.customModelHint");
     modelArea.replaceChildren(el("span", { text: t("providers.models") }), hint(listHint), modelArea.querySelector(".model-picker") || document.createTextNode(""));
+    refreshProbeModels();
   }
   probeButton && probeButton.addEventListener("click", runProbe);
   // Editing a provider that can list models: fetch the full list right away so the saved picks are
-  // shown among everything available, not as a two-entry list.
-  if (existing && !isChatgpt && preset && preset.modelsUrl && existingKey) setTimeout(() => void runProbe(), 0);
+  // shown among everything available, not as a two-entry list. A hand-entered gateway states each
+  // model's effort and context on that list; the saved empty ladders are what an earlier probe left.
+  if (existing && !isChatgpt && existingKey && ((preset && preset.modelsUrl) || (!preset && existing.url))) setTimeout(() => void runProbe(), 0);
   // ChatGPT has no key field and no probe button, so without this the list stayed the built-in
   // fallback and a model OpenAI shipped after this release never appeared. Ask the backend for its
   // catalogue in the background: ticks survive, new models arrive unticked, and a failure just
@@ -6158,7 +6279,7 @@ function openProviderForm(options) {
     // A field the form owns is left to the draft, so clearing it in the form still clears it.
     const formKeys = new Set(isChatgpt
       ? ["type", "auth", "defaultEffort", "identity", "limits", "instructionsAppend", "fast", "models"]
-      : ["type", "url", "identity", "limits", "instructionsAppend", "preset", "sessionHeader", "wire", "headers", "models"]);
+      : ["type", "url", "identity", "limits", "instructionsAppend", "preset", "sessionHeader", "wire", "headers", "models", "probeModel"]);
     const kept = saved ? Object.fromEntries(Object.entries(saved).filter(([key]) => !formKeys.has(key))) : {};
     next.providers[providerName] = applyProviderLabel({ ...kept, ...provider }, providerName, existing ? typedProviderName(typedName, options.name, existing) : typedName);
     // A pooled provider's first key is `headers` and `credentials[0]` at once (the 계정 tab), so a
@@ -6170,6 +6291,20 @@ function openProviderForm(options) {
     applyPickerSelections(next, providerPickerSelections(next, providerName, saved, checkedModels, pickerInput.checked), pickerInput.checked);
     saveButton.disabled = true;
     try {
+      try {
+        const { warnings } = await api("/api/providers/model-id-warnings", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider: providerName, models: provider.models }),
+        });
+        const blocked = (warnings || []).filter((entry) => entry.code === "unroutable");
+        if (blocked.length) {
+          toast(t("providers.modelIdAtBlocked", { ids: blocked.map((entry) => entry.id).join(", ") }), true);
+          return;
+        }
+        const notes = (warnings || []).filter((entry) => entry.code === "would-split");
+        if (notes.length) toast(t("providers.modelIdAtNote", { ids: notes.map((entry) => entry.id).join(", ") }));
+      } catch { /* Router predates this check; saving still works. */ }
       const out = await configRequest(next);
       currentConfig = next;
       selectedProviderName = providerName;
@@ -6178,12 +6313,21 @@ function openProviderForm(options) {
       providersLoaded = false;
       closeModal();
       await loadProviders();
+      // A stale probe failure from before the save can outrank the router's reachable poll until
+      // TTL; re-probe the provider we just wrote so the detail heading matches a manual refresh.
+      probeStates.delete(providerName);
+      const savedProvider = currentConfig?.providers?.[providerName];
+      if (savedProvider) {
+        await probeProvider(providerName, savedProvider, () => {
+          if (selectedProviderName === providerName) renderProviderWorkspace();
+        });
+      }
       configSaved(out, t("common.saved"));
       await offerPickerOn(pickerInput.checked && checkedModels.length > 0);
       // Detached on purpose. Measuring asks every ticked model several questions, which is far
       // longer than a save should take, and a model whose wire is still unknown works exactly as it
       // did before — it is only unmeasured. The result lands in the config when it arrives.
-      void startMeasurement(providerName, next.providers[providerName]);
+      void startMeasurement(providerName, savedProvider || next.providers[providerName]);
     } catch (error) {
       toast(t("common.saveFailed"), true, error.message);
     } finally { saveButton.disabled = false; }

@@ -37,6 +37,7 @@ import { defaultAgentDir, imageLine, withAgentAliases } from "./agents.ts";
 import { DRAIN_FLUSH_MS, flushWithin } from "./append-writer.ts";
 import { fingerprint } from "./fingerprint.ts";
 import { forwardCompatibleHeader, resolveCompatibleCaps, sanitizeForCompatible } from "./compat.ts";
+import { requestedSafeguards, resultsOf, reviewToolUses, SafeguardError, stampResponse } from "./safeguards.ts";
 import { applyIdentityToAnthropicBody, promptAdditions } from "./identity.ts";
 import { anthropicServerToolBackend, webPluginBackend, webSearchBlocks, webSearchErrorBlocks, webSearchMessage, webSearchQuery, webSearchSse, type WebSearchQuery } from "./websearch.ts";
 import { classify, CredentialPool, pinnedCredential, retryAfterMs, ThreadAffinity, type Credential } from "./pool.ts";
@@ -74,7 +75,7 @@ import { attachModPhotos, hintModPhotos, modPhotosFolder, modPhotosRoot, PhotoBl
 import { requestConversationKey, ResponseUsageTap, requestId, type ObservedResponse, type RequestLog, type RequestRecord, type RequestUsage } from "./requestlog.ts";
 import { credentialHeaderValues, redactErrorText, redactHeaders } from "./redact.ts";
 import type { ObservedClaudeCodeAuth } from "./providers/anthropic-observed.ts";
-import { nativeAnthropicHeaders, type ClaudeCodeCredentialReaders } from "./providers/anthropic.ts";
+import { CLAUDE_CODE_IDENTITY, nativeAnthropicHeaders, type ClaudeCodeCredentialReaders } from "./providers/anthropic.ts";
 import { ClaudeAccountAuthPool } from "./providers/anthropic-account-pool.ts";
 import { ClaudeModelCatalog } from "./providers/anthropic-models.ts";
 import { ClaudeUsage, claudeLimitResetMs, claudeModelFamily } from "./providers/anthropic-usage.ts";
@@ -380,9 +381,14 @@ export type Stats = {
   lastMessageEndedAt?: number;
 };
 
+/** The longest one stage of the Auto mode review waits; past it the call is `unavailable`. */
+const SAFEGUARD_TIMEOUT_MS = 20_000;
+
 export class Proxy {
   readonly stats: Stats = { inFlight: 0, messagesInFlight: 0, started: 0, completed: 0, failed: 0 };
   private readonly inFlightSockets = new Set<Duplex>();
+  /** Stamped response tails still being written (safeguards.ts): finished requests a drain must still wait for. */
+  private stampsInFlight = 0;
   /** Set by drain(): new model calls are refused with a retryable 503 so the count can only fall. */
   private draining = false;
   /** Model calls waiting at the hold gate (not yet in `stats`): drain() waits for them too. */
@@ -1039,7 +1045,7 @@ export class Proxy {
     if (released) this.deps.log.info(`drain: released ${released} model call(s) held for a network switch`);
     this.server.close();
     const t0 = Date.now();
-    while ((this.stats.messagesInFlight > 0 || this.held > 0 || this.imagesInFlight > 0) && Date.now() - t0 < maxMs) {
+    while ((this.stats.messagesInFlight > 0 || this.held > 0 || this.imagesInFlight > 0 || this.stampsInFlight > 0) && Date.now() - t0 < maxMs) {
       onProgress?.(this.stats.messagesInFlight);
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -1590,6 +1596,8 @@ export class Proxy {
     const override: Override | null = compactModel && compactDecision
       ? { ...compactDecision, model: compactModel, label: `compact→${compactModel}`, purpose: "compaction" }
       : fetchRoute ? { route: fetchRoute, model: fetchRoute.model, label: `web fetch via ${fetchRoute.provider}`, purpose: "web-fetch" } : null;
+    const safeguardAsk = cfg.autoModeSafeguards === true ? requestedSafeguards(json) : null;
+    const safeguardMessages = safeguardAsk ? json?.messages : undefined;
     const originalBody = body;
     const originalJson = override ? structuredClone(json) : null;
     const originalRecord = { ...record };
@@ -1599,7 +1607,48 @@ export class Proxy {
     const run = async (override: Override | null): Promise<void> => {
       const fetchTarget = override?.route ?? null;
       let attemptDone = false;
-      const res = override ? deferErrorResponse(response, () => attemptDone) : response;
+      const outer = override ? deferErrorResponse(response, () => attemptDone) : response;
+      // Auto mode's server-side review, answered here when a routed model produced the turn. `route` is
+      // read when the response starts, after every fallback has settled.
+      const routedByUs = (): boolean => {
+        // Only a configured provider that is not Anthropic's own: a turn that went to Anthropic carries
+        // the server's real review, and an unrouted one has no provider to name.
+        const provider = record.provider ? cfg.providers[record.provider] : undefined;
+        return !!safeguardAsk && !!provider && provider.type !== "anthropic";
+      };
+      // The client closing before the held tail is written: nobody will read the verdicts.
+      const clientGone = new AbortController();
+      if (safeguardAsk) response.once("close", () => { if (!response.writableFinished) clientGone.abort(); });
+      const res = safeguardAsk
+        ? stampResponse(outer, {
+          active: routedByUs,
+          streaming: json?.stream === true,
+          warn: (message) => log.warn(message),
+          track: () => {
+            this.stampsInFlight++;
+            let released = false;
+            return () => { if (!released) { released = true; this.stampsInFlight--; } };
+          },
+          review: async (uses) => {
+            const started = Date.now();
+            const verdicts = await reviewToolUses(uses, { context: safeguardAsk.context, messages: safeguardMessages, signal: clientGone.signal, warn: (message) => log.warn(message), call: async (stage, system, user, signal) => {
+              try {
+                return await this.safeguardCall(stage, system, user, signal);
+              } catch (error) {
+                // The verdict only carries a reason; the cause is here, for "why am I still asked".
+                log.warn(`SAFEGUARDS stage ${stage} ${error instanceof SafeguardError ? error.reason : "error"}: ${(error as Error).message}`);
+                throw error;
+              }
+            } });
+            const values = Object.values(verdicts);
+            const why = new Map<string, number>();
+            for (const v of values) if (v.type === "unavailable") why.set(v.reason, (why.get(v.reason) ?? 0) + 1);
+            const unavailable = why.size ? ` (${[...why].map(([reason, n]) => `${reason}:${n}`).join(",")})` : "";
+            log.info(`SAFEGUARDS ${record.provider ?? "-"}/${record.target ?? "-"} calls=${uses.length} flagged=${values.filter((v) => v.type === "evaluated" && v.outcome === "flagged").length} unavailable=${[...why.values()].reduce((a, b) => a + b, 0)}${unavailable} ${Date.now() - started}ms`);
+            return resultsOf(verdicts);
+          },
+        })
+        : outer;
       const finish: typeof complete = (status, bytes, note, failed, extra) => {
         if (attemptDone) return;
         if (override && !response.headersSent && !response.destroyed && !req.aborted && (Number(status) < 200 || Number(status) >= 300 || !Number.isFinite(Number(status)))) {
@@ -2602,6 +2651,8 @@ export class Proxy {
         // and decompress whatever comes back before editing.
         if (lk in target.extraHeaders || (lk === "user-agent" && targetSetsUserAgent) || target.dropHeaders?.has(lk) || target.dropHeaderPrefixes?.some((prefix) => lk.startsWith(prefix))) continue;
         if (target.dropClientAuth && CLIENT_AUTH.has(lk)) continue;
+        // A response the router stamps has to be readable: ask the provider for it uncompressed.
+        if (lk === "accept-encoding" && safeguardAsk && route && cfg.providers[route.provider]?.type !== "anthropic") continue;
         // Anthropic beta flags opt into features most compatible providers have not implemented.
         if (compatCaps && !forwardCompatibleHeader(lk, compatCaps)) {
           compatChanges.push("anthropic-beta");
@@ -3160,6 +3211,150 @@ export class Proxy {
       }
     };
     await run(override);
+  }
+
+  /**
+   * Where one stage of the Auto mode review goes. A side the settings name goes there. A side left on
+   * "Claude Code default" goes where the CLI's own classifier request would: Sonnet 5 through ordinary
+   * routing, or the Claude account pool when nothing routes it elsewhere. The first stage follows the
+   * second's target when only that one is set, as the classifier requests themselves do.
+   */
+  private safeguardTarget(cfg: Config, stage: 1 | 2): { provider: string; model: string; effort?: string } | null {
+    const settings = cfg.autoModeClassifier;
+    const rest = settings && settings.provider !== undefined && settings.model !== undefined
+      ? { provider: settings.provider, model: settings.model, ...(settings.effort !== undefined ? { effort: settings.effort } : {}) } : undefined;
+    const first = settings?.stage1;
+    const own = stage === 1
+      ? (first === undefined ? rest : first === "native" ? undefined : first)
+      : rest;
+    if (own) return { provider: own.provider, model: own.model, ...(own.effort !== undefined ? { effort: own.effort } : {}) };
+    const model = "claude-sonnet-5";
+    const decision = decide(model, {}, cfg, "turn", true);
+    if (decision.route) return { provider: decision.route.provider, model: decision.route.model, ...(decision.route.effort ? { effort: decision.route.effort } : {}) };
+    const pool = Object.entries(cfg.providers).find(([, provider]) => provider.type === "anthropic" && provider.accountPool === true);
+    return pool ? { provider: pool[0], model } : null;
+  }
+
+  /** One non-streaming Messages call for the Auto mode review. Resolves to the reply text. */
+  private async safeguardCall(stage: 1 | 2, system: string, user: string, signal?: AbortSignal): Promise<string> {
+    const cfg = this.deps.config();
+    const target = this.safeguardTarget(cfg, stage);
+    const configured = target ? cfg.providers[target.provider] : undefined;
+    if (!target || !configured) throw new SafeguardError("error", "no review target: add a Claude account-pool provider or name a classifier");
+    const provider = providerFor(configured, target.model);
+    let host: string;
+    let port: number;
+    let basePath = "";
+    let protocol: "http:" | "https:" = "https:";
+    let headers: Record<string, string>;
+    let agent: http.Agent | https.Agent;
+    let pooled: Credential | undefined;
+    let poolName: string | undefined;
+    let claudePooled = false;
+    let poolScope: string | undefined;
+    let identity = false;
+    if (provider.type === "anthropic") {
+      if (provider.accountPool) {
+        const credentials = await this.claudeAccounts.credentials();
+        if (credentials.length === 0) throw new SafeguardError("error", "no usable Claude account");
+        poolScope = claudeModelFamily(target.model);
+        this.restSpentScopes(target.provider, credentials, poolScope);
+        // Same choice the ordinary path makes: a healthy account ahead of a cooling or spent one.
+        const credential = this.pool.pick(target.provider, credentials, undefined, poolScope) ?? credentials[0]!;
+        headers = credential.headers;
+        pooled = credential;
+        poolName = target.provider;
+        claudePooled = true;
+        // The subscription's sign-in is for Claude Code: its requests open with that identity.
+        identity = true;
+      } else {
+        headers = nativeAnthropicHeaders(provider);
+      }
+      host = cfg.upstream;
+      port = this.deps.upstreamPort ?? 443;
+      agent = this.deps.upstreamAgent ?? this.agentFor(target.provider, "https:");
+    } else if (provider.type === "anthropic-compatible") {
+      const url = new URL(provider.url);
+      protocol = url.protocol === "https:" ? "https:" : "http:";
+      host = url.hostname;
+      port = Number(url.port) || (protocol === "https:" ? 443 : 80);
+      basePath = url.pathname.replace(/\/+$/, "");
+      const credentials = this.credentialsOf(target.provider, provider);
+      if (credentials.length === 0) throw new SafeguardError("error", `no usable credentials for ${target.provider}`);
+      const credential = this.pool.pick(target.provider, credentials) ?? credentials[0]!;
+      headers = credential.headers;
+      pooled = credential;
+      poolName = target.provider;
+      agent = this.agentFor(target.provider, protocol, url.hostname);
+    } else {
+      throw new SafeguardError("error", `${target.provider} is a ${provider.type} provider; the review needs a Claude or Anthropic-compatible target`);
+    }
+    const body = Buffer.from(JSON.stringify({
+      model: target.model,
+      max_tokens: stage === 1 ? 1024 : 4096,
+      stream: false,
+      system: identity ? [{ type: "text", text: CLAUDE_CODE_IDENTITY }, { type: "text", text: system }] : system,
+      messages: [{ role: "user", content: user }],
+      ...(target.effort ? { output_config: { effort: target.effort } } : {}),
+    }));
+    const lib = protocol === "https:" ? https : http;
+    const reply = await new Promise<{ status: number; text: string; headers: http.IncomingHttpHeaders }>((resolveP, reject) => {
+      const request = lib.request({
+        protocol, hostname: host, port, method: "POST", path: `${basePath}/v1/messages`, agent,
+        signal: signal ? AbortSignal.any([AbortSignal.timeout(SAFEGUARD_TIMEOUT_MS), signal]) : AbortSignal.timeout(SAFEGUARD_TIMEOUT_MS),
+        headers: { "anthropic-version": "2023-06-01", ...headers, "content-type": "application/json", accept: "application/json", "content-length": String(body.length), "accept-encoding": "identity" },
+        ...(protocol === "https:" ? { servername: host } : {}),
+      }, (res) => {
+        const parts: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => parts.push(chunk));
+        res.on("end", () => resolveP({ status: res.statusCode ?? 0, text: Buffer.concat(parts).toString("utf8"), headers: res.headers }));
+        res.on("error", reject);
+      });
+      request.once("error", reject);
+      request.end(body);
+    }).catch((error: Error) => {
+      // A client that went away says nothing about the credential; any other failure before an
+      // answer is a connect failure, charged as one (status 0).
+      if (pooled && poolName && !signal?.aborted) this.pool.penalise(poolName, pooled.id, 0);
+      throw new SafeguardError(error.name === "TimeoutError" || error.name === "AbortError" ? "timeout" : "error", error.message);
+    });
+    // Charge the answer the way the ordinary path does, so a rate-limited or rejected review
+    // credential rests and the next review picks a healthy one instead of failing on the first.
+    if (pooled && poolName) {
+      const retryMs = retryAfterMs(reply.headers);
+      if (claudePooled) {
+        const claudeLimitMs = reply.status === 429 ? claudeLimitResetMs(reply.headers) : undefined;
+        const scope = reply.status === 429 && claudeLimitMs === undefined ? poolScope : undefined;
+        const restMs = claudeLimitMs !== undefined ? Math.max(retryMs ?? 0, claudeLimitMs) : retryMs;
+        if (reply.status >= 400) {
+          this.pool.penalise(poolName, pooled.id, reply.status, restMs, reply.text, scope);
+          if (reply.status === 401) this.claudeAccounts.reject(pooled.id);
+        } else if (reply.status > 0) {
+          this.pool.succeed(poolName, pooled.id, poolScope);
+        }
+        this.claudeAccounts.noteAnswer(pooled.id, reply.status);
+        this.claudeUsage.observeAnswer(pooled.id.split(":", 1)[0]!, reply.headers, pooled.headers);
+      } else if (reply.status >= 400) {
+        this.pool.penalise(poolName, pooled.id, reply.status, retryMs, reply.text);
+      } else if (reply.status > 0) {
+        this.pool.succeed(poolName, pooled.id);
+      }
+    }
+    if (reply.status < 200 || reply.status >= 300) {
+      // Only a 400/413 can mean the review prompt was too long. A 429 body ("rate limit exceeded")
+      // contains "exceed" too; reading it as input_too_long hides the real cause in the log.
+      const tooLong = (reply.status === 400 || reply.status === 413) && /too long|context|prompt is too|exceed/i.test(reply.text);
+      throw new SafeguardError(tooLong ? "input_too_long" : "error", `${target.provider} answered ${reply.status}`);
+    }
+    let message: { content?: unknown; stop_reason?: unknown };
+    try {
+      message = JSON.parse(reply.text) as typeof message;
+    } catch {
+      throw new SafeguardError("error", "unreadable reply");
+    }
+    if (message.stop_reason === "refusal") throw new SafeguardError("refused", `${target.model} declined to review`);
+    const blocks = Array.isArray(message.content) ? message.content : [];
+    return blocks.map((block: { type?: string; text?: string }) => (block?.type === "text" && typeof block.text === "string" ? block.text : "")).join("");
   }
 
   /**

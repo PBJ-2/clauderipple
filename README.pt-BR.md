@@ -160,6 +160,12 @@ configurou e para mais nenhum lugar, e as credenciais ficam no seu diretório ho
 
 Execute `clauderipple direct on` (num checkout: `npm run cli -- direct on`), ou clique em **Usar a conexão padrão do Claude** (o botão no topo da página **Clientes** do painel). O Claude Desktop e o Claude Code deixam então de passar pelo ClaudeRipple; o roteador, o certificado e suas configurações ficam onde estão. Feche o Claude Desktop por completo e abra de novo, e inicie novas sessões do Claude Code: ambos leem a conexão só ao iniciar. O ClaudeRipple nunca os fecha, abre nem reinicia por você; você decide quando. `clauderipple direct off`, ou o mesmo botão, volta atrás. Enquanto está ativado, os outros modelos ficam indisponíveis. O painel separa duas coisas: o que as configurações dizem e o que está em vigor (uma verificação ao vivo do caminho pelo ClaudeRipple e quando a última requisição passou por ele).
 
+### O ClaudeRipple não está rodando e o Claude Code não abre. Como recupero o Claude?
+
+Enquanto o `settings.json` apontar para o ClaudeRipple, o Claude Code precisa do roteador ativo, inclusive para os modelos oficiais. Num terminal comum (não dentro do Claude Code), inicie-o de novo (`npm start`) ou volte à conexão própria do Claude com `npm run cli -- direct on`, que só edita arquivos locais e funciona com o roteador parado. Depois reabra o Claude você mesmo.
+
+Se nem isso puder ser executado (por exemplo, o checkout não existe mais), abra `~/.claude/settings.json` e apague `HTTPS_PROXY` e `NODE_EXTRA_CA_CERTS` do bloco `env`; os arquivos `settings.json.bak-clauderipple-*` ao lado são cópias anteriores para comparar. Reabra o Claude depois.
+
 ### E se api.anthropic.com só for acessível por um proxy (Clash, um gateway corporativo)?
 
 Diga isso no `config.json` (`clauderipple config` mostra o caminho) e reinicie:

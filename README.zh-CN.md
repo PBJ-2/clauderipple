@@ -114,6 +114,12 @@ Claude Desktop 已经提供了使用其他模型的官方方式——**推理网
 
 运行 `clauderipple direct on`（在源码检出里用 `npm run cli -- direct on`），或者点击管理页**客户端**页面顶部的**切换到 Claude 默认连接**。之后 Claude Desktop 和 Claude Code 都不再经过 ClaudeRipple；路由器、证书和你的设置原样保留。请完全退出 Claude Desktop 再重新打开，并新开 Claude Code 会话：两者都只在启动时读取连接设置。ClaudeRipple 不会替你关闭、启动或重启它们，何时操作由你决定。`clauderipple direct off` 或同一个按钮可以切回。开启期间无法使用其他模型。管理页把两件事分开显示：设置里写了什么，以及实际生效的情况（实时探测经 ClaudeRipple 的链路，并显示最近一次请求经过它的时间）。
 
+### ClaudeRipple 没在运行，Claude Code 用不了，怎么恢复？
+
+`settings.json` 指向 ClaudeRipple 期间，Claude Code（包括官方模型）都需要路由器在运行。请在普通终端（不要在 Claude Code 里）二选一：重新启动（`npm start`），或用 `npm run cli -- direct on` 切回 Claude 自己的连接——这条命令只改本地文件，路由器没运行也能用。然后自己重新打开 Claude。
+
+如果连这个都跑不了（比如源码目录已经不在），就打开 `~/.claude/settings.json`，把 `env` 里的 `HTTPS_PROXY` 和 `NODE_EXTRA_CA_CERTS` 删掉；同目录下的 `settings.json.bak-clauderipple-*` 是之前的备份，可以对照。改完后重新打开 Claude。
+
 ### 如果 api.anthropic.com 只能通过代理访问（Clash、公司网关）怎么办？
 
 在 `config.json` 里写明（`clauderipple config` 会打印它的路径），然后重启：

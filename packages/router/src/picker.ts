@@ -12,6 +12,7 @@
 
 import type { CliModel, Config } from "./config.ts";
 import { resolve } from "./routing.ts";
+import { modelBase } from "./targets.ts";
 import { clampEffort } from "./compat.ts";
 import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
 import { chatgptModelWindow } from "./providers/chatgpt/windows.ts";
@@ -65,11 +66,11 @@ function narrowThinking(entry: ModelEntry, levels: string[]): void {
 /** Resolve aliases/routes before advertising an entry; a chat-looking alias can target a judge. */
 export function chatPickerModels(cfg: Config, keepModels: ReadonlySet<string> = new Set()): CliModel[] {
   return cfg.cli.extraModels
-    .filter(entry => !isJudgeOnlyModel(entry.model) && !isJudgeOnlyModel(resolve(entry.model, {}, cfg)?.model ?? cfg.aliases[entry.model.split("@")[0]!] ?? ""))
+    .filter(entry => !isJudgeOnlyModel(entry.model) && !isJudgeOnlyModel(resolve(entry.model, {}, cfg)?.model ?? cfg.aliases[modelBase(entry.model, cfg)] ?? ""))
     // The Antigravity agent's Orchestrator models are not offered, saved or not (model-policy.ts); only
     // the model of a worker a saved ladder rung still names stays listed (`keepModels`, bootstrap.ts),
     // so Claude Code still takes that worker's model.
-    .filter(entry => keepModels.has(entry.model) || (!isOrchestratorModel(entry.model) && !isOrchestratorModel(resolve(entry.model, {}, cfg)?.model ?? cfg.aliases[entry.model.split("@")[0]!] ?? "")))
+    .filter(entry => keepModels.has(entry.model) || (!isOrchestratorModel(entry.model) && !isOrchestratorModel(resolve(entry.model, {}, cfg)?.model ?? cfg.aliases[modelBase(entry.model, cfg)] ?? "")))
     .map(entry => {
       // A window the operator set on this entry is the one the router advertises, catalogue or not
       // (`pickerWindowOverride`, §4 2026-10-30).
@@ -86,8 +87,8 @@ export function chatPickerModels(cfg: Config, keepModels: ReadonlySet<string> = 
 
 /** The window a provider itself declares for `model`: its `/models` context length, or one set by hand. */
 function declaredModelWindow(cfg: Config, model: string): number | undefined {
-  const base = model.split("@")[0]!;
-  const target = resolve(base, {}, cfg) ?? resolve(cfg.aliases[base] ?? base, {}, cfg);
+  const base = modelBase(model, cfg);
+  const target = resolve(model, {}, cfg) ?? resolve(base, {}, cfg) ?? resolve(cfg.aliases[base] ?? base, {}, cfg);
   if (!target) return undefined;
   const undated = target.model.replace(/-\d{8}$/, "");
   const entry = cfg.providers[target.provider]?.models?.find(m => m.id === target.model || m.id.replace(/-\d{8}$/, "") === undated);
@@ -103,8 +104,8 @@ function declaredModelWindow(cfg: Config, model: string): number | undefined {
  * (docs/ARCHITECTURE.md §4, 2026-10-30).
  */
 export function pickerWindowOverride(cfg: Config, model: string): number | undefined {
-  const base = model.split("@")[0]!;
-  const saved = cfg.cli.extraModels.find(m => m.model.split("@")[0] === base)?.contextWindow;
+  const base = modelBase(model, cfg);
+  const saved = cfg.cli.extraModels.find(m => modelBase(m.model, cfg) === base || m.model === model)?.contextWindow;
   if (!(typeof saved === "number" && Number.isFinite(saved) && saved > 0)) return undefined;
   return saved === declaredModelWindow(cfg, model) ? undefined : saved;
 }
@@ -135,25 +136,25 @@ export function providerModelWindow(cfg: Config, model: string): number | undefi
 export function targetModelWindow(cfg: Config, provider: string, model: string): number | undefined {
   const configured = cfg.providers[provider];
   if (!configured) return undefined;
-  const id = model.split("@")[0]!;
+  const id = modelBase(model, cfg);
   const qualified = `${provider}:${id}`;
   const undated = id.replace(/-\d{8}$/, "");
   // A bare picker entry speaks for this model only when it routes to this very provider and model: a
   // model link can send the bare id to a sibling model of the same provider.
-  const bare = resolve(id, {}, cfg);
-  const picker = pickerWindowOverride(cfg, qualified) ?? (bare?.provider === provider && bare.model.split("@")[0] === id ? pickerWindowOverride(cfg, id) : undefined);
+  const bare = resolve(model, {}, cfg) ?? resolve(id, {}, cfg);
+  const picker = pickerWindowOverride(cfg, qualified) ?? (bare?.provider === provider && bare.model === id ? pickerWindowOverride(cfg, id) : undefined);
   // The exact id first, as `providerFor` dispatches it; another dated revision only when none is exact.
-  const declared = (configured.models?.find(m => m.id === id) ?? configured.models?.find(m => m.id.replace(/-\d{8}$/, "") === undated))?.contextWindow;
+  const declared = (configured.models?.find(m => m.id === model || m.id === id) ?? configured.models?.find(m => m.id.replace(/-\d{8}$/, "") === undated))?.contextWindow;
   const known = picker ?? chatgptModelWindow(cfg, qualified) ?? declared;
   return typeof known === "number" && Number.isFinite(known) && known > 0 ? Math.floor(known) : undefined;
 }
 
 /** Provider-bound capacity, shared by bootstrap's keys and the context-window API. */
 export function resolvedModelWindow(cfg: Config, id: string, nativeWindow?: number): { model: string; provider: string | null; contextWindow: number | null } {
-  const base = id.split("@")[0]!;
-  const route = cfg.routes[base] ?? cfg.routes[base.replace(/-\d{8}$/, "")];
+  const base = modelBase(id, cfg);
+  const route = cfg.routes[base] ?? cfg.routes[id] ?? cfg.routes[base.replace(/-\d{8}$/, "")];
   const target = resolve(id, {}, cfg) ?? (cfg.aliases[base] ? resolve(cfg.aliases[base], {}, cfg) : null);
-  const model = target?.model.split("@")[0] ?? base;
+  const model = target?.model ?? base;
   const provider = target ? cfg.providers[target.provider] : undefined;
   const explicit = target && !cfg.direct.some(d => base.startsWith(d.prefix)) ? route?.contextWindow : undefined;
   // The window the operator set on the picker entry, then the live catalogue, then whatever the
@@ -170,7 +171,7 @@ export type InjectResult = { injected: number; surfaces: { id: string; models: s
 
 /**
  * Mutates `json` in place; returns what was done for logging. `effortFor` names the levels a model
- * takes (by its id without an `@effort` suffix); undefined leaves the template's menu as it is.
+ * takes, given the picker id as stored (it may itself contain `@`); undefined leaves the template's menu as it is.
  */
 export function injectPickerModels(json: Record<string, unknown>, extra: CliModel[], contextWindow?: number, effortFor?: (model: string) => string[] | undefined): InjectResult {
   const result: InjectResult = { injected: 0, surfaces: [] };
@@ -200,7 +201,9 @@ export function injectPickerModels(json: Record<string, unknown>, extra: CliMode
       else delete entry.description;
       for (const k of ["disabled", "disabled_reason", "notice", "selection_notice", "badge", "badge_tooltip", "tooltip", "minimum_tier", "is_default"]) delete entry[k];
       entry.section = "main";
-      const levels = effortFor?.(e.model.split("@")[0]!);
+      // Pass the id whole. The caller knows whether a trailing `@…` is an effort or part of a
+      // declared id such as `cursor/grok-4.7@500k`; cutting here hid that model's own ladder.
+      const levels = effortFor?.(e.model);
       if (levels) narrowThinking(entry, levels);
       surface.models.push(entry);
       // The dashboard writes each id once, but a hand-edited list can repeat one: it is still one row.

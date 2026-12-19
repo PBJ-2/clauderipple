@@ -10,6 +10,7 @@ import type { Config } from "./config.ts";
 import { agentAliases, savedWorkerAgents } from "./agents.ts";
 import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
 import { qualifiedModel } from "./routing.ts";
+import { modelBase, splitModelEffort } from "./targets.ts";
 import { chatPickerModels, pickerWindowOverride, providerModelWindow, resolvedModelWindow } from "./picker.ts";
 import { chatgptModelWindow } from "./providers/chatgpt/windows.ts";
 
@@ -65,7 +66,7 @@ export function agentModelIds(dirs: string[] = [path.join(os.homedir(), ".claude
 }
 
 function routable(id: string, cfg: Config): boolean {
-  const base = id.split("@")[0]!;
+  const base = modelBase(id, cfg);
   if (cfg.cli.extraModels.some((m) => m.model === base)) return true;
   if (cfg.routes[base] || cfg.aliases[base]) return true;
   if (cfg.direct.some((d) => base.startsWith(d.prefix))) return true;
@@ -86,7 +87,8 @@ export function bootstrapModels(cfg: Config, agentDirs?: string[]): ReturnType<t
   const fromAgents = agentIds
     .filter((id) => !known.has(id) && routable(id, { ...cfg, aliases }))
     .map((id) => {
-      const [base, effort] = id.split("@");
+      const base = modelBase(id, { ...cfg, aliases });
+      const effort = splitModelEffort(id, { ...cfg, aliases }).effort;
       const named = cfg.cli.extraModels.find((m) => m.model === base);
       // An "<model>@<effort>" entry is the same model with a different effort, so it has the same window.
       // A window the operator set on the picker entry wins; otherwise the live catalogue wins over
