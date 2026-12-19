@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.88 — 2026-12-19
+
+### Fixed
+
+- **A session started from the phone keeps its permission mode when it moves to the Claude app.**
+  Handing a phone session to the Claude desktop app carried its model and effort but not its
+  permission mode, so a session started with permissions bypassed opened in the app's default mode
+  and asked for approvals on the computer. The phone's mode is now put back on the app session
+  once, as soon as Remote Control can reach it, and checked by the mod. If it cannot be applied or
+  confirmed, the phone says so. A mode you change on the computer afterwards is left alone.
+
 ## 0.12.87 — 2026-12-19
 
 The phone remote, rebuilt around what the mod already sees inside Claude Code. Pair it with Ripple
