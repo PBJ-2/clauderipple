@@ -29,8 +29,10 @@ import type { ActivityChange, ActivityStore } from "./activity-projection.ts";
 
 /** Stop writing to a client whose socket has this much queued; its pump resumes when it drains. */
 const HIGH_WATER = 1024 * 1024;
-/** A reconnecting client further behind than this many frames gets the tail instead of a replay. */
-const CATCHUP_FRAMES = 4;
+/** A reconnecting client further behind than this many bytes of events gets the tail instead of a replay, marked as a
+ * continuation of its epoch (`tail.keepThrough`) so it keeps its rows. It was 4 frames (~1 MB), and the phone replaced
+ * its whole history with the tail: the rows above and the reading place vanished (2026-12-18). */
+const CATCHUP_BYTES = 4 * 1024 * 1024;
 /** Ordinary events wait this long for company, so a burst of them is one `events` frame, not one per event. */
 const BATCH_MS = 80;
 /** Sent at once, with nothing held back: a permission request the phone must answer, and the decision that clears it. */
@@ -108,13 +110,16 @@ interface Client {
   authed: boolean;
   /** the phone's own id from hello: one push subscription per device */
   clientId: string;
+  /** when the socket (direct or relayed channel) opened, for the `[ready]` timing */
+  openedAt: number;
   /** last time this client said the app is visible; 0 once it said hidden */
   visibleAt: number;
   lastRx: number;
   /** session → log epoch and last seq sent to this client */
   attached: Map<string, { epoch: string; seq: number }>;
   pumping: Set<string>;
-  pendingTail: Set<string>;
+  /** session → a tail waiting for the socket to drain, and the continuation it was asked to be (`sendTail`'s keepThrough), kept with the epoch it was asked for */
+  pendingTail: Map<string, { epoch: string; keepThrough?: number }>;
   retries: Map<string, ReturnType<typeof setTimeout>>;
   /** session → the timer of the window holding its ordinary events (BATCH_MS) */
   batches: Map<string, ReturnType<typeof setTimeout>>;
@@ -199,7 +204,7 @@ export class HostServer {
     const desktopProblem = opts.sessions.desktopProblem?.();
     const canWriteAuto = typeof opts.router.setEffortAuto === "function";
     this.hostInfo = { name: opts.hostName, version: opts.version, routerOk: true, queue: true,
-      capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, ...(canWriteAuto ? { effortAuto: true } : {}) },
+      capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, markDoneV1: true, sideChatV1: true, ...(canWriteAuto ? { effortAuto: true } : {}) },
       ...(desktopProblem ? { desktopProblem } : {}) };
     this.http = http.createServer((req, res) => this.serve(req, res));
     this.wss = new WebSocketServer({ noServer: true, maxPayload: FRAME_CAP });
@@ -328,9 +333,10 @@ export class HostServer {
    * up to BATCH_MS, so a burst leaves as one frame. A permission request or decision, or a call that names no
    * event, goes now; whatever the window held goes first, because pump sends from the client's cursor in seq order.
    */
-  onEvent(session: string, event?: SessionEvent): void {
+  onEvent(session: string, event?: SessionEvent, coalesced = false): void {
     const snapshot = this.opts.sessions.summaryOf(session)?.origin === "desktop";
-    const urgent = !event || URGENT_EVENTS.has(event.kind);
+    // Mod words have already waited for company, even when they share an RC key.
+    const urgent = !event || coalesced || URGENT_EVENTS.has(event.kind);
     // A snapshot log keeps its epoch while the transcript only grows, so a phone already on that
     // epoch is sent just the new events; only a rebuilt snapshot (new epoch) restarts from its tail.
     let epoch: string | undefined;
@@ -568,7 +574,8 @@ export class HostServer {
       for (;;) {
         const cursor = c.attached.get(session);
         if (!cursor) break;
-        if (c.pendingTail.has(session) || cursor.epoch !== log.epoch) { this.sendTail(c, session, log); break; }
+        const pending = c.pendingTail.get(session);
+        if (pending || cursor.epoch !== log.epoch) { this.sendTail(c, session, log, pending?.epoch === log.epoch ? pending.keepThrough : undefined); break; }
         if (cursor.seq >= log.lastSeq) break;
         if (c.ws.bufferedAmount >= HIGH_WATER) { this.retryPump(c, session); break; }
         const page = log.readAfter(cursor.seq, undefined, "real", c.features.has("liveThinkingV1"));
@@ -606,6 +613,8 @@ export class HostServer {
     }
     if (!this.opts.sessions.has(session)) { this.send(c, { t: "error", code: "no_session", message: "no such session", session }); return; }
     this.markSeen(c, session);
+    // A new attach supersedes a tail still waiting for the socket: it is asked for again below with its own cursor.
+    c.pendingTail.delete(session);
     // A Mac session may already have approvals waiting from before this attach (or before the
     // host's Remote Control stream connected): fetch them so no approval card is missed.
     void this.opts.sessions.syncBridge(session).catch(error => {
@@ -614,34 +623,49 @@ export class HostServer {
     // Starts the background restatement of a refusal recorded under older rules; returns at once. What it
     // finds is served in place by the log's reads, and reaches this phone as a live event when appended.
     this.opts.sessions.repairFiles(session);
+    const started = performance.now();
+    // Optional calls: a test double of Sessions may not have them.
+    const warm = this.opts.sessions.logWarm?.(session) ?? false;
     const log = this.opts.sessions.log(session);
+    const opened = performance.now() - started;
+    const kind = warm ? "warm" : this.opts.sessions.previewing?.(session) ? "cold-preview" : "cold";
+    const report = (how: string, events: number, bytes: number) =>
+      this.opts.log?.(`[attach] ${session} ${kind} ${Math.round(opened)}ms ${how} events=${events} bytes=${bytes} lastSeq=${log.lastSeq}`);
     c.attached.set(session, c.attached.get(session) ?? { epoch: log.epoch, seq: 0 });
     this.syncWatches();
     if (epoch === log.epoch && afterSeq !== undefined && afterSeq > 0 && afterSeq <= log.lastSeq) {
-      // Resume by seq, unless the gap is so large that replaying it would be slower than starting from the tail.
-      let cursor = afterSeq;
-      let frames = 0;
-      let hasVisible = false;
-      for (; frames < CATCHUP_FRAMES; frames++) {
-        const page = log.readAfter(cursor, undefined, "real", c.features.has("liveThinkingV1"));
-        hasVisible ||= page.events.some(event => !undrawn(event, c.features));
-        if (!page.more) break;
-        cursor = page.events.length ? page.events[page.events.length - 1]!.seq : log.lastSeq;
-      }
-      if (frames < CATCHUP_FRAMES) {
+      // Resume by seq: the phone keeps its rows and is sent exactly what it missed, unless the gap is so large that
+      // replaying it would be slower than a tail (which then says it continues the phone's epoch).
+      const liveThinking = c.features.has("liveThinkingV1");
+      const gap = log.bytesAfter(afterSeq, CATCHUP_BYTES, liveThinking);
+      if (gap <= CATCHUP_BYTES) {
+        let cursor = afterSeq;
+        let hasVisible = false;
+        for (;;) {
+          const page = log.readAfter(cursor, undefined, "real", liveThinking);
+          hasVisible ||= page.events.some(event => !undrawn(event, c.features));
+          if (hasVisible || !page.more) break;
+          cursor = page.events.length ? page.events[page.events.length - 1]!.seq : log.lastSeq;
+        }
         c.attached.set(session, { epoch: log.epoch, seq: afterSeq });
         // Already up to date: say so, or a reader showing its own saved copy cannot tell that the
         // copy is the computer's current one until something new happens.
         if (!hasVisible) {
           c.attached.set(session, { epoch: log.epoch, seq: log.lastSeq });
           this.send(c, { t: "events", session, epoch: log.epoch, events: [], more: false });
+          report("current", 0, 0);
           return;
         }
         this.pump(c, session);
+        report(`resume from=${afterSeq}`, log.lastSeq - afterSeq, gap);
         return;
       }
+      const sent = this.sendTail(c, session, log, afterSeq);
+      report(`tail keepThrough=${afterSeq}`, sent.events, sent.bytes);
+      return;
     }
-    this.sendTail(c, session, log);
+    const sent = this.sendTail(c, session, log);
+    report("tail", sent.events, sent.bytes);
   }
 
   private retryPump(c: Client, session: string): void {
@@ -681,12 +705,19 @@ export class HostServer {
     if (changed) this.syncWatches();
   }
 
-  private sendTail(c: Client, session: string, log: ReturnType<Sessions["log"]>): void {
-    if (c.ws.readyState !== c.ws.OPEN || !c.attached.has(session)) return;
+  /**
+   * The newest page. `keepThrough`: the phone resumed this epoch from that seq and the gap was too big to replay, so the
+   * tail says it continues the phone's copy (the phone merges rather than replaces). Returns what was sent.
+   */
+  private sendTail(c: Client, session: string, log: ReturnType<Sessions["log"]>, keepThrough?: number): { events: number; bytes: number } {
+    if (c.ws.readyState !== c.ws.OPEN || !c.attached.has(session)) return { events: 0, bytes: 0 };
     if (c.ws.bufferedAmount >= HIGH_WATER) {
-      c.pendingTail.add(session);
+      // Later (from pump) with the same continuation while the log still has the epoch it was asked for: the phone's
+      // copy is that epoch's, so a plain tail would make it replace rows it still holds. A newer attach or another
+      // epoch drops it (attachLog, pump).
+      c.pendingTail.set(session, { epoch: log.epoch, ...(keepThrough !== undefined ? { keepThrough } : {}) });
       this.retryPump(c, session);
-      return;
+      return { events: 0, bytes: 0 };
     }
     c.pendingTail.delete(session);
     const liveThinking = c.features.has("liveThinkingV1");
@@ -694,14 +725,18 @@ export class HostServer {
     // A full page of live progress can otherwise leave a legacy phone with no first seq to page from.
     for (let more = 0; more < 16 && tail.hasOlder && tail.events.length && tail.events.every(event => undrawn(event, c.features)); more++) tail = log.before(tail.events[0]!.seq, undefined, liveThinking);
     c.attached.set(session, { epoch: log.epoch, seq: log.lastSeq });
-    this.send(c, { t: "events", session, epoch: log.epoch, events: tail.events, more: false, tail: { hasOlder: tail.hasOlder } });
+    // A preview of a big transcript's end has the rest of the conversation still being read: older pages exist.
+    const hasOlder = tail.hasOlder || !!this.opts.sessions.previewing?.(session);
+    const msg: HostMsg = { t: "events", session, epoch: log.epoch, events: tail.events, more: false, tail: { hasOlder, ...(keepThrough !== undefined ? { keepThrough } : {}) } };
+    this.send(c, msg);
+    return { events: tail.events.length, bytes: Buffer.byteLength(JSON.stringify(tail.events)) };
   }
 
   // ---- sockets --------------------------------------------------------------------------------
 
   /** A phone connected, directly or through the relay; it must say hello with the token within 10 s. */
   connected(ws: Peer): void {
-    const c: Client = { ws, authed: false, clientId: "", visibleAt: 0, lastRx: Date.now(), attached: new Map(), pumping: new Set(), pendingTail: new Set(), retries: new Map(), batches: new Map(), sessionsRetry: null, features: new Set() };
+    const c: Client = { ws, authed: false, clientId: "", openedAt: performance.now(), visibleAt: 0, lastRx: Date.now(), attached: new Map(), pumping: new Set(), pendingTail: new Map(), retries: new Map(), batches: new Map(), sessionsRetry: null, features: new Set() };
     this.clients.add(c);
     const helloTimer = setTimeout(() => { if (!c.authed) ws.close(4001, "hello"); }, 10_000);
     ws.on("message", (data) => {
@@ -779,7 +814,11 @@ export class HostServer {
         c.authed = true;
         c.clientId = clientId;
         c.features = clientFeatures(msg.features);
-        this.send(c, { t: "ready", host: this.hostInfo, sessions: this.listed(), groups: this.opts.sessions.groups() });
+        const hello = performance.now();
+        const sessions = this.listed();
+        this.send(c, { t: "ready", host: this.hostInfo, sessions, groups: this.opts.sessions.groups() });
+        const ready = performance.now();
+        this.opts.log?.(`[ready] ${clientId ? clientId.slice(0, 8) : "-"} hello->ready ${Math.round(ready - hello)}ms open->ready ${Math.round(ready - c.openedAt)}ms sessions=${sessions.length}`);
       } else {
         this.send(c, { t: "denied", reason: "token" });
         c.ws.close(4003, "denied");
@@ -810,6 +849,10 @@ export class HostServer {
       case "unread":
         try { s.markUnread(msg.session); }
         catch (e) { this.send(c, { t: "error", code: "unread", message: (e as Error).message, session: msg.session }); }
+        return;
+      case "done":
+        try { s.markDone(msg.session); }
+        catch (e) { this.send(c, { t: "error", code: "done", message: (e as Error).message, session: msg.session }); }
         return;
       case "history": {
         if (!s.has(msg.session)) return;
@@ -845,6 +888,9 @@ export class HostServer {
         }
         return;
       case "send": {
+        const session = typeof msg.session === "string" ? msg.session.slice(0, 8).replace(/[^\w-]/g, "_") : "?";
+        const item = typeof msg.clientMsgId === "string" && /^[\w-]{1,100}$/.test(msg.clientMsgId) ? msg.clientMsgId : "?";
+        this.opts.log?.(`[send] recv s=${session} item=${item} sentAt=${Number.isSafeInteger(msg.sentAt) ? msg.sentAt : "-"} at=${Date.now()}`);
         try {
           const desktop = s.list().some(session => session.id === msg.session && session.origin === "desktop");
           const id = await s.orderedSend(msg.session, msg.clientMsgId, msg.text, msg.attachments, msg.behavior);
@@ -946,7 +992,7 @@ export class HostServer {
         const paddingAt = data.indexOf("=");
         const bytes = data.length / 4 * 3 - padding;
         if (!data || data.length % 4 !== 0 || (paddingAt !== -1 && paddingAt !== data.length - padding) || bytes > ATTACHMENT_CAP) throw new Error("Invalid attachment bytes.");
-        return { blob: s.log(op.session).image(data) };
+        return { blob: s.log(op.session).upload(data) };
       }
       case "models": {
         if (!this.models || Date.now() - this.models.at > 30_000) this.models = { at: Date.now(), data: await this.opts.router.models() };
@@ -993,6 +1039,7 @@ export class HostServer {
       case "queue_remove": return s.removeQueued(op.session, op.id);
       case "queue_send": return { session: await s.sendQueued(op.session, op.id, { interrupt: op.interrupt === true }) };
       case "queue_resume": s.resumeQueue(op.session); return null;
+      case "side_chat": return { session: await s.sideChat(op.session, op.clientMsgId, op.text) };
       case "blob": {
         if (!s.has(op.session)) throw new Error("no such session");
         const offset = op.offset ?? 0;

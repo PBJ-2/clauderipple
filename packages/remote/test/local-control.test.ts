@@ -189,6 +189,38 @@ test("rotate immediately drops authenticated sockets, clears push, and refuses t
   assert.equal(new URLSearchParams(new URL(pairing.url).hash.slice(1)).get("pair"), f.cfg.token);
 });
 
+test("held reads wake for offers, steers and stops; a legacy read never waits", async t => {
+  const f = await fixture(t);
+  const samples: number[] = [];
+  for (let i = 0; i < 30; i++) {
+    const sessionId = `held-${i}`, itemId = `offer-${i}`, stop = i % 3 === 2;
+    const read = f.call(`inbox?session=${sessionId}&caps=steer,wait${stop ? ",stops" : ""}`);
+    for (let n = 0; n < 200 && !f.inbox.present(sessionId, Date.now()); n++) await delay(2);
+    assert.ok(f.inbox.present(sessionId, Date.now()));
+    if (stop) {
+      assert.ok(f.inbox.busy(sessionId, Date.now()));
+      void f.inbox.offer({ sessionId, itemId: `later-${i}`, text: "queued", offeredAt: Date.now() }, 5000);
+      await delay(5);
+    }
+    const start = performance.now();
+    const offered = f.inbox.offer({ sessionId, itemId, text: "", offeredAt: Date.now(), ...(stop ? { kind: "abort" } : i % 3 ? { steer: true } : {}) }, 1000);
+    const body = await (await read).json() as { wait?: boolean; offers: { itemId: string; rev: number }[] };
+    assert.equal(body.wait, true);
+    assert.deepEqual(body.offers.map(o => o.itemId), [itemId]);
+    assert.equal((await f.call("inbox/claim", { itemId, rev: body.offers[0]!.rev })).status, 200);
+    samples.push(performance.now() - start);
+    assert.equal(await offered, "claimed");
+    f.inbox.result(itemId, "submitted");
+  }
+  samples.sort((a, b) => a - b);
+  t.diagnostic(`loopback offer→claim n=30 p50=${samples[15]!.toFixed(2)}ms p90=${samples[27]!.toFixed(2)}ms`);
+  assert.ok(samples[15]! < 100);
+  assert.equal(f.logs.filter(line => line.includes("steer=1")).length, 30);
+  const start = performance.now();
+  assert.equal((await f.call("inbox?session=legacy&caps=steer")).status, 200);
+  assert.ok(performance.now() - start < 1000);
+});
+
 test("inbox routes authenticate, validate and enforce first-wins without logging text", async t => {
   const f = await fixture(t);
   const offered = f.inbox.offer({ sessionId: "cli-1", itemId: "item-1", text: "private inbox text", offeredAt: 123 }, 1000);

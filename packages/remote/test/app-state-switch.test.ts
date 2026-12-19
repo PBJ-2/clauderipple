@@ -368,7 +368,7 @@ test("both projections come from one list pass: the app's unread set is read onc
   let reads = 0;
   const read = SidebarStorage.prototype.read;
   t.after(() => { SidebarStorage.prototype.read = read; });
-  SidebarStorage.prototype.read = function (this: SidebarStorage, ...args: Parameters<SidebarStorage["read"]>) { reads++; return read.apply(this, args); };
+  SidebarStorage.prototype.read = function (this: SidebarStorage, ...args: Parameters<SidebarStorage["read"]>) { if (args[0] === "epitaxy-unread-v1") reads++; return read.apply(this, args); };
   r.clock.now += 3_001;
   const list = f.sessions.list();
   assert.equal(reads, 1);
@@ -414,4 +414,84 @@ test("a fresh needs_input or working row does not keep the app's ask from going 
   f.registry.get(CLI)!.status = "busy";
   r.send([appRow({ state: "idle" })]);
   assert.equal(working(CLI), true, "the registry says busy");
+});
+
+// ---- mark done (markDoneV1, S3 2026-12-18) ----------------------------------------------------------------------
+
+test("mark done: a failed, unread or asked session reads as done on both views until its next activity", t => {
+  const r = reporter();
+  const f = appSession(t, r.directory, () => r.clock.now);
+  for (const [state, before] of [["failed", "failed"], ["needs_input", "input"], ["unread", "review"]] as const) {
+    r.send([appRow({ state, activityAt: r.clock.now - 1_000 })]);
+    assert.equal(sessionGroup(f.row()), before, state);
+    f.sessions.markDone(CLI);
+    assert.equal(sessionGroup(f.row()), "done", `${state}: marked done`);
+    assert.equal(sessionGroup(f.old()), "done", `${state}: an older phone agrees`);
+    // The PC keeps its own mark (no mod took the done): the phone's mark stands through later reports.
+    r.send([appRow({ state, activityAt: r.clock.now - 1_000 })]);
+    assert.equal(sessionGroup(f.row()), "done", `${state}: stands while the app keeps its dot`);
+    // The session's next activity ends it: the next failure, finish or question shows again.
+    r.clock.now += 10_000;
+    r.send([appRow({ state, activityAt: r.clock.now })]);
+    assert.equal(sessionGroup(f.row()), before, `${state}: new activity shows again`);
+  }
+});
+
+test("mark done survives a restart and mark unread takes it back", t => {
+  const r = reporter();
+  const f = appSession(t, r.directory, () => r.clock.now);
+  r.send([appRow({ state: "failed", activityAt: r.clock.now - 1_000 })]);
+  f.sessions.markDone(CLI);
+  const dir = (f.sessions as unknown as { opts: { dir: string } }).opts.dir;
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, "list-state.json"), "utf8")) as { done?: Record<string, number> };
+  assert.equal(typeof saved.done?.[CLI], "number", "kept in list-state.json");
+  f.sessions.markUnread(CLI);
+  assert.notEqual(sessionGroup(f.row()), "done");
+  const after = JSON.parse(fs.readFileSync(path.join(dir, "list-state.json"), "utf8")) as { done?: Record<string, number> };
+  assert.equal(after.done?.[CLI], undefined);
+});
+
+test("mark done asks the session's own mod to mark the PC row completed, only a mod that announced it", t => {
+  const r = reporter();
+  const f = appSession(t, r.directory, () => r.clock.now);
+  r.send([appRow({ state: "failed", activityAt: r.clock.now - 1_000 })]);
+  f.sessions.modInbox.listen(CLI, r.clock.now, ["command", "steer"]);
+  f.sessions.markDone(CLI);
+  assert.deepEqual(f.sessions.modInbox.pending(CLI), [], "an older mod is offered nothing (it would submit the empty text)");
+  f.sessions.modInbox.listen(CLI, r.clock.now, ["command", "steer", "done"]);
+  f.sessions.markDone(CLI);
+  const offers = f.sessions.modInbox.pending(CLI);
+  assert.deepEqual(offers.map(offer => [offer.kind, offer.text]), [["done", ""]]);
+  assert.equal(f.sessions.modInbox.claim(offers[0]!.itemId), true, "claimed without touching the send queue");
+  assert.equal(sessionGroup(f.row()), "done");
+});
+
+// ---- side chat (sideChatV1, S3 2026-12-18) on a Claude app session ------------------------------------------------
+
+test("a side chat on a Claude app session forks its conversation through the host and touches neither the app nor its list", async t => {
+  const FORK = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  const options: Record<string, unknown>[] = [];
+  const queryFn: SessionsOptions["queryFn"] = params => {
+    options.push(params.options);
+    return {
+      async *[Symbol.asyncIterator]() {
+        for await (const _user of params.prompt) {
+          yield { type: "system", subtype: "init", session_id: FORK };
+          yield { type: "assistant", parent_tool_use_id: null, message: { id: "m1", model: "x", content: [{ type: "text", text: "answer" }] } };
+          yield { type: "result", subtype: "success", is_error: false, duration_ms: 1, num_turns: 1 };
+        }
+      },
+      interrupt: async () => {}, setModel: async () => {}, setPermissionMode: async () => {}, close: () => {},
+    };
+  };
+  const r = reporter();
+  const f = appSession(t, r.directory, undefined, { queryFn });
+  r.send([appRow({ state: "idle" })]);
+  f.sessions.modInbox.listen(CLI, Date.now(), ["command", "steer", "done"]);
+  const side = await f.sessions.sideChat(CLI, "side-app", "summarise this session");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  assert.deepEqual([options[0]?.resume, options[0]?.forkSession], [CLI, true], "the app session's conversation, forked");
+  assert.deepEqual(f.sessions.modInbox.pending(CLI), [], "nothing was offered to the app session's mod");
+  assert.deepEqual(clientSessions(f.sessions.list(), APP_STATE).map(s => s.id), [CLI], "the side chat is in no list");
+  assert.deepEqual(clientSessions(f.sessions.list(), OLD).map(s => s.id), [CLI]);
 });

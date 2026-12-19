@@ -52,6 +52,24 @@ test("the push validator takes the mod's body and refuses anything else", () => 
 
 // ---- reducer ---------------------------------------------------------------------------------------------------------
 
+test("live fragments are bounded, accepted at most once and timed without logging words", () => {
+  const live = [{ turnId: "turn-1", step: 0, index: 1, offset: 0, kind: "text" as const, text: "private", startedAt: 999 }];
+  const body = push({ live });
+  assert.equal(validActivityPush(body), true);
+  for (const bad of [{ offset: -1 }, { kind: "tool" }, { text: "x".repeat(8193) }, { input: "x" }]) {
+    assert.equal(validActivityPush({ ...body, live: [{ ...live[0], ...bad }] }), false);
+  }
+  const logs: string[] = [];
+  let now = 1005;
+  const s = new ActivityStore({ summarize, now: () => now, log: line => logs.push(line), onChange() {} });
+  assert.equal(s.push("cli-1", body).ok, true);
+  assert.equal(s.push("cli-1", body).ok, false);
+  s.sweep();
+  assert.deepEqual(logs, []);
+  now += 60_000; s.sweep(); now += 60_000; s.sweep();
+  assert.deepEqual(logs, ["[activity] push n=1 p50=5ms p90=5ms max=5ms"]);
+});
+
 test("a call runs, ends with its measured duration, and a late `running` never reopens it", () => {
   const { s, changes } = store();
   s.push("cli-1", push({ seq: 1, tools: [tool()] }));

@@ -2916,7 +2916,8 @@
   "consumes": [
    "mcp__ccd_session_mgmt__get_session",
    "mcp__ccd_session_mgmt__list_sessions",
-   "mcp__ccd_sidebar__list_sections"
+   "mcp__ccd_sidebar__list_sections",
+   "mcp__ccd_sidebar__mark_completed"
   ],
   "symbols": {
    "mcp__ccd_session_mgmt__get_session": {
@@ -2945,6 +2946,14 @@
     "role": "out",
     "members": {
      "doc": "List the Code-tab sidebar's sections in order: the built-in ones (ids \"pinned\", \"routines\" for scheduled tasks, and \"sessions\", the list of all other sessions, headed Recents or by its grouping) plus each section the user or you made (kind \"manual\"; list_groups gives the same ids). Retur…#c4c4d856"
+    }
+   },
+   "mcp__ccd_sidebar__mark_completed": {
+    "role": "out",
+    "members": {
+     "doc": "Acknowledge a session's \"needs input\" or \"failed\" sidebar dot so it reads as completed (\"self\" for this session), the same as the row menu's \"Mark as completed\". The dot comes back if the session needs attention again. Refused, as in the menu, while the session works or a prompt waits fo…#e9a07360",
+     "doc:session_id": "A sessionId from list_sessions, or the literal string \"self\" for this session. Changing another session asks the user first in default mode; do it only when the user asked.",
+     "session_id": ": string"
     }
    }
   }

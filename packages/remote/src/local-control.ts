@@ -171,8 +171,19 @@ export class LocalControl {
         this.opts.inbox.listen(session, Date.now(), caps, modes[0], holding.length ? holding[0]!.split(",").filter(Boolean) : undefined);
         // Launch offers go only to a mod that said it starts sessions, and never in a read for a Stop alone (its inbox
         // run is busy, and a launch is no stop). An older mod's read carries none: the field is new, and it ignores it.
-        const launches = this.opts.launches && caps.includes(LAUNCH_CAP) && !caps.includes(STOPS_ONLY) ? this.opts.launches.launchOffers.pending(session) : [];
-        json(res, 200, { offers: this.opts.inbox.pending(session), ...(launches.length ? { launches } : {}) });
+        const stops = caps.includes(STOPS_ONLY);
+        const launches = () => this.opts.launches && caps.includes(LAUNCH_CAP) && !stops ? this.opts.launches.launchOffers.pending(session) : [];
+        const pending = () => this.opts.inbox!.pending(session).filter(offer => !stops || offer.kind === "abort");
+        if (caps.includes("wait") && !pending().length && !launches().length) {
+          const controller = new AbortController();
+          const cancel = () => controller.abort();
+          res.once("close", cancel);
+          await this.opts.inbox.wait(session, stops, controller.signal);
+          res.off("close", cancel);
+          if (res.destroyed) return;
+        }
+        const ready = launches();
+        json(res, 200, { offers: pending(), ...(ready.length ? { launches: ready } : {}), ...(caps.length ? { wait: true } : {}) });
         return;
       }
       if (route.startsWith("/local/mod/") && this.opts.mod) {

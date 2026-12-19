@@ -226,7 +226,7 @@ async function runHost(): Promise<void> {
   }
   // Live activity (activityV1): the Claude app sessions' mods push what their engines do; list watchers get the
   // status line and attached phones the tool rows. Memory only: the transcript stays the durable history.
-  const activity = new ActivityStore({ summarize, onChange: (session, change) => server?.onActivity(session, change) });
+  const activity = new ActivityStore({ summarize, log, onChange: (session, change) => server?.onActivity(session, change) });
   const activitySweep = setInterval(() => activity.sweep(), 5_000);
   activitySweep.unref();
   // The Claude app's own directory as its sessions' mods report it (appStateV1, phase 3): a fresh row gives its session's
@@ -243,8 +243,12 @@ async function runHost(): Promise<void> {
     ...(handoff ? { handoff } : {}),
     log,
     // A Claude app turn that closed on a wrap_up question pushes that question, not its result.
-    onEvent: (id, event) => {
-      server?.onEvent(id, event);
+    onEvent: (id, event, coalesced) => {
+      server?.onEvent(id, event, coalesced);
+      if (event?.kind === "permission" || event?.kind === "permission_decided") {
+        const ask = permissions.get(event.id);
+        if (ask) log(`[approval] id=${ask.id.slice(0, 8)} ask=${ask.createdAt} ${event.kind === "permission" ? `card=${Date.now()}` : `answer=${ask.decidedAt ?? Date.now()} state=${event.decision}`}`);
+      }
       const push = sessions?.pushEvent(id, event) ?? event;
       void notifier.onEvent(id, push);
       void expoNotifier.onEvent(id, push);
@@ -284,7 +288,7 @@ async function runHost(): Promise<void> {
       launches: live,
       // Exactly the conversation the push names (activityTarget follows no /clear move): rows tagged for one
       // conversation never land under the next one's id.
-      activity: body => activity.push(live.activityTarget(body.session), body),
+      activity: body => live.receiveActivity(activity, body),
       appState: appDirectory,
       rotate: token => { server?.rotateToken(token); },
       shutdown: () => stop(),

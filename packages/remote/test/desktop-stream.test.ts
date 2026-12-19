@@ -5,11 +5,55 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { bridgeFixture, bridgeId, line, tick } from "./bridge-fixture.ts";
+import { approval, bridgeFixture, bridgeId, line, tick } from "./bridge-fixture.ts";
 import { clientEvents, clientFeatures } from "../src/client-compat.ts";
 import { reduce, timelineItems } from "../web/timeline.ts";
 import { signatureOf } from "./narration-signature.ts";
+import { ActivityStore } from "../src/activity-projection.ts";
+import type { ActivityPush } from "../src/desktop-observation.ts";
 import type { SessionEvent } from "../src/protocol.ts";
+
+function reporter(f: ReturnType<typeof bridgeFixture>) {
+  const store = new ActivityStore({ now: f.now, summarize: () => "", onChange() {} });
+  let seq = 0;
+  return (phase: "requesting" | "responding" | "idle" | null, extra: Partial<ActivityPush> = {}) => f.sessions.receiveActivity(store, {
+    v: 1, session: bridgeId, producer: "mod", generation: 0, seq: ++seq, sentAt: f.now(),
+    ...(phase ? { status: { turnId: "turn", phase, startedAt: f.now(), phaseAt: f.now() } } : {}), ...extra,
+  });
+}
+
+for (const rc of [true, false]) test(`mod completion releases the queue before Stop hooks, RC=${rc}`, async t => {
+  const f = bridgeFixture(t);
+  const process = f.registry.get(bridgeId)!;
+  if (!rc) delete process.bridgeSessionId;
+  process.status = "busy"; process.statusAt = f.now() - 100;
+  f.status("running");
+  f.sessions.log(bridgeId);
+  const report = reporter(f);
+  report("requesting");
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  f.sessions.enqueue(bridgeId, "queued", "after this turn");
+  await tick();
+  assert.equal(f.sessions.list()[0]?.state, "running");
+  assert.equal(f.sessions.modInbox.pending(bridgeId).length, 0);
+  const start = performance.now();
+  report("idle");
+  assert.equal(f.sessions.list()[0]?.state, "idle");
+  assert.equal(f.sessions.list()[0]?.attention?.reason, "finished");
+  await tick(); await tick();
+  assert.equal(f.sessions.modInbox.pending(bridgeId)[0]?.itemId, "queued");
+  t.diagnostic(`activity→queued offer ${ (performance.now() - start).toFixed(2) }ms`);
+  assert.equal(report("responding", { seq: 1 }).ok, false);
+  report("responding"); // even with a new sequence, the ended turn cannot reopen
+  fs.appendFileSync(f.file, line({ type: "assistant", uuid: "wrap", message: { id: "mw", stop_reason: "tool_use", content: [
+    { type: "tool_use", id: "wrap", name: "mcp__ccd_turn__wrap_up", input: { recap: "All done." } },
+  ] } }) + line({ type: "system", subtype: "stop_hook_summary", preventedContinuation: false }));
+  f.advance(); await f.sessions.pollDesktop();
+  assert.equal(f.sessions.list()[0]?.state, "idle");
+  assert.equal(f.sessions.list()[0]?.status, "All done.");
+  report("requesting", { status: { turnId: "next", phase: "requesting", startedAt: f.now(), phaseAt: f.now() } });
+  assert.equal(f.sessions.list()[0]?.state, "running");
+});
 
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const stream = (event: Record<string, unknown>, parent: string | null = null) => ({ type: "stream_event", uuid: `s-${Math.random()}`, session_id: bridgeId, parent_tool_use_id: parent, event });
@@ -30,6 +74,109 @@ async function opened(t: import("node:test").TestContext, attached = true) {
   return { f, appended };
 }
 const deltas = (events: SessionEvent[]) => events.flatMap(e => e.kind === "delta" ? [`${e.msg}=${e.text}`] : []);
+
+test("mod completion does not dismiss an open approval or deliver past it", async t => {
+  const { f } = await opened(t);
+  const report = reporter(f);
+  report("requesting");
+  f.sessions.modInbox.listen(bridgeId, f.now());
+  f.emit(approval("card"));
+  await tick(); await tick();
+  assert.equal(f.permissions.pending(bridgeId).length, 1);
+  f.sessions.enqueue(bridgeId, "queued", "after approval");
+  report("idle");
+  await tick(); await tick();
+  assert.equal(f.sessions.list()[0]?.state, "waiting");
+  assert.equal(f.sessions.modInbox.pending(bridgeId).length, 0);
+  f.emit({ type: "control_cancel_request", request_id: "card" });
+  await tick(); await f.sessions.pollDesktop(); await tick();
+  assert.equal(f.sessions.modInbox.pending(bridgeId)[0]?.itemId, "queued");
+});
+
+for (const source of ["mod", "rc", "offline", "transcript"]) test(`mod text, RC and final line share a row (${source} first)`, async t => {
+  const received: SessionEvent[] = [];
+  const f = bridgeFixture(t, { onEvent: (_, event) => { if (event) received.push(event); } });
+  if (source === "offline") delete f.registry.get(bridgeId)!.bridgeSessionId;
+  const log = f.sessions.log(bridgeId);
+  f.sessions.watchAttached(new Set([bridgeId]));
+  await tick(); await tick();
+  const report = reporter(f);
+  report("requesting");
+  const push = (offset: number, text: string) => report("responding", { live: [{ turnId: "turn", step: 0, index: 0, offset, text, kind: "text", startedAt: f.now() }] });
+  const rc = async () => {
+    f.emitEphemeral(start("msg")); f.emitEphemeral(textBlock(0)); f.emitEphemeral(words(0, "one"));
+    await wait(70);
+  };
+  const finish = async () => {
+    fs.appendFileSync(f.file, transcript("final", "msg", { type: "text", text: "one two" }));
+    await f.sessions.pollDesktop();
+  };
+  if (source === "rc") await rc();
+  if (source === "transcript") await finish();
+  const startAt = performance.now();
+  push(0, "one");
+  if (source === "mod") {
+    assert.equal(log.tail().events.at(-1)?.kind, "delta");
+    t.diagnostic(`activity→delta ${(performance.now() - startAt).toFixed(2)}ms`);
+    await rc();
+  }
+  push(0, "one"); push(3, " two");
+  if (source === "mod" || source === "rc") {
+    f.emitEphemeral(words(0, " two"));
+    f.emit(durable("final", "msg", [{ type: "text", text: "one two" }]));
+    await wait(70);
+  }
+  if (source !== "transcript") await finish();
+  push(7, " late");
+  const events = f.sessions.log(bridgeId).tail().events;
+  assert.equal(received.map(e => e.kind === "delta" ? e.text : "").join(""), source === "transcript" ? "" : "one two");
+  const rows = timelineItems(reduce(received)).filter(item => item.type === "assistant");
+  assert.equal(timelineItems(reduce(events)).filter(item => item.type === "assistant").length, 1);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.text, "one two");
+  assert.equal(rows[0]!.streaming, false);
+});
+
+test("RC fills a missing suffix but replay and a subsequent answer with the same prefix stay distinct", async t => {
+  const { f, appended } = await opened(t);
+  const report = reporter(f);
+  const block = { kind: "text" as const, turnId: "turn", step: 0, index: 0, startedAt: f.now() };
+  report("responding", { live: [{ ...block, offset: 0, text: "Yes" }] });
+  report(null, { live: [{ ...block, offset: 6, text: "gap" }] });
+  const speak = async (id: string) => {
+    f.emitEphemeral(start(id)); f.emitEphemeral(textBlock(0)); f.emitEphemeral(words(0, "Yes!")); f.emitEphemeral(stop(0));
+    await tick(); await tick();
+  };
+  await speak("first");
+  report(null, { live: [{ ...block, offset: 3, text: "!" }] });
+  fs.appendFileSync(f.file, transcript("row", "first", { type: "text", text: "Yes!" }));
+  await f.sessions.pollDesktop();
+  await speak("first");
+  await speak("second");
+  assert.deepEqual(deltas(appended), ["mod:mod:0:turn:0:0=Yes", "mod:mod:0:turn:0:0=!", "second:0=Yes!"]);
+  assert.equal(timelineItems(reduce(appended)).filter(item => item.type === "assistant").length, 2);
+});
+
+test("without RC, main thinking and text keep separate rows through completion and late transcript", async t => {
+  const events: SessionEvent[] = [];
+  const f = bridgeFixture(t, { onEvent: (_, e) => { if (e) events.push(e); } });
+  delete f.registry.get(bridgeId)!.bridgeSessionId;
+  f.sessions.log(bridgeId);
+  f.sessions.watchAttached(new Set([bridgeId]));
+  const report = reporter(f);
+  const block = { turnId: "turn", step: 0, offset: 0, startedAt: f.now() };
+  report("responding", { live: [{ ...block, kind: "thinking", index: 0, text: "Plan" }] });
+  report("idle", { live: [{ ...block, kind: "text", index: 1, text: "Answer" }] });
+  assert.deepEqual(events.filter(e => e.kind === "thinking" || e.kind === "delta").map(e => e.text), ["Plan", "Answer"]);
+  fs.appendFileSync(f.file, transcript("thought", "m", { type: "thinking", thinking: "Plan" }) + transcript("reply", "m", { type: "text", text: "Answer" }));
+  await f.sessions.pollDesktop();
+  for (const source of [events, f.sessions.log(bridgeId).tail().events]) {
+    const view = reduce(source);
+    const rows = view.items.filter(item => item.type === "assistant" || item.type === "thinking");
+    assert.deepEqual(rows.map(item => [item.text, item.streaming]), [["Plan", false], ["Answer", false]]);
+    assert.deepEqual(timelineItems(view).filter(item => item.type === "assistant").map(item => item.text), ["Answer"]);
+  }
+});
 
 test("a Claude app turn's words reach the log as they are written, and the transcript line replaces that row in place", async t => {
   const { f, appended } = await opened(t);
@@ -238,7 +385,10 @@ test("words of a request the CLI gave up and retried leave no row above the retr
   f.emitEphemeral(start("msg_2"));
   f.emitEphemeral(textBlock(0));
   f.emitEphemeral(words(0, "다시 쓴 답"));
-  await wait(80);
+  // Waited for, not a fixed 80 ms: the timer above starts before the frames are handled, and the abandonment reads the
+  // transcript first (tailBridge). Where that read is slow (Windows CI, 2026-12-18) the words' 40 ms window closed after
+  // a fixed wait did, and the check saw no row yet.
+  for (const deadline = performance.now() + 2000; !deltas(appended).includes("msg_2:0=다시 쓴 답") && performance.now() < deadline;) await wait(10);
   const shown = timelineItems(reduce(appended)).flatMap(item => item.type === "assistant" && typeof item.text === "string" && item.text.trim() ? [item.text] : []);
   assert.deepEqual(shown, ["다시 쓴 답"], "the abandoned words are gone, the retry's words stay");
 });
