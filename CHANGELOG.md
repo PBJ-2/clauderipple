@@ -51,6 +51,56 @@
   was switched to in Claude Code. A declared id is now taken whole, and an effort after it
   (`…@1m@high`) is still split off. Ids nothing declares, and plain `model@effort`, read as before.
 
+## 0.12.88 — 2026-12-19
+
+### Fixed
+
+- **A session started from the phone keeps its permission mode when it moves to the Claude app.**
+  Handing a phone session to the Claude desktop app carried its model and effort but not its
+  permission mode, so a session started with permissions bypassed opened in the app's default mode
+  and asked for approvals on the computer. The phone's mode is now put back on the app session
+  once, as soon as Remote Control can reach it, and checked by the mod. If it cannot be applied or
+  confirmed, the phone says so. A mode you change on the computer afterwards is left alone.
+
+## 0.12.87 — 2026-12-19
+
+The phone remote, rebuilt around what the mod already sees inside Claude Code. Pair it with Ripple
+Remote 1.0.22 for the new phone features.
+
+### Changed
+
+- **Messages and Stop reach the session at once.** The mod holds its inbox read open instead of
+  asking every 1.5 s, so a phone message or a Stop is picked up in about a millisecond on this
+  computer (it averaged 0.84 s before). A mod or host of an older version falls back to polling.
+- **A finished turn shows as finished right away.** The host takes the end of a turn from the mod
+  instead of waiting for the transcript and the summary line (a median of 6.5 s, up to 21 s
+  before), and the next queued message starts then. A queued message never goes out while a
+  permission request or a question is open, and a second one waits until the first has its own turn.
+- **Answers stream to the phone word by word, with Remote Control on or off.** The mod sends the
+  words as Claude writes them (every 50 ms instead of about every 450 ms), and they are matched up
+  with Remote Control and the transcript so nothing doubles or jumps.
+- **Big sessions open without freezing the host.** A large conversation shows its latest part at
+  once and the rest is read in the background in small slices (a 200 MB transcript held the host
+  for 2.4 s before; now no pause is longer than about 50 ms). Photos you upload and an answer still
+  being written carry over when the full history replaces the first view.
+- **Reconnecting keeps what the phone already has.** The host resends exactly what was missed (up to
+  4 MiB) and otherwise tells the phone its earlier rows are still valid.
+- **The phone's session list matches the Claude app's sidebar.** Scheduled tasks show one row per
+  task, side chats and deleted sessions are left out, and a session that is working or waiting for
+  an answer is always listed.
+
+### Added
+
+- **Mark a session done from the phone**, the same as "Mark as completed" on the computer. A session
+  waiting for your answer to a request cannot be marked done until you answer it.
+- **Side chat from the phone.** Ask about a session without adding to its conversation; the side
+  chat sees the conversation so far and never writes to it.
+
+### Fixed
+
+- **Windows:** a finished background import of a big session is moved into place instead of being
+  read a second time.
+
 ## 0.12.86 — 2026-12-15
 
 ### Fixed

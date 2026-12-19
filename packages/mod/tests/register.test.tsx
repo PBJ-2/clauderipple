@@ -551,11 +551,11 @@ test('auto prefers Claude Code language over LANG and LC_ALL', async ($, on) => 
   expect(b.processes).toEqual([])
 })
 
-test('off macOS, auto checks LANG then LC_ALL when the host setting is unsupported', async ($, on) => {
+test('off macOS, auto checks LC_ALL before LANG when the host setting is unsupported', async ($, on) => {
   const b = boundaries(on, {}, { language: 12, env: { LANG: 'zh-Hans', LC_ALL: 'pt_BR' } })
   http(on)
   await start($)
-  expectLanguage(b, 'zh')
+  expectLanguage(b, 'pt')
   expect(b.processes).toEqual([{ argv: ['uname', '-s'], timeoutMs: 2000 }])
 })
 
@@ -938,7 +938,8 @@ test('a waiting agent whose command a Stop no longer holds, or a stop ended, has
 test('a waiting agent whose command never reports stays running', async ($, on) => {
   const { b, card, child, answered } = await workerWithChild($, on)
   await answered()
-  await b.clock.advance(3_600_000)
+  // One hour of the mod's clocks exceeds the engine's 10,000 waits per advance, not per test.
+  for (let i = 0; i < 4; i++) await b.clock.advance(900_000)
   await $.prompt.submit({ text: NOTICE('some-other-task', 'completed', 'Background command "x" completed (exit code 0)'), origin: { kind: 'task-notification' }, wait: false })
   expect(card()).toMatchObject({ state: 'running', waiting: true })
   expect(child()?.state).toBe('running')
@@ -2375,7 +2376,8 @@ test('short followups retain the pick; host slash commands are not judged', asyn
   expect(result.text).toContain('Auto: 2 prompts')
 })
 
-test('keep-warm forks near expiry, refreshes the memo and stops once on a null fork', async ($, on) => {
+// Each of these runs over 110 simulated minutes of the mod's clocks, near the runner's 5 s default.
+test('keep-warm forks near expiry, refreshes the memo and stops once on a null fork', { timeoutMs: 15_000 }, async ($, on) => {
   const b = boundaries(on, { keepWarm: true })
   http(on)
   judgeStub(on)
@@ -2400,7 +2402,7 @@ test('keep-warm forks near expiry, refreshes the memo and stops once on a null f
   expect(stats.text).toContain('Warm: 1 pings')
 })
 
-test('a cache-reading ping keeps the card, a real reply and /clear drop it, and the demo draws it', async ($, on) => {
+test('a cache-reading ping keeps the card, a real reply and /clear drop it, and the demo draws it', { timeoutMs: 15_000 }, async ($, on) => {
   const b = boundaries(on, { keepWarm: true })
   http(on)
   judgeStub(on)
@@ -4710,7 +4712,7 @@ for (const running of [true, false]) test(`a steer offer ${running ? 'enters the
     'submit:also check the docs',
     'result:{"itemId":"steer-1","outcome":"submitted"}',
   ])
-  expect(events[0]).toBe('poll:caps=command,steer,applaunch')
+  expect(events[0]).toBe('poll:caps=command,steer,applaunch,done')
   // The mod's turn record lives as long as its process: leave none running for the next test.
   if (running) await $.turn.complete({ turnId: 'turn-running', answer: '', reason: 'answer', durationMs: 1, isAborted: false })
 })
@@ -4803,7 +4805,31 @@ test('the read for a Stop beside a busy inbox run tells the host it is for a Sto
   await start($)
   await b.clock.advance(1500)
   await b.clock.advance(1500)
-  expect(polls).toEqual(['command,steer,applaunch', 'command,steer,applaunch,stops'])
+  expect(polls).toEqual(['command,steer,applaunch,done', 'command,steer,applaunch,done,stops'])
+})
+// The person's "mark done" on the phone: the session's own mod marks its sidebar row completed through the app's own
+// tool on itself (which asks nobody), and nothing reaches the conversation. A refusal (a turn runs) is reported as such.
+for (const refused of [false, true]) test(`a phone mark done ${refused ? 'the app refuses is reported failed' : 'marks this session completed in the app'}`, async ($, on) => {
+  const events: string[] = []
+  const b = boundaries(on, {}, { env: APP_ENV, phoneSubmit: text => { events.push(`submit:${text}`); return Promise.resolve() } })
+  on('mcp.call', ($, e) => {
+    events.push(`mcp:${e.server}.${e.tool}:${JSON.stringify(e.args)}`)
+    return { value: { isError: refused, content: [{ type: 'text', text: refused ? 'refused' : 'ok' }] } }
+  })
+  let listed: unknown[] = [{ sessionId: 'session-test', itemId: 'done-1', kind: 'done', text: '', offeredAt: NOW }]
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, ($, e) => {
+    const url = new URL(e.url)
+    if (url.pathname === '/api/phone-inbox') { const offers = listed; listed = []; return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers }) } } }
+    events.push(`${url.pathname.split('/').pop()}:${e.init?.body}`)
+    return { value: { ok: true, status: 200, headers: {}, text: '{}' } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  expect(events.filter(e => !e.startsWith('mcp:ccd_session_mgmt') && !e.startsWith('mcp:ccd_sidebar.list_sections'))).toEqual([
+    'claim:{"itemId":"done-1"}', 'mcp:ccd_sidebar.mark_completed:{"session_id":"self"}',
+    refused ? 'result:{"itemId":"done-1","outcome":"failed","reason":"drop:other"}' : 'result:{"itemId":"done-1","outcome":"submitted"}',
+  ])
 })
 // The host checks a mode change it made through the bridge by the mode the engine holds: every read reports it.
 test('each inbox read reports the session permission mode the engine holds, and none when it serves none', async ($, on) => {
@@ -5106,7 +5132,7 @@ test('a phone slash command runs as that command with its arguments, and is neve
   await b.clock.advance(1500)
   offers.push({ sessionId: 'session-test', itemId: 'cmd-2', text: '', command: 'hello', kind: 'command', offeredAt: NOW })
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer,applaunch', 'claim:cmd-1', 'run:hello:"two words"', 'result:cmd-1:submitted', 'poll:caps=command,steer,applaunch', 'claim:cmd-2', 'run:hello:""', 'result:cmd-2:submitted'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch,done', 'claim:cmd-1', 'run:hello:"two words"', 'result:cmd-1:submitted', 'poll:caps=command,steer,applaunch,done', 'claim:cmd-2', 'run:hello:""', 'result:cmd-2:submitted'])
   expect(b.submitted).toEqual([])
 })
 test('a phone slash command the engine refuses is reported failed after its claim', async ($, on) => {
@@ -5117,7 +5143,7 @@ test('a phone slash command the engine refuses is reported failed after its clai
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer,applaunch', 'claim:cmd-1', 'result:cmd-1:failed'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch,done', 'claim:cmd-1', 'result:cmd-1:failed'])
   expect(b.submitted).toEqual([])
 })
 test('a slow phone slash command does not stop the inbox poll, holds the next offer, and reports its real result when it settles', async ($, on) => {
@@ -5131,7 +5157,7 @@ test('a slow phone slash command does not stop the inbox poll, holds the next of
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer,applaunch', 'claim:cmd-1', 'run:compact'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch,done', 'claim:cmd-1', 'run:compact'])
   // Two minutes of a running command: the mod keeps polling (the host's heartbeat) and takes nothing else, no result is sent early.
   offers.push({ sessionId: 'session-test', itemId: 'cmd-2', text: '', command: 'hello', kind: 'command', offeredAt: NOW })
   await b.clock.advance(60_000)
@@ -5186,7 +5212,7 @@ test('a phone slash command with no usable name is left unclaimed', async ($, on
   http(on)
   await start($)
   await b.clock.advance(1500)
-  expect(events).toEqual(['poll:caps=command,steer,applaunch'])
+  expect(events).toEqual(['poll:caps=command,steer,applaunch,done'])
   expect(b.submitted).toEqual([])
 })
 
@@ -5205,6 +5231,24 @@ test('a claim response delayed past the safe window never submits the message', 
   await b.clock.advance(11_000)
   expect(b.submitted).toEqual([])
   expect(results).toEqual(['failed'])
+})
+
+test('phone inbox renews a held read immediately but falls back to the old clock on downgrade', async ($, on) => {
+  const b = boundaries(on, {}, { env: APP_ENV })
+  const waits: boolean[] = []
+  on('http.fetch', { url: /\/api\/phone-inbox/ }, async (_, e) => {
+    waits.push(new URL(e.url).searchParams.get('caps')!.split(',').includes('wait'))
+    return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ offers: [], ...(waits.length === 1 ? { wait: true } : {}) }) } }
+  })
+  http(on)
+  await start($)
+  await b.clock.advance(1500)
+  await b.clock.advance(10)
+  expect(waits).toEqual([false, true])
+  await b.clock.advance(1400)
+  expect(waits).toHaveLength(2)
+  await b.clock.advance(100)
+  expect(waits).toEqual([false, true, false])
 })
 
 test('phone inbox skips overlapping polls and backs off after a failed request', async ($, on) => {
@@ -5744,6 +5788,38 @@ test('live activity: the step stream passes through once, in order, with its res
   expect(pushes).toHaveLength(1)
   expect(pushes[0]!).toMatchObject({ session: 'session-test', generation: 0, seq: 1, status: { turnId: 'turn-1', phase: 'building', tool: { id: 'toolu_read1', name: 'Read' }, caption: null } })
   expect(pushes[0]!.tools).toBeUndefined()
+  expect(pushes[0]!).toMatchObject({ live: [
+    { turnId: 'turn-1', step: 0, index: 0, offset: 0, kind: 'thinking', text: 'Let me look.' },
+    { turnId: 'turn-1', step: 0, index: 1, offset: 0, kind: 'text', text: 'Reading the notes.' },
+  ] })
+})
+
+test('live activity: the open stream flushes every 50 ms; a legacy refusal loses neither status nor tool rows', async () => {
+  const timers: (() => Promise<void> | void)[] = []
+  const bodies: (ActivityBody & { live?: { text: string; offset: number }[] })[] = []
+  let refuse = false
+  const recorder = new ActivityRecorder({
+    now: async () => NOW, after: (ms, fn) => { if (ms === 50) timers.push(fn) }, session: async () => ({ id: 'cli-1', cwd: '/work' }),
+    post: async body => { bodies.push(JSON.parse(body)); return { status: refuse && body.includes('"live"') ? 400 : 200 } }, generation: () => 0,
+  }, 'p-test')
+  const run = async () => { await recorder.idle(); expect(timers).toHaveLength(1); await timers.shift()!() }
+  recorder.turnStart('turn')
+  recorder.stepStart('turn')
+  const words = (text: string, agent?: string) => recorder.chunk('turn', 0, agent, { kind: 'text', index: 0, text })
+  words('a'); words('hidden', 'worker'); words('b')
+  await run()
+  expect(bodies[0]!.live).toHaveLength(1)
+  expect(bodies[0]!.live![0]).toMatchObject({ offset: 0, text: 'ab' })
+  words('c'.repeat(8193))
+  await run()
+  expect(bodies[1]!.live!.map(x => [x.offset, x.text.length])).toEqual([[2, 8192], [8194, 1]])
+  refuse = true
+  words('last'); recorder.toolStart('toolu_1', 'Read', { file_path: '/a' })
+  await run(); await run()
+  expect(bodies[2]!.live![0]).toMatchObject({ offset: 8195, text: 'last' })
+  expect(bodies[3]!.live).toBeUndefined()
+  expect(bodies[3]!.status).toEqual(bodies[2]!.status)
+  expect(bodies[3]!.tools![0]).toMatchObject({ id: 'toolu_1', state: 'running' })
 })
 
 test('live activity: parallel calls keep a row each with its own duration, and the line names the newest open call', async ($, on) => {

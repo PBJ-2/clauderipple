@@ -19,7 +19,47 @@ export interface SidebarSession { cliSessionId: string; sessionId: string; title
   /** CLI ids this app session held before (its `priorCliSessionIds`: a /clear in place, a resume), oldest first, capped at the newest few. */
   prior: string[];
   /** The row names no CLI id now (`cliSessionId` is empty): its conversation was cleared and the next one has not started. */
-  cleared?: true }
+  cleared?: true;
+  /** Why the Claude app's sidebar never shows this row in any view, whatever its archive flag (DROP_REASONS). */
+  dropped?: DropReason }
+/**
+ * Rows the Claude app writes a record for but its Code-tab sidebar never shows (Claude desktop, Dec 2026 build, read from
+ * the app's own files and code; S3 list parity 2026-12-18):
+ *   - side_chat: a side chat (/btw), `spawnedFrom.btw && spawnedFrom.sideSession && spawnedFrom.userFork` and not moved to top
+ *     level (`lineageDetached`), the app's own predicate for list_sessions' `sideChat`. The sessions section keeps them out
+ *     while its "Side chats" switch is off (list_sections `show_side_chats: false`, the default); they open in the side pane.
+ *   - routine_run: a scheduled task's run that is not the one the Routines section stands on. That section lists one row per
+ *     scheduled task (its display name), which opens the task's newest run (createdAt) among runs neither archived nor of a
+ *     task deleted since; every other run, archived ones too, is reached from the task's run history, never as a row.
+ *   - routine_deleted: a run of a scheduled task no longer in the scope's scheduled-tasks.json (the app's
+ *     `scheduledTaskDeleted`); only when that file is readable, otherwise no task counts as deleted.
+ *   - deleted: a record whose `deleted_<uuid>` tombstone the app wrote when the session was deleted (the record itself is
+ *     normally gone too, and with it the row).
+ *   - inactive: a row of the plain sessions section older than the sidebar's "last activity" filter (dframe-store
+ *     `codeActivityDays`, 0 = all), unless pinned.
+ */
+export type DropReason = "side_chat" | "routine_run" | "routine_deleted" | "deleted" | "inactive";
+/** The app's side-chat predicate (list_sessions `sideChat`): a /btw fork not moved to top level. */
+export function isSideChat(record: Record<string, unknown>): boolean {
+  const from = object(record.spawnedFrom);
+  return !!from && from.btw === true && from.sideSession === true && from.userFork === true && record.lineageDetached !== true;
+}
+/**
+ * How long a session the host runs itself (an SDK session the Claude app never took over, so no sidebar row names it)
+ * stays listed on a Mac whose app has a sidebar: while it works or waits, and this long after its last activity. The PC
+ * never shows it; the phone that started it keeps it for the day it is in use.
+ */
+export const HOST_ONLY_LISTED_MS = 24 * 60 * 60 * 1000;
+/** How long a record the Claude app is starting may be listed before a row of the app's names it (awaitsAppRow). */
+export const APP_ROW_WAIT_MS = 10 * 60_000;
+/**
+ * Whether a host record the Claude app is starting (`starting`: an environment start or a desktop-first create) may be
+ * listed before any row of the app's names it: until the app names its conversation (`named`), and for APP_ROW_WAIT_MS
+ * after it began. One whose app session was deleted later is not (S3 list parity: one had stood in the list for 52 days).
+ */
+export function awaitsAppRow(r: { starting: boolean; named: boolean; createdAt: number }, now: number): boolean {
+  return r.starting && (!r.named || now - r.createdAt < APP_ROW_WAIT_MS);
+}
 /** How many earlier CLI ids a row names to the phone: the phone only needs the id it has open, and that is the newest or near it. */
 const PRIOR_CAP = 8;
 /**
@@ -57,6 +97,16 @@ export function appGroup(row: Pick<AppDirectoryRow, "pinned" | "group">, section
   if (section?.kind === "pinned") return "sidebar:pinned";
   return section?.name || row.group.name || UNGROUPED;
 }
+
+/** A session the host runs itself is in use while it works, waits on the person, or has been active lately. */
+function inUse(s: SessionSummary, now: number): boolean {
+  return s.state === "running" || s.state === "starting" || s.state === "waiting" || s.pending > 0 || !!s.queue?.length ||
+    s.attention?.reason === "permission" || now - Math.max(s.updatedAt, s.createdAt) < HOST_ONLY_LISTED_MS;
+}
+
+/** A session that works now or waits on the person: a turn starting or running, an approval, or a question. */
+const engaged = (s: SessionSummary): boolean => s.state === "running" || s.state === "starting" || s.state === "waiting" || s.pending > 0 ||
+  s.attention?.reason === "permission" || s.attention?.reason === "question";
 
 /** Whether the engine or the host says a permission request is open: a registry or bridge state of waiting, an approval the host holds. */
 const approvalOpen = (s: Pick<SessionSummary, "state" | "pending" | "attention">): boolean => s.state === "waiting" || s.pending > 0 || s.attention?.reason === "permission";
@@ -113,7 +163,9 @@ export function appRowSummary(s: SessionSummary, authority: AppAuthority): Sessi
  * the new CLI: experiment 1b), by each id they left. The row is still the app session's: only the host's own record of
  * it may stand for it until the new CLI exists (the cleared conversation itself is never listed as the session).
  */
-export interface SidebarSnapshot { groups: { name: string; sessions: string[] }[]; sessions: Map<string, SidebarSession>; superseded: Set<string>; cleared: Map<string, SidebarSession> }
+export interface SidebarSnapshot { groups: { name: string; sessions: string[] }[]; sessions: Map<string, SidebarSession>; superseded: Set<string>; cleared: Map<string, SidebarSession>;
+  /** How many app records each rule kept out of every view (DropReason), for the host's status and the parity report. */
+  dropped?: Partial<Record<DropReason, number>> }
 export interface SidebarOptions { root?: string; now?: () => number; onError?: (error: unknown) => void }
 
 /** Verified on Windows with bundled CLI 2.1.304: app data moved out of Roaming/Claude.
@@ -125,6 +177,8 @@ export function windowsSidebarRoot(localAppData = process.env.LOCALAPPDATA): str
 export class DesktopSidebar {
   private root: string;
   private storage: SidebarStorage;
+  /** A second reader for the sidebar's own store (dframe-store): SidebarStorage keeps one key's value per file. */
+  private store: SidebarStorage;
   private cache = new Map<string, { stamp: string; value: unknown }>();
   private at = -Infinity;
   private current: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map() };
@@ -133,6 +187,7 @@ export class DesktopSidebar {
     this.opts = opts;
     this.root = opts.root ?? path.join(os.homedir(), "Library", "Application Support", "Claude");
     this.storage = new SidebarStorage(path.join(this.root, "Local Storage", "leveldb"));
+    this.store = new SidebarStorage(path.join(this.root, "Local Storage", "leveldb"));
   }
   private json(file: string): unknown {
     try {
@@ -188,30 +243,43 @@ export class DesktopSidebar {
       .filter(k => k.split("/").every(v => UUID.test(v)) && k.split("/").length === 2 && (!account || k.startsWith(account + "/")));
     const unreadState = object(object(this.storage.read("epitaxy-unread-v1"))?.state);
     const unread = new Set(array(unreadState?.unreadIds).filter((v): v is string => typeof v === "string"));
-    const result: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map() };
-    for (const scope of scopeKeys) this.scope(scope, object(scopes?.[scope]), object(sections?.[scope]), epitaxy, unread, result);
+    // The sidebar's "last activity" filter for the sessions section, in days (0 or absent: all).
+    // An unreadable store is no filter: the rows stand as the other files say.
+    let days = 0;
+    try { const store = object(this.store.read("dframe-store")); days = number(object(store?.state)?.codeActivityDays ?? store?.codeActivityDays); } catch { days = 0; }
+    const result: SidebarSnapshot = { groups: [], sessions: new Map(), superseded: new Set(), cleared: new Map(), dropped: {} };
+    for (const scope of scopeKeys) this.scope(scope, object(scopes?.[scope]), object(sections?.[scope]), epitaxy, unread, result, days > 0 ? now - days * 86_400_000 : 0);
     this.current = result; this.at = now; return result;
   }
-  private scope(scope: string, groups: Record<string, unknown> | null, layout: Record<string, unknown> | null, prefs: Record<string, unknown> | null, unread: Set<string>, result: SidebarSnapshot): void {
+  private scope(scope: string, groups: Record<string, unknown> | null, layout: Record<string, unknown> | null, prefs: Record<string, unknown> | null, unread: Set<string>, result: SidebarSnapshot, activeSince = 0): void {
     const dir = path.join(this.root, "claude-code-sessions", scope);
     let names: string[];
     try { names = fs.readdirSync(dir); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
     const archiveIndex = object(this.json(path.join(dir, "archived-sessions.idx")));
     const archived = new Set(array(archiveIndex?.archived).filter((v): v is string => typeof v === "string"));
+    // The scheduled tasks that exist now (scheduled-tasks.json), by id with their display names; null when unreadable.
+    const taskFile = object(this.json(path.join(dir, "scheduled-tasks.json")));
+    const tasks = Array.isArray(taskFile?.scheduledTasks)
+      ? new Map(array(taskFile.scheduledTasks).map(object).filter((t): t is Record<string, unknown> => !!t && typeof t.id === "string").map(t => [t.id as string, string(t.displayName)]))
+      : null;
+    const tombstones = new Set(names.filter(n => n.startsWith("deleted_")).map(n => n.slice(8)));
     const assignments = object(groups?.assignments), orders = object(groups?.order);
     const manual = array(groups?.groups).map(object).filter(g => g && typeof g.id === "string");
     const rows: SidebarSession[] = [];
+    const runs: { task: string; row: SidebarSession }[] = [];
     for (const name of names.filter(n => /^local_[0-9a-f-]+\.json$/i.test(n))) {
       const v = object(this.json(path.join(dir, name)));
       if (!v) continue;
+      const task = typeof v.scheduledTaskId === "string" && v.scheduledTaskId.length > 0 ? v.scheduledTaskId : "";
+      const dropped: DropReason | undefined = tombstones.has(name.slice(6, -5)) ? "deleted" : isSideChat(v) ? "side_chat" : task && tasks && !tasks.has(task) ? "routine_deleted" : undefined;
       // The ids a session left are left even while it names none: after a /clear in the Code tab the row holds no CLI
       // id until the next turn starts one (experiment 1b), and the id it cleared is a finished conversation, not this row.
       for (const prior of array(v.priorCliSessionIds)) if (typeof prior === "string" && UUID.test(prior)) result.superseded.add(prior);
       const cleared = !UUID.test(string(v.cliSessionId));
       if (cleared && !array(v.priorCliSessionIds).some(p => typeof p === "string" && UUID.test(p))) continue;
       const sessionId = string(v.sessionId) || name.slice(0, -5), group = string(assignments?.[`code:${sessionId}`]);
-      const routine = typeof v.scheduledTaskId === "string" && v.scheduledTaskId.length > 0;
+      const routine = !!task;
       // The app persists its unread set to Local Storage late; a session focused in the app after
       // its last activity is read even while the stored set still lists it (2026-10-13: 데이리플
       // showed yellow on the phone while the Mac, which had it open, showed it working).
@@ -222,8 +290,27 @@ export class DesktopSidebar {
         archived: v.isArchived === true || archived.has(sessionId), group: routine ? "routines" : manual.some(g => g?.id === group) ? group : "sessions",
         order: 0, activity: number(v.lastActivityAt) || number(v.createdAt), created: number(v.createdAt),
         prior: array(v.priorCliSessionIds).filter((p): p is string => typeof p === "string" && UUID.test(p) && p !== string(v.cliSessionId)).slice(-PRIOR_CAP),
-        ...(cleared ? { cleared: true as const } : {}) });
+        ...(cleared ? { cleared: true as const } : {}), ...(dropped ? { dropped } : {}) });
+      if (routine) runs.push({ task, row: rows.at(-1)! });
     }
+    // The Routines section's one row per scheduled task: its newest run (createdAt) of those not archived and not dropped,
+    // under the task's display name. Every other run is reached from the task's history, never as a row of its own.
+    const newest = new Map<string, SidebarSession>();
+    for (const { task, row } of runs) {
+      if (row.archived || row.dropped) continue;
+      const best = newest.get(task);
+      if (!best || row.created > best.created || row.created === best.created && row.sessionId > best.sessionId) newest.set(task, row);
+    }
+    for (const { task, row } of runs) {
+      if (row.dropped) continue;
+      if (newest.get(task) !== row) { row.dropped = "routine_run"; continue; }
+      const name = tasks?.get(task)?.trim();
+      if (name) row.title = name;
+    }
+    // The sessions section's "last activity" filter (a pinned row shows in Pinned whatever its age).
+    const starred = new Set(array(prefs?.["starred-local-code-sessions"]).filter((v): v is string => typeof v === "string"));
+    if (activeSince > 0) for (const row of rows) if (!row.dropped && !row.scheduledRun && row.group === "sessions" && !starred.has(row.sessionId) && row.activity < activeSince) row.dropped = "inactive";
+    for (const row of rows) if (row.dropped) result.dropped![row.dropped] = (result.dropped![row.dropped] ?? 0) + 1;
     // A cleared row is placed as any other (its group and order are the app session's), then filed by the ids it left.
     const place = (r: SidebarSession) => {
       if (!r.cleared) { result.sessions.set(r.cliSessionId, r); return; }
@@ -239,7 +326,7 @@ export class DesktopSidebar {
       const id = string(section.id), groupName = section.kind === "pinned" ? "sidebar:pinned" : section.kind === "routines" ? "sidebar:routines" : section.kind === "sessions" ? UNGROUPED : string(section.name);
       if (!groupName) continue;
       const members = new Set(array(section.members).filter((v): v is string => typeof v === "string"));
-      const selected = rows.filter(r => !r.archived && !consumed.has(r.sessionId) && (r.cleared || !result.sessions.has(r.cliSessionId)) && (section.kind === "pinned" ? pinned.has(r.sessionId) : r.group === id || members.has(`code:${r.sessionId}`)));
+      const selected = rows.filter(r => !r.archived && !r.dropped && !consumed.has(r.sessionId) && (r.cleared || !result.sessions.has(r.cliSessionId)) && (section.kind === "pinned" ? pinned.has(r.sessionId) : r.group === id || members.has(`code:${r.sessionId}`)));
       const order = array(orders?.[id]);
       selected.sort((a, b) => {
         let delta: number;
@@ -255,8 +342,9 @@ export class DesktopSidebar {
       result.groups.push(group);
       selected.forEach((r, order) => { consumed.add(r.sessionId); place({ ...r, group: groupName, order }); });
     }
-    // Archived rows must reach the phone's archive; hidden sections are a separate exclusion.
-    for (const r of rows) if (!consumed.has(r.sessionId) && (r.cleared || !result.sessions.has(r.cliSessionId))) place({ ...r, ...(!r.archived ? { hidden: true } : {}) });
+    // Archived rows must reach the phone's archive; hidden sections are a separate exclusion. A dropped row is in no view
+    // of the app's sidebar, its archive included: hidden either way.
+    for (const r of rows) if (!consumed.has(r.sessionId) && (r.cleared || !result.sessions.has(r.cliSessionId))) place({ ...r, ...(!r.archived || r.dropped ? { hidden: true } : {}) });
   }
   /** The activity time of a row the app still lists as unread, for a phone that has just read it;
    * undefined when the app already counts it read (focused since) or does not list it at all. */
@@ -275,13 +363,22 @@ export class DesktopSidebar {
       // After a /clear in the Code tab and before the next turn, the app's row names no CLI id: the record that follows
       // the app session keeps its row (the person sees the session, never zero rows), while a bare transcript of the
       // conversation it left is not listed as the session (c8cf8856).
-      const row = sidebar.sessions.get(cliId(s.id)) ?? (standsFor(s.id) ? sidebar.cleared.get(cliId(s.id)) : undefined);
+      const found = sidebar.sessions.get(cliId(s.id)) ?? (standsFor(s.id) ? sidebar.cleared.get(cliId(s.id)) : undefined);
+      // A row the list rules fold away (an older scheduled run, a row past the activity filter) still shows while it
+      // works or asks the person for something: hiding it would leave an approval nobody can see (red team 2026-12-18).
+      // It is filed where it would stand without the rule. A side chat, a tombstone, an archived row stay out.
+      const kept = found?.hidden && !found.archived && (found.dropped === "routine_run" || found.dropped === "inactive") && engaged(s);
+      const row = kept ? { ...found, hidden: false, group: found.dropped === "routine_run" ? "sidebar:routines" : UNGROUPED } : found;
       if (row?.hidden) return [];
       // The host keeps one record per CLI session id; an app session that has moved on from one
       // (2026-10-13: 클로드리플 and 클로드리플2 each listed twice, the old half stuck at "42 min").
       // A /clear moves on without naming the old id (2026-10-23: 맘보2 twice, the old half at "1 hour"):
       // an app session's record that no app session holds now is not in the app's sidebar either.
       if (!row && (sidebar.superseded.has(cliId(s.id)) || superseded.has(cliId(s.id)) || s.desktopBridge && !pendingAppSession(s.id))) return [];
+      // A session the host runs itself, which no row of the app names (an SDK session the app never took over): the PC
+      // never shows it, so it is listed only while it is in use (HOST_ONLY_LISTED_MS). A transcript the app does not
+      // name is not listed either (desktop.ts lists only the ids the app names, a CLI alive outside it, or one just named).
+      if (!row && s.origin !== "desktop" && !inUse(s, now)) return [];
       if (!row) return [{ ...s, group: s.origin === "desktop" ? UNGROUPED : PHONE_GROUP }];
       // The app's own record of the ids this conversation moved on from: a /clear typed in the Code tab
       // names no one to the host, so this is how the phone that has an old id open learns where it went.

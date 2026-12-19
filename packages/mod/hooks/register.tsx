@@ -1908,6 +1908,10 @@ function appStateOf($: EngineInterface): AppStateReporter {
   }, producerId())
   return appStateReporter
 }
+// Probe with a normal read. Only a host advertising `wait` gets continuous reads; an old host (or a
+// downgrade) stays on the 1.5 s clock, never a tight loop. A hold itself needs no second Stop reader.
+let inboxWait = false
+let inboxReading = false
 let inboxPolling = false
 let inboxRetryAt = 0
 /** The main turn the mod saw start and not yet end: the id `$.turn.abort` needs (the host asks for a stop). */
@@ -2027,8 +2031,9 @@ async function waitForPhone($: EngineInterface, admin: string, ask: string): Pro
  * What this mod runs beyond a prompt, clear and abort (the host's MOD_CAPS). `steer`: a prompt the host
  * marks `steer` goes into the running turn (`wait: false`), not after it. `applaunch`: it starts a Claude app session for
  * a phone create with the checks in runPhoneLaunch (an earlier build announced `launch` without them; the host offers it none).
+ * `done`: it marks this session completed in the app's sidebar for the person's "mark done" on the phone (markPhoneDone).
  */
-const INBOX_CAPS = 'command,steer,applaunch'
+const INBOX_CAPS = 'command,steer,applaunch,done'
 /** The engine's permission mode for this session, as settings spell it (`default`, `bypassPermissions`). */
 const ENGINE_MODE = { plugin: 'engine', key: 'mode' } as const
 /**
@@ -2324,9 +2329,10 @@ async function pollPhoneStops($: EngineInterface): Promise<void> {
     // steer would otherwise wait for that run to end, and the host gives the Stop up as unknown though it ran.
     await sendUnsentResults($, admin)
     // It names what the mod holds too: a steer the engine holds is what keeps the inbox run busy.
-    const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS},stops${await modeParam($)}${holdingParam(session)}`)
+    const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS},stops${inboxWait ? ',wait' : ''}${await modeParam($)}${holdingParam(session)}`)
     if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
-    const offers = object(JSON.parse(list.text)).offers
+    const answer = object(JSON.parse(list.text))
+    const offers = answer.offers
     if (!Array.isArray(offers)) throw new Error('invalid inbox response')
     for (const raw of offers) {
       const offer = object(raw)
@@ -2335,6 +2341,9 @@ async function pollPhoneStops($: EngineInterface): Promise<void> {
       if (await $.session.id() !== session) return
       await takePhoneStop($, admin, session, { itemId: offer.itemId, sentAt: offer.sentAt })
     }
+    if (answer.wait === true && inboxWait) $.clock.after(1, async () => {
+      if (inboxPolling && !inboxReading) await pollPhoneStops($)
+    })
   } catch {
     inboxRetryAt = await $.clock.now() + 15_000
     await report($, 'phone inbox', 'request failed')
@@ -2521,9 +2530,19 @@ async function runPhoneLaunch($: EngineInterface, admin: string, session: string
     .catch(async () => { await report($, 'phone launch', 'request failed') })
 }
 
+/**
+ * The person marked this session done on the phone: the app's own "Mark as completed" for this row (ccd_sidebar
+ * mark_completed on itself, which asks nobody), so the PC's dot agrees. The app refuses it while a turn runs or a prompt
+ * waits; the phone's mark stands either way. Nothing is submitted to the conversation.
+ */
+async function markPhoneDone($: EngineInterface): Promise<boolean> {
+  try { return (await $.mcp.call('ccd_sidebar', 'mark_completed', { session_id: 'self' })).isError !== true }
+  catch { return false }
+}
+
 /** A claim is never retried or submitted without a 200: a lost reply may already have claimed it. */
 async function pollPhoneInbox($: EngineInterface): Promise<void> {
-  if (inboxPolling) { await pollPhoneStops($); return }
+  if (inboxPolling) { if (!inboxReading) await pollPhoneStops($); return }
   inboxPolling = true
   try {
     // Only the app's own CLI process types a phone message in (measured 2026-10-27: the app sets
@@ -2541,10 +2560,15 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
     await sendUnsentLaunches($, admin)
     // Launch offers ride the same read (a host that predates them, or a mod it did not choose, gets none).
     let launches: unknown[] = []
-    const readInbox = async (): Promise<unknown[]> => {
-      const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS}${await modeParam($)}${holdingParam(session)}`)
+    let renew = false
+    const readInbox = async (wait = false): Promise<unknown[]> => {
+      // Never hold a revision check or a follow-up read with a launch already in hand.
+      inboxReading = wait && inboxWait
+      const list = await $.http.fetch(`${admin}/api/phone-inbox?session=${encodeURIComponent(session)}&caps=${INBOX_CAPS}${inboxReading ? ',wait' : ''}${await modeParam($)}${holdingParam(session)}`)
+      inboxReading = false
       if (list.status !== 200) throw new Error(`inbox HTTP ${list.status}`)
       const answer = object(JSON.parse(list.text))
+      inboxWait = answer.wait === true
       const offers = answer.offers
       if (!Array.isArray(offers)) throw new Error('invalid inbox response')
       if (Array.isArray(answer.launches)) launches = answer.launches
@@ -2552,12 +2576,14 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
     }
     for (let round = 0, took = true; took && round < 3; round++) {
       took = false
-      const offers = await readInbox()
+      const offers = await readInbox(round === 0)
+      // Unclaimable offers must not trigger a tight read loop.
+      renew = !offers.length && !launches.length
       for (const raw of offers) {
         const offer = object(raw)
         if (offer.sessionId !== session || typeof offer.itemId !== 'string' || !/^[\w-]{1,100}$/.test(offer.itemId) || typeof offer.text !== 'string') throw new Error('invalid inbox offer')
         // `kind` is the host's: an offer without one is a phone message to submit, as before.
-        const kind = offer.kind === 'abort' || offer.kind === 'clear' || offer.kind === 'command' ? offer.kind : 'prompt'
+        const kind = offer.kind === 'abort' || offer.kind === 'clear' || offer.kind === 'command' || offer.kind === 'done' ? offer.kind : 'prompt'
         if (await $.session.id() !== session) return
         // A command with no usable name is left unclaimed: the offer expires and the host keeps the message waiting.
         if (kind === 'command' && (typeof offer.command !== 'string' || !/^[^\s/]{1,100}$/.test(offer.command))) continue
@@ -2572,6 +2598,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
         if (claim.status === 409) { if (claim.superseded) took = true; continue }
         if (claim.status !== 200) throw new Error(`inbox claim HTTP ${claim.status}`)
         holdClaim(offer.itemId, session, claim.claim)
+        if (inboxWait && kind === 'prompt') void pollPhoneStops($)
         let outcome: 'submitted' | 'failed' = 'failed'
         // Why it failed, sent with the result: the host retries only what surely did not enter.
         let reason: InboxReason = 'late'
@@ -2587,6 +2614,7 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
             }
             reason = 'threw'
             if (kind === 'clear') { if (await clearInPlace($, admin, session, offer.itemId)) outcome = 'submitted'; else reason = 'drop:other' }
+            else if (kind === 'done') { if (await markPhoneDone($)) outcome = 'submitted'; else reason = 'drop:other' }
             else {
               // A message the person sent while a turn runs steers it: `wait: false` enters the running turn at its next
               // step, once (the call resolves as it enters). With no turn running it is an ordinary submit, a turn of its own.
@@ -2616,11 +2644,12 @@ async function pollPhoneInbox($: EngineInterface): Promise<void> {
         .finally(() => { launchRunning = false })
     }
     inboxRetryAt = 0
+    if (inboxWait && renew) $.clock.after(1, async () => { if (!inboxPolling) await pollPhoneInbox($) })
   } catch {
     inboxRetryAt = await $.clock.now() + 15_000
     // Never log a transport or submit error: it may contain the person's message.
     await report($, 'phone inbox', 'request failed')
-  } finally { inboxPolling = false }
+  } finally { inboxReading = false; inboxPolling = false }
 }
 type SettingsHelper = { sessionId: string; permissionMode: string; readAt: number }
 let settingsHelper: SettingsHelper | null = null

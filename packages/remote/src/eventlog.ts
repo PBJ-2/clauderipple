@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, truncateSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, closeSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { readJson, writeFileAtomic, writeFileAtomicAsync } from "./fsutil.ts";
 import { FRAME_CAP, INLINE_CAP } from "./protocol.ts";
 import { changeCount, toolInput } from "./tool-details.ts";
@@ -116,6 +116,9 @@ function prefix(text: string, length: number): string {
   const last = text.charCodeAt(length - 1);
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? length - 1 : length);
 }
+
+/** The most characters of one streamed block a carried event holds. */
+const LIVE_CARRY_CHARS = 8_000;
 
 export class EventLog {
   readonly epoch: string;
@@ -572,6 +575,20 @@ export class EventLog {
     return { events, more: remaining };
   }
 
+  /** The bytes `readAfter` would serve from `afterSeq` to the end, counted without reading; past `cap` it stops
+   * counting and answers something over `cap` (a reconnect only asks whether the gap is small enough to replay). */
+  bytesAfter(afterSeq: number, cap = Infinity, liveThinking = true): number {
+    this.assertOpen();
+    let bytes = 0;
+    for (let i = Math.max(0, Math.floor(afterSeq)); i < this.entries.length; i++) {
+      const entry = this.entries[i]!;
+      if ((!liveThinking && entry.desktopLive) || !this.visible(entry)) continue;
+      bytes += this.servedLength(entry, false);
+      if (bytes > cap) return bytes;
+    }
+    return bytes;
+  }
+
   /** The newest events, for a phone with no usable copy. Restatements are inert here (see `restate`). */
   tail(maxBytes = PAGE_CAP, liveThinking = true): { events: SessionEvent[]; hasOlder: boolean } {
     const { events, remaining } = this.page(this.entries.length - 1, -1, maxBytes, true, liveThinking);
@@ -601,6 +618,56 @@ export class EventLog {
     }
     return "";
   }
+
+  /**
+   * The streamed words of blocks whose final line has not reached the log, one event per block holding everything
+   * received so far, so a log that takes over from this one (a preview replaced by the whole conversation) can be
+   * given the start of an answer that is still being written. A block whose final line is in the log is left out.
+   */
+  unfinishedLive(): EventBody[] {
+    this.assertOpen();
+    const blocks = new Map<string, { event: EventBody & { kind: "delta" | "thinking" }; text: string }>();
+    for (const entry of this.entries) {
+      if (entry.kind !== "delta" && !(entry.kind === "thinking" && entry.streamed) || entry.msg === undefined || !this.visible(entry)) continue;
+      const event = this.read(entry);
+      if (event.kind !== "delta" && event.kind !== "thinking" || typeof event.text !== "string") continue;
+      const key = `${event.kind}:${entry.msg}`;
+      const held = blocks.get(key);
+      if (held) held.text += event.text;
+      else { const { seq: _seq, at: _at, ...body } = event; blocks.set(key, { event: body, text: event.text }); }
+    }
+    // Bounded events, not one: a block of many fragments joined into one would be cut by the line cap (red team round 2 M5),
+    // and a phone would read a prefix while the shared keys counted every character as delivered.
+    const bodies: EventBody[] = [];
+    for (const { event, text } of blocks.values()) {
+      for (let at = 0; at < text.length;) {
+        // Only a cut between two pieces is moved off a surrogate pair; the last piece keeps the rest as it is (a block can
+        // end on a lone high surrogate while its low half is still on the way), and every piece holds at least one unit,
+        // so the loop always advances (red team round 3: an empty piece looped forever and froze the host).
+        const rest = text.length - at;
+        let piece = rest <= LIVE_CARRY_CHARS ? text.slice(at) : prefix(text.slice(at, at + LIVE_CARRY_CHARS), LIVE_CARRY_CHARS);
+        if (!piece) piece = text.slice(at, at + 1);
+        bodies.push({ ...event, text: piece });
+        at += piece.length;
+      }
+    }
+    return bodies;
+  }
+
+  /** Blob ids this log handed to a phone as the result of its upload (as opposed to ones its own conversion made). */
+  private uploaded = new Set<string>();
+
+  /** `image` for a phone's upload: the id is remembered as one that was acknowledged, so a log that replaces this one can
+   * keep it even when the conversion stored the same bytes under the same id. */
+  upload(base64: string): string {
+    const id = this.image(base64);
+    this.uploaded.add(id);
+    return id;
+  }
+
+  uploadedBlobs(): ReadonlySet<string> { return this.uploaded; }
+
+  markUploaded(id: string): void { this.uploaded.add(id); }
 
   /** Content-addressed within this epoch: a rebase expires every old file/image reference. */
   image(base64: string): string {
@@ -688,5 +755,30 @@ export class EventLog {
     if (this.closed) return;
     this.closed = true;
     for (const segment of this.segments) releaseSegment(segment);
+  }
+
+  /** The clock appended events are stamped with from now on (a snapshot taken over by a host record takes the host's). */
+  setClock(now: () => number): void { this.now = now; }
+
+  /**
+   * Moves the log's directory to `dir` (which must not exist) and goes on there, open: same epoch, same seqs, nothing
+   * read again. Reopening a big log rebuilds its index from every segment (about 0.6 s for 90k events), which is what
+   * a snapshot taken over as a host record's log must not cost the loop.
+   * Windows refuses to rename a directory while a file in it is open (EPERM, 2026-12-18 CI: every snapshot fell back
+   * to a second full import under a new epoch), so every handle is let go first and the newest segment's is opened
+   * again where the files are afterwards (moved, or still in place when the rename failed). Sealed segments reopen
+   * on their next read.
+   */
+  moveTo(dir: string): void {
+    this.assertOpen();
+    const appended = this.segments.filter(segment => segment.fd >= 0);
+    for (const segment of this.segments) releaseSegment(segment);
+    try {
+      renameSync(this.dir, dir);
+      this.dir = dir;
+      for (const segment of this.segments) segment.file = join(dir, basename(segment.file));
+    } finally {
+      for (const segment of appended) segment.fd = openSync(segment.file, "a+", 0o600);
+    }
   }
 }

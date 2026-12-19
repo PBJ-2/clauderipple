@@ -39,6 +39,7 @@ export interface ActivityStoreOptions {
   /** One line a person reads for a call (sessions.ts `summarize`), from its safe input and the session's folder. */
   summarize: (tool: string, input: Record<string, unknown>, cwd: string) => string;
   onChange: (session: string, change: ActivityChange) => void;
+  log?: (line: string) => void;
   staleMs?: number;
   dropMs?: number;
   toolsKept?: number;
@@ -73,9 +74,12 @@ export class ActivityStore {
   private readonly entries = new Map<string, Entry>();
   private readonly opts: ActivityStoreOptions;
   private readonly now: () => number;
+  private sampleAt: number;
+  private latencies: number[] = [];
   constructor(opts: ActivityStoreOptions) {
     this.opts = opts;
     this.now = opts.now ?? Date.now;
+    this.sampleAt = this.now();
   }
 
   /** Folds one validated push for `session` (the host's id for it). Refused when it comes from an older producer, generation or sequence. */
@@ -126,6 +130,7 @@ export class ActivityStore {
     if (entry.status && entry.status.tool?.startedAt !== clock) summary = true;
     if (summary) { entry.revision++; if (entry.status) entry.status = { ...entry.status, revision: entry.revision }; }
     if (summary || tools.length || dropped) this.opts.onChange(session, { summary, tools, ...(dropped ? { reset: true as const } : {}) });
+    if (this.opts.log && this.latencies.length < 100_000) this.latencies.push(Math.max(0, now - body.sentAt));
     const running = [...entry.tools.values()].filter(row => row.state === "running").length;
     return reset ? { ok: true, reset: true, running } : { ok: true, running };
   }
@@ -177,6 +182,13 @@ export class ActivityStore {
   /** Marks a status no push renewed for `staleMs` stale, and drops it after `dropMs`. Called on the host's tick. */
   sweep(): void {
     const now = this.now();
+    if (now - this.sampleAt >= 60_000) {
+      this.sampleAt = now;
+      const samples = this.latencies.sort((a, b) => a - b);
+      this.latencies = [];
+      const n = samples.length;
+      if (n) this.opts.log?.(`[activity] push n=${n} p50=${samples[Math.floor(n / 2)]}ms p90=${samples[Math.floor(n * .9)]}ms max=${samples[n - 1]}ms`);
+    }
     const staleMs = this.opts.staleMs ?? ACTIVITY_STALE_MS, dropMs = this.opts.dropMs ?? ACTIVITY_DROP_MS;
     for (const [session, entry] of this.entries) {
       if (!entry.status) continue;

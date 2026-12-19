@@ -124,7 +124,7 @@ function controlledQueries(readInputs = true, waitForExit = false) {
   return { queryFn, queries };
 }
 
-function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {}, extra: Partial<Pick<SessionsOptions, "handoff" | "log" | "queryFn" | "desktopProjects" | "desktopRegistry" | "desktopExternalRegistry" | "desktopProcesses" | "bridgeClient" | "desktopSidebar" | "now" | "onSessions" | "onLoginProblem" | "environmentRoot" | "environmentWaitMs" | "environmentPollMs" | "environmentModeMs" | "modOfferMs" | "modResultMs" | "modCommandResultMs" | "away" | "onListed">> = {}) {
+function fixture(t: TestContext, script: Parameters<typeof scriptedQuery>[0] = {}, extra: Partial<Pick<SessionsOptions, "handoff" | "log" | "queryFn" | "desktopProjects" | "desktopRegistry" | "desktopExternalRegistry" | "desktopProcesses" | "bridgeClient" | "desktopSidebar" | "now" | "onSessions" | "onLoginProblem" | "environmentRoot" | "environmentWaitMs" | "environmentPollMs" | "environmentModeMs" | "modOfferMs" | "modeReadbackMs" | "modResultMs" | "modCommandResultMs" | "away" | "onListed">> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ripple-sessions-"));
   const cwd = path.join(dir, "project");
   fs.mkdirSync(cwd);
@@ -1579,6 +1579,21 @@ test("attention: a permission request is set, survives `seen`, and clears when t
   await f.sessions.decide(id, f.permissions.pending(id)[0]!.id, "allow");
   await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
   assert.notEqual(f.sessions.summaryOf(id)?.attention?.reason, "permission");
+});
+
+test("mark done never clears a live approval: the person must answer it", async t => {
+  const f = fixture(t, { permission: true });
+  const id = await f.create();
+  await waitFor(() => f.permissions.pending(id).length === 1);
+  assert.throws(() => f.sessions.markDone(id), (error: Error & { code?: string }) => error.code === "live_request");
+  assert.equal(f.sessions.summaryOf(id)?.attention?.reason, "permission");
+  assert.equal(sessionGroup(f.sessions.list().find(s => s.id === id)!), "input");
+  // Answered, the turn finishes unseen; that finished mark is the person's to mark done.
+  await f.sessions.decide(id, f.permissions.pending(id)[0]!.id, "allow");
+  await waitFor(() => f.sessions.summaryOf(id)?.state === "idle");
+  f.sessions.markDone(id);
+  assert.equal(sessionGroup(f.sessions.list().find(s => s.id === id)!), "done");
+  assert.throws(() => f.sessions.markDone("no-such-session"), /no such session/);
 });
 
 test("real host transitions classify identically in home sections and switcher glyphs", async t => {
@@ -5210,4 +5225,317 @@ test("a prompt whose window ran out counts once toward the mod's health, its lat
   t_fail(inbox, "s1", 201, "threw");
   assert.equal(inbox.unhealthy("s1"), true, "a third message that failed does count");
   inbox.close();
+});
+
+// ---- side chat (sideChatV1, S3 2026-12-18): the PC's /btw, mirrored by the host --------------------------------------
+
+test("a side chat forks the parent's conversation, answers apart from it, and is never listed", async t => {
+  const PARENT = "11111111-1111-4111-8111-111111111111", FORK = "22222222-2222-4222-8222-222222222222";
+  const parentQuery = scriptedQuery({}, PARENT), sideQuery = scriptedQuery({}, FORK);
+  let calls = 0;
+  const f = fixture(t, {}, { queryFn: params => (calls++ === 0 ? parentQuery : sideQuery).queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  const parentUsers = () => f.sessions.log(parent).tail().events.filter(e => e.kind === "user").length;
+  const before = parentUsers();
+
+  const side = await f.sessions.sideChat(parent, "side-1", "what did we decide?");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  assert.notEqual(side, parent);
+  assert.equal(sideQuery.options[0]?.resume, PARENT, "the first turn reads the parent's conversation");
+  assert.equal(sideQuery.options[0]?.forkSession, true, "as a fork: the parent's transcript is not written");
+  assert.equal(sideQuery.options[0]?.permissionMode, "default");
+  assert.equal(parentQuery.users.length, 1, "nothing reached the parent's conversation");
+  assert.equal(parentUsers(), before, "nor its log");
+  assert.deepEqual(f.sessions.list().map(s => s.id), [parent], "a side chat is not listed, as on the PC");
+  assert.equal(f.sessions.has(side), true, "the phone attaches to it by its id");
+  assert.equal(f.sessions.summaryOf(side)?.title, "what did we decide?");
+
+  // A resend of the request answers the same side chat; a follow-up is an ordinary send that continues the fork.
+  assert.equal(await f.sessions.sideChat(parent, "side-1", "what did we decide?"), side);
+  await f.sessions.send(side, "side-2", "and why?");
+  await waitFor(() => sideQuery.users.length === 2);
+  assert.equal(sideQuery.options.length, 1, "one fork, continued");
+  assert.equal(parentQuery.users.length, 1);
+
+  await assert.rejects(f.sessions.sideChat(side, "side-3", "deeper?"), (error: Error & { code?: string }) => error.code === "side_chat_nested");
+  await assert.rejects(f.sessions.sideChat("no-such-session", "side-4", "hi"), /no such session/);
+  await assert.rejects(f.sessions.sideChat(parent, "side-5", "   "), /empty/);
+});
+
+test("a later turn of a side chat resumes its own fork, never the parent again", async t => {
+  const PARENT = "33333333-3333-4333-8333-333333333333", FORK = "44444444-4444-4444-8444-444444444444";
+  const parentQuery = scriptedQuery({}, PARENT), sideQuery = scriptedQuery({}, FORK);
+  let calls = 0;
+  const f = fixture(t, {}, { queryFn: params => (calls++ === 0 ? parentQuery : sideQuery).queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  const side = await f.sessions.sideChat(parent, "side-a", "question");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  // The SDK process ends (a host restart, an idle stop); the next question starts it again.
+  f.sessions.stop(side);
+  await waitFor(() => f.sessions.summaryOf(side)?.state !== "running");
+  await f.sessions.send(side, "side-b", "follow-up");
+  await waitFor(() => sideQuery.options.length === 2);
+  assert.equal(sideQuery.options[1]?.resume, FORK);
+  assert.equal(sideQuery.options[1]?.forkSession, undefined);
+});
+
+test("concurrent retries of one side chat request make one fork, and a retry with other content is refused", async t => {
+  const PARENT = "55555555-5555-4555-8555-555555555555", FORK = "66666666-6666-4666-8666-666666666666";
+  const parentQuery = scriptedQuery({}, PARENT), sideQuery = scriptedQuery({}, FORK);
+  let calls = 0;
+  const f = fixture(t, {}, { queryFn: params => (calls++ === 0 ? parentQuery : sideQuery).queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  // Both requests are in flight before the first one's folder check finishes.
+  const [a, b] = await Promise.all([f.sessions.sideChat(parent, "dup-1", "what now?"), f.sessions.sideChat(parent, "dup-1", "what now?")]);
+  assert.equal(a, b, "the retry rides the first request");
+  await waitFor(() => f.sessions.summaryOf(a)?.state === "idle");
+  assert.equal(sideQuery.options.length, 1, "one fork was started");
+  assert.equal(calls, 2, "the parent and one side chat, no more");
+  await assert.rejects(f.sessions.sideChat(parent, "dup-1", "something else?"), /다른 내용이 이미 접수/);
+});
+
+test("a side chat whose first send fails leaves no record: the retry fails the same way and nothing counts as busy", async t => {
+  const PARENT = "77777777-7777-4777-8777-777777777777";
+  const parentQuery = scriptedQuery({}, PARENT);
+  const f = fixture(t, {}, { queryFn: params => parentQuery.queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  await assert.rejects(f.sessions.sideChat(parent, "clr-1", "/clear"));
+  assert.equal(f.sessions.busy(), false, "an unsent side chat is not work");
+  await assert.rejects(f.sessions.sideChat(parent, "clr-1", "/clear"), "the retry is not answered with a record nothing ever sent");
+  assert.equal(f.sessions.busy(), false);
+});
+
+test("a side chat whose first send is refused for another reason is rolled back too", async t => {
+  const PARENT = "88888888-8888-4888-8888-888888888888";
+  const parentQuery = scriptedQuery({}, PARENT);
+  const f = fixture(t, {}, { queryFn: params => parentQuery.queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  const sessions = f.sessions as unknown as { send: Sessions["send"] };
+  const realSend = sessions.send.bind(f.sessions);
+  sessions.send = () => { throw new Error("refused"); };
+  await assert.rejects(f.sessions.sideChat(parent, "refused-1", "question"), /refused/);
+  assert.equal(f.sessions.busy(), false);
+  sessions.send = realSend;
+  const side = await f.sessions.sideChat(parent, "refused-1", "question");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  assert.equal(parentQuery.options.length, 2, "the parent and exactly one fork: the refused attempt started nothing");
+});
+
+test("R2 M9: a side chat whose initial state could not be written leaves no record, and the retry really sends", async t => {
+  const PARENT = "99999999-9999-4999-8999-999999999999";
+  const parentQuery = scriptedQuery({}, PARENT);
+  const f = fixture(t, {}, { queryFn: params => parentQuery.queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  const sessions = f.sessions as unknown as { append: (id: string, body: { kind: string; state?: string }) => unknown };
+  const realAppend = sessions.append.bind(f.sessions);
+  let broken = true;
+  sessions.append = (id, body) => { if (broken && body.kind === "state" && body.state === "starting") throw new Error("injected log failure"); return realAppend(id, body); };
+  await assert.rejects(f.sessions.sideChat(parent, "init-1", "question"), /injected log failure/);
+  assert.equal(f.sessions.busy(), false, "a record nothing was sent to is not work");
+  broken = false;
+  const side = await f.sessions.sideChat(parent, "init-1", "question");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  assert.equal(parentQuery.options.length, 2, "the parent and one fork: the retry sent the question once");
+  assert.equal(f.sessions.log(side).tail().events.filter(event => event.kind === "user").length, 1);
+});
+
+test("R2 M9: a side chat record found with no trace of its first send is not answered to a retry as if it had run", async t => {
+  const PARENT = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+  const parentQuery = scriptedQuery({}, PARENT);
+  const f = fixture(t, {}, { queryFn: params => parentQuery.queryFn(params) });
+  const parent = await f.create();
+  await waitFor(() => f.sessions.summaryOf(parent)?.state === "idle");
+  // What an earlier crash between making the record and sending leaves behind.
+  const records = (f.sessions as unknown as { records: Map<string, { id: string }> }).records;
+  const now = Date.now();
+  const stale = { id: "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb", sdkSessionId: null, cwd: path.join(f.dir, "project"), model: "m", effort: null, permissionMode: "default", title: "question", createdAt: now, updatedAt: now, state: "starting", createdBy: "stale-1", contextWindow: null, desktopHandoff: "excluded", sideChat: { parent, from: PARENT } } as unknown as { id: string };
+  records.set(stale.id, stale);
+  const side = await f.sessions.sideChat(parent, "stale-1", "question");
+  assert.notEqual(side, stale.id, "the unsent record was replaced, not returned");
+  await waitFor(() => f.sessions.summaryOf(side)?.state === "idle");
+  assert.equal(parentQuery.options.length, 2);
+  assert.equal(records.has(stale.id), false);
+});
+
+// `claude --desktop --resume` carries no permission mode: the app opens the handed-off session in its own. The host puts the
+// phone's mode back once the app session has a bridge (appModeToApply), once, and says so when it could not.
+async function handedOffForMode(t: TestContext, options: { control?: (mode: string, inbox: ModInbox) => unknown; appMode?: string | null; handoff?: boolean } = {}) {
+  const projects = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-mode-"));
+  t.after(() => fs.rmSync(projects, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const sdkId = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+  const registry = new Map<string, DesktopProcess>();
+  const boundary = controlledQueries();
+  const asked: string[] = [];
+  let now = Date.now();
+  let sessions: Sessions | undefined;
+  const bridgeClient = new BridgeClient({ auth: () => ({ accessToken: "fixture-token", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+    if (String(url).includes("/events/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+    return Response.json({ data: [], worker_status: "idle" });
+  } });
+  bridgeClient.control = async (_id, _requestId, request) => {
+    if (request.subtype !== "set_permission_mode") return;
+    asked.push(String(request.mode));
+    await options.control?.(String(request.mode), sessions!.modInbox);
+  };
+  const f = fixture(t, {}, { queryFn: boundary.queryFn, desktopProjects: projects, desktopRegistry: () => registry, desktopProcesses: () => "", bridgeClient, now: () => now,
+    modeReadbackMs: 40, handoff: async () => "opened", log() {} });
+  sessions = f.sessions;
+  const id = await f.sessions.create({ clientMsgId: "create-mode", cwd: f.cwd, model: "claude-test", effort: "high", text: "ping", permissionMode: "bypassPermissions" });
+  await waitFor(() => boundary.queries.length === 1);
+  fs.mkdirSync(path.join(projects, "project"));
+  fs.writeFileSync(path.join(projects, "project", `${sdkId}.jsonl`), JSON.stringify({ type: "user", uuid: "first", cwd: f.cwd, permissionMode: "bypassPermissions", message: { content: "ping" } }) + "\n");
+  boundary.queries[0]!.emit({ type: "system", subtype: "init", session_id: sdkId });
+  boundary.queries[0]!.emit({ type: "result", subtype: "success" });
+  await waitFor(() => f.sessions.log(id).tail().events.some(e => e.kind === "notice" && e.code === "desktop_handoff_requested"));
+  const records = () => JSON.parse(fs.readFileSync(path.join(f.dir, "sessions.json"), "utf8")) as { appModeToApply?: { mode: string; at: number; issued?: boolean } }[];
+  const notices = (s: Sessions = f.sessions) => s.log(id).tail().events.filter(e => e.kind === "notice" && e.code === "desktop_settings_failed").map(e => (e as { text?: string }).text ?? "");
+  const openBridge = () => { registry.set(sdkId, { sessionId: sdkId, pid: 42, status: "idle", bridgeSessionId: "bridge" }); };
+  const report = (mode: string, inbox: ModInbox = f.sessions.modInbox) => inbox.listen(sdkId, now, [], mode);
+  const poll = async (s: Sessions = f.sessions) => { await s.pollDesktop(); await delay(80); await s.pollDesktop(); };
+  return { ...f, id, sdkId, registry, asked, records, notices, openBridge, report, poll, advance: (ms: number) => { now += ms; }, projects, boundary, clock: () => now };
+}
+
+test("a handoff of a bypass session puts bypass on the app session once its bridge is there, and never again", async t => {
+  const f = await handedOffForMode(t, { control: (mode, inbox) => setTimeout(() => inbox.listen("dddddddd-dddd-dddd-dddd-dddddddddddd", Date.now(), [], mode), 5) });
+  assert.deepEqual(f.records()[0]!.appModeToApply && { mode: f.records()[0]!.appModeToApply!.mode }, { mode: "bypassPermissions" }, "saved with the record at the handoff");
+  assert.equal(f.sessions.summaryOf(f.id)?.permissionMode, undefined, "the launcher confirms opening, not the mode");
+  await f.poll();
+  assert.deepEqual(f.asked, [], "no bridge yet: nothing is asked of the app");
+  f.openBridge();
+  f.report("default");
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+  assert.equal(f.records()[0]!.appModeToApply, undefined, "dropped once asked");
+  assert.equal(f.sessions.summaryOf(f.id)?.permissionMode, "bypassPermissions", "the mode the mod read back");
+  assert.deepEqual(f.notices(), []);
+  await f.poll(); await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"], "applied once");
+});
+
+test("a handed-off session whose app already reports the wanted mode is not asked", async t => {
+  const f = await handedOffForMode(t);
+  f.openBridge();
+  f.report("bypassPermissions");
+  await f.poll();
+  assert.deepEqual(f.asked, []);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+  assert.deepEqual(f.notices(), []);
+});
+
+test("a handed-off session's mode the mod does not read back is reported to the phone, once, and not asked again", async t => {
+  // The app's engine keeps reporting its own mode after the bridge's answer.
+  const f = await handedOffForMode(t);
+  f.openBridge();
+  f.report("default");
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+  assert.deepEqual(f.notices(), ["Claude 앱에 권한 모드가 적용되었는지 확인할 수 없습니다. Claude 앱에서 확인한 뒤 필요하면 직접 변경해 주세요."]);
+  await f.poll(); await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+  assert.equal(f.notices().length, 1);
+});
+
+test("a handed-off session's mode the app refuses is reported as not applied", async t => {
+  const f = await handedOffForMode(t, { control: () => { throw new Error("refused"); } });
+  f.openBridge();
+  f.report("default");
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+  assert.deepEqual(f.notices(), ["Claude 앱에 권한 모드를 적용하지 못했습니다. Claude 앱에서 직접 변경해 주세요."]);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+});
+
+test("a mode a person sets in the app after the handoff is never put back", async t => {
+  const f = await handedOffForMode(t, { control: (mode, inbox) => setTimeout(() => inbox.listen("dddddddd-dddd-dddd-dddd-dddddddddddd", Date.now(), [], mode), 5) });
+  f.openBridge();
+  f.report("default");
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"]);
+  f.report("plan");
+  await f.poll(); await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"], "the person's later change stands");
+  assert.deepEqual(f.notices(), []);
+});
+
+test("a handed-off session without the mod's report is asked blind after the grace time, not before", async t => {
+  const f = await handedOffForMode(t);
+  f.openBridge();
+  await f.poll();
+  assert.deepEqual(f.asked, [], "the mod may still report the app's own mode");
+  f.advance(21_000);
+  await f.poll();
+  assert.deepEqual(f.asked, ["bypassPermissions"], "no report to read back: the bridge's answer stands");
+  assert.deepEqual(f.notices(), []);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+});
+
+test("a handed-off session with no bridge is told, once, that its mode could not be applied", async t => {
+  const f = await handedOffForMode(t);
+  await f.poll();
+  f.advance(4 * 60_000);
+  await f.poll();
+  assert.deepEqual(f.notices(), [], "still inside the wait for a bridge");
+  f.advance(61_000);
+  await f.poll(); await f.poll();
+  assert.deepEqual(f.asked, []);
+  assert.deepEqual(f.notices(), ["Claude 앱에 권한 모드를 적용하지 못했습니다. Claude 앱에서 직접 변경해 주세요."]);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+});
+
+test("a host restart before the bridge appears keeps the mode to apply; one after it was asked does not ask again", async t => {
+  const f = await handedOffForMode(t, { control: (mode, inbox) => setTimeout(() => inbox.listen("dddddddd-dddd-dddd-dddd-dddddddddddd", Date.now(), [], mode), 5) });
+  f.sessions.shutdown();
+  assert.equal(f.records()[0]!.appModeToApply?.mode, "bypassPermissions");
+  const reopen = () => {
+    const calls: string[] = [];
+    const client = new BridgeClient({ auth: () => ({ accessToken: "fixture-token", organizationUuid: "org", expiresAt: Date.now() + 60_000 }), fetch: async (url, options) => {
+      if (String(url).includes("/events/stream")) return new Response(new ReadableStream({ start(controller) { options?.signal?.addEventListener("abort", () => controller.close(), { once: true }); } }));
+      return Response.json({ data: [], worker_status: "idle" });
+    } });
+    let again: Sessions;
+    client.control = async (_id, _requestId, request) => { if (request.subtype === "set_permission_mode") { calls.push(String(request.mode)); const mode = String(request.mode); setTimeout(() => again.modInbox.listen(f.sdkId, Date.now(), [], mode), 5); } };
+    again = new Sessions({ dir: f.dir, router, permissions: f.permissions, queryFn: () => { throw new Error("must not spawn another SDK writer"); }, desktopProjects: f.projects,
+      desktopRegistry: () => f.registry, desktopProcesses: () => "", bridgeClient: client, modeReadbackMs: 40, log() {}, onEvent() {}, onSessions() {} });
+    f.instances.push(again);
+    again.recover();
+    return { again, calls };
+  };
+  const first = reopen();
+  await first.again.pollDesktop();
+  assert.deepEqual(first.calls, [], "no bridge yet");
+  f.openBridge();
+  first.again.modInbox.listen(f.sdkId, Date.now(), [], "default");
+  await first.again.pollDesktop(); await delay(80); await first.again.pollDesktop();
+  assert.deepEqual(first.calls, ["bypassPermissions"], "applied after the restart");
+  first.again.shutdown();
+  // The ask was made, then the host went down before it knew the outcome: the flag is on the record as issued.
+  const file = path.join(f.dir, "sessions.json");
+  const rows = JSON.parse(fs.readFileSync(file, "utf8")) as { appModeToApply?: unknown }[];
+  rows[0]!.appModeToApply = { mode: "bypassPermissions", at: Date.now(), issued: true };
+  fs.writeFileSync(file, JSON.stringify(rows));
+  const second = reopen();
+  second.again.modInbox.listen(f.sdkId, Date.now(), [], "default");
+  await second.again.pollDesktop(); await delay(80); await second.again.pollDesktop();
+  assert.deepEqual(second.calls, [], "never asked twice");
+  assert.deepEqual(f.notices(second.again), ["Claude 앱에 권한 모드가 적용되었는지 확인할 수 없습니다. Claude 앱에서 확인한 뒤 필요하면 직접 변경해 주세요."]);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+});
+
+test("a mode the phone sets itself after the handoff outranks the one the handoff meant to apply", async t => {
+  const f = await handedOffForMode(t, { control: (mode, inbox) => setTimeout(() => inbox.listen("dddddddd-dddd-dddd-dddd-dddddddddddd", Date.now(), [], mode), 5) });
+  f.openBridge();
+  f.report("default");
+  await f.sessions.setMode(f.id, "plan");
+  assert.deepEqual(f.asked, ["plan"]);
+  assert.equal(f.records()[0]!.appModeToApply, undefined);
+  await f.poll(); await f.poll();
+  assert.deepEqual(f.asked, ["plan"], "bypass is not applied on top of the phone's choice");
 });

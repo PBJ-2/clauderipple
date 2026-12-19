@@ -5904,6 +5904,14 @@ provider:
 | A turn whose last response had no text made Claude Code ask "[Your previous response had no visible output…]": after an images card ended agy's answer (8e6afa58 2026-12-12, b1dfdd2b 2026-12-11) and on a stopped worker's notification agy was not run for (cdede7db, router.log 2026-12-16 18:16:59) | §4d-iii images ("No content is not enough"): a closing line (`closingLine`, `notesLine`) that is part of the reply and of `historyDigest`. |
 | A router restart's close logged a withdrawn permission card as "the person denied …" though nobody answered (router.log 2026-12-15 14:28:52, 14:32:57) | "Restarts": the log says the card was withdrawn without the person's answer; parked turns are cut by design and resume on the answer. |
 | An agy fork's stop of an agent its parent session launched could not be delivered once the parent went idle: an idle mod stopped polling (`unreachable`, 2026-12-16 audit) | §4d-iii `stop_workers`: an idle mod on an agy model with agents of its own running polls every 5 s (`IdleAgentPoll`). |
+| Red team round 1–2 of the phone path overhaul (Astra, 2026-12-18; QA-data `remote-overhaul-2026-12/redteam-r1.md`, `redteam-r2.md`; reproduced by probes, fixed on `overhaul/host`): a live Remote Control approval of a session the host had not opened was hidden by the mod's `running` activity (no attention, no alert), and a queued message was released behind it, also after the mod's ~60 s idle marker expired (reproduced at 61 s) | §11a *Approval hold*: RC's current wait and any open approval outrank the mod's activity, and an ordinary queued message is never released while one stands, whatever the idle markers say (3139827d, b1bb98b0). |
+| After the mod submitted message 1, message 2 was offered ~10 ms later, before message 1's turn started, because the previous turn's idle (late, or in the same millisecond) lifted a clock-based fence (R1-H4, R2-H4) | §11a *Queue fence*: only a turn that started after the submission lifts it (4be477e1, e300406f); never compare timestamps. |
+| A photo uploaded while a big session imported was acknowledged with a blob id of the temporary preview and vanished when the whole log replaced it, also after a failed finalization's retry and for a re-upload of a picture the transcript conversion already held (R1-H3, R2-H3 twice) | §11a *Cold import*: ids the phone was acknowledged with and the unfinished live answer are carried across every replacement of a snapshot (e2708985, 8d742726, 9abf906f). |
+| An unfinished live answer was carried as one combined event that the 64 KiB line cap cut while the shared `MessageKeys` counted it delivered, so the rest never reached a phone (R2-M5); a fragment ending on the high half of an emoji was then cut to an empty piece and the carry looped forever, **freezing the whole host** (round 3) | Carry in events of ≤ 8,000 characters, never inside a surrogate pair, never empty; a cut only between two pieces is moved off a pair (cf5e5a31, 155a7da7). |
+| List filters (routine fold, inactivity) hid a scheduled run still waiting on an approval once a newer run appeared, so nobody could answer it (R1-M10) | §11a *List parity*: a row that works, holds an approval or asks a question is always kept, filed where it would stand without the rule (6ceb753a). |
+| The mod's words overtook a tool line Remote Control had announced; a missing line's timeout then dropped lines announced a moment before; a failed request's partial answer stayed above its retry (inside the 40 ms buffer, or under the mod's row key); a confirmed answer was emptied by the next message; words held for a cleared conversation were published into its replacement (R1-M6/M7/M8, R2-M6/M7, R2-H1/H2) | §11a *Live text*: one pending-line barrier for both transports, overdue lines only, abandonment by the row the words stand in after a flush, a block confirmed under either key stays, a log restart discards the stream with timers cancelled and a fragment is accepted only from the record's current CLI id (632d6810, 64e71ec4, 2e74909d, 24e7dc83, 16965ce6, 4f401913, 0b88a7c4). |
+| Two concurrent retries of a side chat request made two forks; a side chat whose first send or initial write failed left a `starting` record that a retry was answered with although nothing had been sent, and held a restart back through `busy()` (R1-H1/M9, R2-M9) | §11a *Idempotence and rollback* (5f729e9d, 984fa6a7, 3a21b357). |
+| A deferred tail forgot its `keepThrough`, so a reconnecting phone replaced the rows it held (R1-M11); the background task scan reread one oversized line every slice and never finished (R1-M12); a failed finalization left the session on its preview with no job (R1-L13) | §11a *Cold import* (6d0ff140, ccb81681, 9d09b2ec). |
 
 ### Router-owned automatic updates (2026-10-21)
 
@@ -6745,3 +6753,169 @@ meta. Elapsed time on a client is `frame.at - startedAt + (now - receivedAt)`: n
 **Measured (loopback, `test/activity.test.ts` harness, 120 transitions):** router→host hop p50 ~1–2 ms; push → attached
 phone tool-row frame p50 ~1–2 ms, p95 < 3 ms; push → list watcher p95 < 3 ms; no sample over 1 s. Relay, Wi-Fi and the
 phone's own paint are not in these numbers.
+
+### 11a. The phone path overhaul (2026-12-18)
+
+Measured baseline from the owner's real logs (`host.log`, `router.log`, transcripts, 2026-12-11..18; QA-data
+`remote-overhaul-2026-12/evidence.md` §A): phone send → CLI turn start ~1.9–2.0 s median; mod inbox offer→claim median
+841 ms (p90 1387 ms), Stop offer→claim median 1273 ms; transcript `end_turn` → host `idle` median 6.5 s (p90 21 s); live
+text ~450 ms between deltas; cold open of a transcript 1.5 s at 109 MB and 4.7 s at 977 MB with the host loop blocked;
+a reconnect more than 4 frames behind lost the rows above its tail. Branch `overhaul/host`
+(`git log main..overhaul/host`); the sections below are what it changed and the rules its red team (rounds 1–2, QA-data
+`redteam-r1.md`, `redteam-r2.md`) added. Every addition is an optional field or capability: an old phone, host or mod
+degrades to the earlier behaviour.
+
+**Held mod-inbox reads (`wait`; 39f2ef45).** The mod's `GET /api/phone-inbox` used to be a 1.5 s poll, so an offer waited
+for the next poll. A mod that announces the `wait` capability now has the read held (`ModInbox.wait`, `local-control.ts`):
+the host answers the moment an offer, a steer, a Stop or a withdrawal for that session arrives, and otherwise after
+1500 ms with `{ wait: true }` (the old heartbeat interval: mode, holding and launch state still refresh, and the hold stays
+under the router's 5 s admin timeout). A hold is only a wake-up: the mod reads the pending list again and claims with the
+usual revision check, so claim/result/expiry safety is unchanged. A `stops`-only reader is woken by an abort only. The mod
+sends `wait` only after a host has answered `wait: true`, so an old host (no field) keeps the 1.5 s poll, and an old mod
+(no capability) gets an immediate answer: never a tight loop either way (`register.test.tsx` "phone inbox renews a held
+read immediately but falls back to the old clock on downgrade"; `local-control.test.ts` "held reads wake for offers, steers
+and stops; a legacy read never waits"). **Measured (loopback, that test, 30 offers/steers/stops):** offer→claim p50 0.72 ms,
+p90 1.19 ms, against 841 ms / 1387 ms before. The phone's transit, relay and the CLI's own turn start are not in it.
+
+**Turn end from the mod (7d8ee646, 4be477e1, e300406f, b1bb98b0).** The mod already reported `turn.complete`
+(§11 *Turn ends*); the host now trusts it: an accepted activity push with an `idle` status flips the session idle at once
+and releases the queued message, instead of waiting for the transcript's `end_turn` and the Stop-hook summary line (which
+trail by seconds: median 6.5 s, p90 21 s). The transcript path stays as the fallback for a session with no live mod, and a
+later Stop-hook wrap-up updates the idle session without making it busy again (`desktop-stream.test.ts` "mod completion
+releases the queue before Stop hooks", with and without Remote Control). Two fences keep that speed from double-feeding the app:
+- *Queue fence.* After the mod accepts a phone prompt the session stays busy for draining until a turn that started
+  **after the submission** has been seen: the submission records the mod turn last reported and a started flag, and only
+  the mod reporting another turn running, the registry busy after it, or a transcript turn end written after it lifts the
+  fence. Comparing clocks does not work: the previous turn's idle can arrive late stamped after the submission, or share its
+  millisecond (R2-H4). The 60 s fallback and an explicit steer are unchanged (`sessions.ts` `modSubmitted`).
+- *Approval hold.* An ordinary queued message is never released while Remote Control reports `requires_action` or the host
+  holds an open approval (permission record, mod approval), whatever the mod's idle marker (it expires after about a
+  minute) or the registry says. Remote Control's current wait and an approval the host holds also outrank the mod's
+  `running` activity in the row's state, so a session the host never opened still shows the approval (3139827d, b1bb98b0;
+  `live-path-fixes.test.ts` H2 ×3, `desktop-stream.test.ts` "mod completion does not dismiss an open approval or deliver
+  past it"). A message that supersedes an open prompt is queued first, and the drain runs again once the prompt is denied.
+
+**Live text from the mod (f52a9bdd, 632d6810, 64e71ec4, 2e74909d, 24e7dc83, 16965ce6, 4f401913, 0b88a7c4).** The mod's
+`turn.step` stream carries the model's words before Remote Control's upload does (~160 ms direct against ~450 ms between RC
+deltas, evidence §A), and it works with Remote Control off. `desktop-activity.ts` coalesces main-loop text and visible
+thinking for 50 ms (`ACTIVITY_FLUSH_MS`) and adds them to the activity push as `live: [{ turnId, step, index, kind:
+"text"|"thinking", offset, text, startedAt }]` (≤ 16 blocks, ≤ 8192 chars each, `desktop-observation.ts` allowlist; not
+part of a phone `activity` frame). `offset` is in UTF-16 code units, so a receiver never joins text across a gap. A
+fragment is expendable, unlike a tool row or a turn end: it is detached before the POST, and a lost push is a gap in
+offsets, never a wrong prefix. An older router or host that answers 400/413 to the field gets the same status and rows without
+`live` for `ACTIVITY_COMPAT_MS`. The host feeds the fragments into the same live-delta path Remote Control's blocks use
+(`Sessions.receiveActivity`, shared `MessageKeys` prefixes), and the three sources reconcile on one row:
+- the **final transcript line takes the live row's key** (`desktop-stream.test.ts` "mod text, RC and final line share a
+  row", mod / RC / offline / transcript first); RC fills a missing suffix, but a replay or a later answer with the same
+  prefix stays a different row;
+- a fragment is accepted only when its CLI id is the record's **current** `sdkSessionId` (a record that followed `/clear` in
+  place keeps its public id, also a key of `moved`; the conversation the app left is still rejected);
+- the **pending-line barrier** applies to both transports: words wait behind a durable line (a tool line) that Remote
+  Control announced and the transcript has not written, so the line does not land under the answer after it; after
+  `STREAM_ORDER_WAIT_MS` (2500) only the lines **announced longer ago than that** are dropped, a line announced since keeps
+  its own wait;
+- a failed request's partial answer is emptied by the **row the words actually went out under** (the mod's key when it
+  published first), after the 40 ms buffer of the last message is flushed, never only by the RC key; a block the transcript
+  has confirmed under either key is never emptied or appended to;
+- restarting a log (a `/clear` in place, a replaced conversation) discards the session's stream with its timers cancelled,
+  nothing force-flushed.
+
+**Cold import in slices; resume by bytes (3b2e0c37, 7714e4d4).** A transcript over `SYNC_IMPORT_MAX` (4 MB) is no longer
+converted whole in the loop. The first phone to open it gets a **preview epoch** of the last `PREVIEW_BYTES` (1 MB),
+converted at once (20–40 ms; `[attach]` kind `cold-preview`, `hasOlder: true`), while the whole transcript is read in the
+background in `SLICE_MS` (12 ms) slices that yield to the loop. The whole log then takes the preview's place under a
+**new epoch** and phones on the preview are sent its tail; a live Remote Control session becomes its record only then, with
+its log moved in place (`EventLog.moveTo`: same epoch, nothing read twice). A stop or settings change that needs the record
+now finishes the read synchronously. The background-task scan and a tail's restart seed run in slices the same way.
+**Measured (synthetic 200 MB transcript, `cold-import.test.ts`):** `log()` 2.4 s blocking before, 20–50 ms after; the whole
+import finishes in 2.6–3 s in the background with the worst timer gap ~45 ms; a record's import of a finished snapshot
+0 ms instead of 2.9 s. What a snapshot holds that cannot be rebuilt is **carried across any replacement** of it (a
+finished import, a failed finalization's retry, a rewritten transcript; per-session stash dir plus unfinished live events,
+restored before the new epoch is published; discarded when the session vanishes):
+- every upload the phone was **acknowledged with** (`EventLog.upload`, `uploadedBlobs`), also one whose bytes the
+  transcript conversion already holds under the same content-addressed id (blob ids are minted per epoch, reads are not);
+- the unfinished live answer, in events of ≤ 8,000 characters (`EventLog.unfinishedLive`), never one combined event the
+  64 KiB line cap would cut, and never a cut inside a surrogate pair; a piece is never empty.
+A failed finalization drops the preview so the next read starts a new job; the background scanner keeps one `LineScanner`
+and its partial line across slices (a line longer than one slice no longer rereads from its start forever).
+*Resume.* A reconnecting phone is replayed the exact gap when it is at most `CATCHUP_BYTES` (4 MiB, counted from the log's
+index, nothing read), not 4 frames (~1 MB). A larger gap gets the tail with the optional **`tail.keepThrough`** (the seq the
+phone resumed from, same epoch): the app merges by seq instead of replacing and fills the hole with `history` from
+`events[0].seq`; an old app ignores the field and replaces as before. A tail deferred by socket backpressure keeps its
+epoch and `keepThrough` (`pendingTail`) and reuses them while that epoch is current (`server.test.ts` "a reconnect that
+missed >=2 MiB is replayed exactly", "…over the replay bound…", "a tail deferred by backpressure…").
+
+**List parity with the Claude app sidebar (c5fa9fb4, 6ceb753a).** The phone listed dozens of rows the PC never shows.
+Measured on the owner's Mac 2026-12-18 before the change: 104 loose scheduled-task runs, `/btw` side chats, runs of deleted
+tasks, host-only SDK sessions idle for up to 67 days, and an environment record whose app session was deleted 52 days
+earlier (`sidebar.ts`; the rules follow the app's own data and code, Dec 2026 build; tests in `sidebar.test.ts`):
+- *Routines:* one row per scheduled task, its newest run that is neither archived nor of a deleted task, under the task's
+  display name; every other run is in no view.
+- *Deleted tasks:* a run whose task is gone from `scheduled-tasks.json` is hidden; without a readable file no task counts as
+  deleted.
+- *Side chats:* `spawnedFrom.btw && sideSession && userFork`, not `lineageDetached`, are hidden in every view.
+- *Tombstones:* a `deleted_<uuid>` entry hides its record even while the record lingers.
+- *Inactivity:* the sessions section honours the sidebar's last-activity filter (`codeActivityDays`; 0 = all); pinned and
+  grouped rows are exempt.
+- *Host-only SDK sessions:* a host-run session no app row names is listed only while in use (working, asking, queued, or
+  active within 24 h); a record the app is starting is listed without a row only until the app names its conversation or for
+  ten minutes.
+- *Engaged rows are always kept:* a row that works (running, starting, waiting), holds an approval or asks a question
+  survives the routine and inactivity folds, filed where it would stand without the rule (Routines for a run, the plain
+  sessions section for an old row). Side chats, tombstones and archived rows stay excluded even then.
+The sidebar store is read through its own `SidebarStorage` (one cached key per file), so a second key needs a second reader.
+
+**Mark done and side chat (9ef8269f, 9a5eba94, b54d14e4, 600c43b4, 83179165, 5f729e9d, 984fa6a7, 3a21b357).**
+- *`markDoneV1`.* The phone sends `{ t: "done", session }`; the host clears the session's attention, reads it up to now and
+  keeps a done mark (`list-state.json` `done`) that reads as idle with no dot on both list views until the session's next
+  activity; it survives a restart, and mark-unread takes it back. A live permission request or `AskUserQuestion` is refused
+  (`error`, code `done`): the person must answer it. For a Claude app session the PC is asked to agree through the app's own
+  "Mark as completed" (`ccd_sidebar mark_completed` on `"self"`, asks nobody), run by the session's own mod as the new inbox
+  kind `done`, offered only to a mod that announced the `done` cap; a refusal (a turn runs) or no mod leaves the phone's mark
+  standing, and done offers touch neither the send queue nor the mod's health. `mark_completed` is pinned in
+  `engine-contract.snapshot.json`. Claude's files are never written.
+- *`sideChatV1`.* On the PC a side chat (`/btw`) is a fork of the parent that the sidebar hides and that never writes the
+  parent. The phone sends `op: "side_chat" { session, clientMsgId, text }`; the host answers `{ session }` for a session of
+  its own whose first turn **forks the parent's conversation as it is now** (SDK `resume` + `forkSession`, so the parent's
+  transcript is only read), in the parent's folder and model with permission mode `default`. It is never handed to the Claude
+  app, never listed, and kept out of the transcript scan; follow-ups are ordinary `send`s that continue the fork. The parent's
+  mod and send queue are untouched. Refusals: `side_chat_nested`, `side_chat_unavailable` (no conversation yet),
+  `side_chat_command` (`/clear`, `/new`, `/exit` as the question, refused before any record exists).
+- *Idempotence and rollback.* `clientMsgId` is reserved synchronously with parent + question as its fingerprint: a
+  concurrent retry rides the first request's promise, and the same id with other content is refused with the ordinary send's
+  same-id message. Creation is rolled back (log, seen ids, files, record) on any definite failure before the SDK took the
+  question, including a failed record or initial-state write; an unknown outcome keeps the record with its receipt. A retry
+  is answered with an existing record only if the first send left a trace (receipt, message or live query); a record with
+  none is dropped and made again (`sessions.test.ts`, "a side chat …", "R2 M9 …").
+
+**Log lines (236e3598, f7c32900, 39f2ef45).** `[send] recv s= item= sentAt= at=` at frame receipt (the phone's optional
+`send.sentAt`, epoch ms, diagnostics only); `[attach] <session> warm|cold|cold-preview <ms> tail|resume from=N|tail
+keepThrough=N|current events= bytes= lastSeq=`; `[ready] <client> hello->ready <ms> open->ready <ms> sessions=`;
+`steer=1` on `[mod inbox]` lines; `[approval] id= ask=<ms> card=<ms> | answer=<ms> state=` (no prompt or tool input);
+`[activity] push n= p50= p90= max=` once a minute over `now - sentAt` of accepted pushes. These are the measurements that
+were missing for §11a's baseline (evidence §A "Missing log points").
+
+### 11b. A handed-off session keeps its permission mode (2026-12-19)
+
+**Observed.** A session made on the phone in 권한 무시 (`bypassPermissions`) was handed to the Claude app and then asked for
+approvals on the computer: `claude --desktop --resume <id>` carries nothing about the mode, so the app opened it in its own.
+Only model and effort were applied to the app after a handoff (`syncDesktopSettings`); the record's `permissionMode` was kept
+for a later host resume but never reached the app. `claude --help` (CLI at the time) lists `--permission-mode` and
+`--allow-dangerously-skip-permissions`, but says nothing of them for `--desktop` (only `--continue`/`--resume <id>` pick the
+session), and the app's reading of them could not be tested without opening real app sessions, so the verified path is used.
+
+**What the host does.** When the launcher confirms the handoff, the record gets `appModeToApply: { mode, at, issued? }` (the
+mode confirmed on the record, else its launch mode). `applyAppMode` (run by `syncDesktopSettings` on every poll) waits for the
+app session's bridge, then runs the phone's own `changeMode` once: the bridge's `set_permission_mode`, read back by the mod
+(`modInbox.readMode`). If the mod already reports the wanted mode nothing is sent; with no mod report it asks blind only
+`APP_MODE_MOD_GRACE_MS` (20 s) after the handoff. The flag is saved as `issued` before the ask and dropped when it answers,
+so it is never asked twice, a person's later change in the app is never overruled, and a host restart before the bridge
+appears keeps it while one after the ask does not repeat it (it says "cannot confirm" if the mod then reports another mode).
+A mode the app refused or the mod did not read back, or no bridge within `APP_MODE_GIVE_UP_MS` (5 min; Remote Control off),
+appends one `desktop_settings_failed` notice ("Claude 앱에 권한 모드를 적용하지 못했습니다…" / "…적용되었는지 확인할 수
+없습니다…"). A mode the phone sets itself first (`setMode`) drops the pending one. Until it lands, a bridged record's list
+mode is the mod's own report when it has one (the transcript still names the phone's mode until the app writes a line).
+Bypass needs the record launched with it (`bypassAllowed`): an app session that was not cannot take it, which shows as a refused
+change. Desktop-first creation needs no such step: the mod's `start_session` already carries `permission_mode`, reads the
+child's actual one back (`childSettings`), and `applyLaunchSettings` records it and says when it differs.
+Tests: `test/sessions.test.ts` "handoff of a bypass session…" and the `handed-off session` mode cases.

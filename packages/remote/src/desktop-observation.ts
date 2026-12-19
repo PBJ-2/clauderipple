@@ -45,7 +45,19 @@ export interface ActivityToolPush {
   input?: ActivityInput;
 }
 
+export interface LiveFragment {
+  turnId: string;
+  step: number;
+  index: number;
+  kind: "text" | "thinking";
+  offset: number;
+  text: string;
+  startedAt: number;
+}
+
 export interface ActivityPush {
+  /** Main-loop blocks, offsets in UTF-16 code units. Not part of a phone activity frame. */
+  live?: LiveFragment[];
   v: 1;
   /** the CLI session id (`$.session.id()`) */
   session: string;
@@ -187,7 +199,11 @@ export function validAppStatePush(raw: unknown): raw is AppStatePush {
 
 /** The one push body a mod sends; anything else is refused, never guessed at. */
 export function validActivityPush(raw: unknown): raw is ActivityPush {
-  if (!isRecord(raw) || !only(raw, ["v", "session", "producer", "generation", "seq", "sentAt", "cwd", "status", "tools", "gap"])) return false;
+  if (!isRecord(raw) || !only(raw, ["v", "session", "producer", "generation", "seq", "sentAt", "cwd", "status", "tools", "gap", "live"])) return false;
+  if (raw.live !== undefined && (!Array.isArray(raw.live) || raw.live.length > 16 || !raw.live.every(block =>
+    isRecord(block) && only(block, ["turnId", "step", "index", "kind", "offset", "text", "startedAt"]) && isText(block.turnId, 120) &&
+    isTime(block.step) && isTime(block.index) && isTime(block.offset) && isTime(block.startedAt) &&
+    (block.kind === "text" || block.kind === "thinking") && isText(block.text, 8192)))) return false;
   if (raw.v !== 1 || !isText(raw.session, 200) || typeof raw.producer !== "string" || !PRODUCER.test(raw.producer)) return false;
   if (!isTime(raw.generation) || !isTime(raw.seq) || !isTime(raw.sentAt)) return false;
   if (raw.cwd !== undefined && !isText(raw.cwd, 4096)) return false;

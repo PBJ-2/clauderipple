@@ -11,6 +11,7 @@ import { deliveredFiles, EventLog, imageBlobId } from "./eventlog.ts";
 import { creationDateToFileTime, parseFileTime, processCommands, processSnapshot, sameFileTime, type ProcessSnapshot } from "./processes.ts";
 import { fileImages, messageContent, rememberScratchpad, scratchpadOf, sessionFileTool, unshownFiles, type ImageMediaType, type ImageSink } from "./images.ts";
 import { narrationBody } from "./narration.ts";
+import type { LiveFragment } from "./desktop-observation.ts";
 import { artifactOf } from "./artifact.ts";
 import { PERMISSION_MODES, type BackgroundTask, type Delivery, type EventBody, type Figures, type PermissionMode, type PlanStep, type SessionSummary, type ToolCall } from "./protocol.ts";
 import { WRAP_TOOL, wrapUpFields, type WrapUpFields } from "./wrap-up.ts";
@@ -52,8 +53,24 @@ interface ImportCursor {
   state: Map<string, SubagentState>;
   /** The log's clock: transcript time while lines are converted, the host's own afterwards. */
   clock: { at: number; importing: boolean };
+  /** The line keys this import converts with, when not the session's shared ones (a tail preview's own, see `preview`). */
+  keys?: MessageKeys;
 }
-interface Imported { size: number; mtime: number; log: EventLog; dir: string; children?: Map<string, SubagentState>; cursor?: ImportCursor }
+/** `preview`: only the transcript's end was converted, while the whole of it is read in the background (`ImportJob`). */
+interface Imported { size: number; mtime: number; log: EventLog; dir: string; children?: Map<string, SubagentState>; cursor?: ImportCursor; preview?: ImportJob }
+/** An import in progress: the transcript is read up to `stat.size` from `scanner`'s place, into `log`. */
+interface ImportRun { id: string; fd: number; stat: fs.Stats; source: Source; log: EventLog; dir: string; scanner: LineScanner; state: Map<string, SubagentState>; clock: ImportCursor["clock"]; keys: MessageKeys }
+/** A whole-transcript import read in slices that yield to the event loop; `done` settles when it is in place or given up. */
+interface ImportJob { run: ImportRun; finished: boolean; cancelled: boolean; done: Promise<void> }
+
+/**
+ * A transcript up to this size is converted at once when a phone opens it (about 50 ms at the measured ~14 ms/MB).
+ * A bigger one held the host's loop for seconds (109 MB 1.5 s, 977 MB 4.7 s, 2026-12-18): it gets a preview of its
+ * last PREVIEW_BYTES at once, and the whole of it is read in the background in slices of SLICE_MS.
+ */
+export const SYNC_IMPORT_MAX = 4 * 1024 * 1024;
+const PREVIEW_BYTES = 1024 * 1024;
+const SLICE_MS = 12;
 
 const EDGE = 64;
 /** The up-to-64 bytes of `fd` ending at `end`, as a string to compare later. */
@@ -63,7 +80,7 @@ function edgeBytes(fd: number, end: number): string {
   const n = buffer.length ? fs.readSync(fd, buffer, 0, buffer.length, from) : 0;
   return buffer.toString("latin1", 0, n);
 }
-export interface DesktopProcess { sessionId: string; pid: number; status: "busy" | "shell" | "idle" | "waiting"; bridgeSessionId?: string; /** The folder the app's worker runs in, as its registry records it. */ cwd?: string; /** A CLI running outside the Claude app, not one of the app's writers. */ external?: true; /** When this process started (epoch ms), as its registry records it. Work begun before it is not running in it. */ startedAt?: number; /** When the registry last changed `status` (epoch ms). */ statusAt?: number; /** The registry says busy, but the main turn ended after it said so: only background work runs. `status` reads idle then. */ backgroundOnly?: true; /** With backgroundOnly: when that main turn ended (epoch ms). */ turnEndedAt?: number }
+export interface DesktopProcess { /** The session's own main turn supersedes a lagging bridge status. */ modTurn?: "running" | "idle"; sessionId: string; pid: number; status: "busy" | "shell" | "idle" | "waiting"; bridgeSessionId?: string; /** The folder the app's worker runs in, as its registry records it. */ cwd?: string; /** A CLI running outside the Claude app, not one of the app's writers. */ external?: true; /** When this process started (epoch ms), as its registry records it. Work begun before it is not running in it. */ startedAt?: number; /** When the registry last changed `status` (epoch ms). */ statusAt?: number; /** The registry says busy, but the main turn ended after it said so: only background work runs. `status` reads idle then. */ backgroundOnly?: true; /** With backgroundOnly: when that main turn ended (epoch ms). */ turnEndedAt?: number }
 
 /**
  * pid → the start time `ps` reported for it. A pid's start time never changes while it lives, and
@@ -199,6 +216,9 @@ export interface DesktopOptions {
    * app id by its CLI id, a sender's record by its app id, and the sender's session id as the host lists it. Without
    * them a named sender stays `peer`. */
   appRecords?: { appIdFor: (cliId: string) => string | undefined; senderFor: (appId: string) => SenderRecord | undefined; publicIdFor: (appId: string) => string | undefined };
+  /** A big transcript's background import took its preview's place (a new epoch), or left it to be rebuilt. */
+  onImported?: (id: string) => void;
+  log?: (line: string) => void;
 }
 
 /** How long a delivered message whose sender's records were not readable yet is looked at again, and how many per log. */
@@ -362,6 +382,69 @@ export const streamKey = (message: string, index: number): string => `${message}
 export class MessageKeys {
   private lines = new Map<string, string[]>();
   private aliases = new Map<string, string>();
+  // turn.step has no API message id. Join the first prefix to the next matching main-loop line, in
+  // block order, then pin the UUID permanently like an RC alias. Keep bounded prefixes, not replies.
+  private live = new Map<string, { key: string; rcKey?: string; index: number; kind: string; prefix: string; length: number; startedAt: number; done: boolean }>();
+  private recent = new Map<string, { kind: string; prefix: string; at: number; taken: boolean }>();
+
+  fragment(fragment: LiveFragment, producer: string, rc?: { key: string; text: string; sent: number; kind: string }): { key: string; text: string } | undefined {
+    const { kind, index, offset, text, startedAt } = fragment;
+    const token = `mod:${producer}:${fragment.turnId}:${fragment.step}:${index}`;
+    let block = this.live.get(token);
+    if (!block) {
+      if (offset !== 0) return;
+      const prefix = text.slice(0, 256);
+      const final = [...this.recent.entries()].find(([key, row]) => !row.taken && row.at >= startedAt && row.kind === kind &&
+        key.endsWith(`:${index}`) && row.prefix.startsWith(prefix));
+      if (final) final[1].taken = true;
+      // Never inherit the preceding step's RC block just because both answers start the same way.
+      const shared = rc?.kind === kind && rc.sent > 0 && !this.recent.has(rc.key) &&
+        ![...this.live.values()].some(other => other.rcKey === rc.key) && (text.startsWith(rc.text) || rc.text.startsWith(text));
+      block = { key: shared ? rc.key : token, ...(shared ? { rcKey: rc.key } : {}), index, kind,
+        prefix: shared && rc.sent > text.length ? rc.text.slice(0, Math.min(rc.sent, 256)) : prefix,
+        length: shared ? rc.sent : 0, startedAt, done: !!final };
+      this.live.set(token, block);
+      if (this.live.size > 64) this.live.delete(this.live.keys().next().value!);
+    }
+    if (block.done || block.kind !== kind || offset > block.length || offset + text.length <= block.length) return;
+    const added = text.slice(block.length - offset);
+    block.length = offset + text.length;
+    if (block.prefix.length < 256 && offset <= block.prefix.length) block.prefix = (block.prefix.slice(0, offset) + text).slice(0, 256);
+    return { key: block.key, text: added };
+  }
+
+  /** Bind an RC block only once. Either transport may get ahead or drop a push, so let the longer
+   * contiguous prefix win. A completed block suppresses only replays of its exact API key. */
+  fromRC(index: number, kind: string, text: string, key: string): { key: string; text: string } | undefined {
+    if (this.recent.has(key)) return { key, text: "" };
+    const prefix = text.slice(0, 256);
+    const block = [...this.live.values()].find(b => b.rcKey === key) ?? [...this.live.values()].find(b =>
+      !b.done && !b.rcKey && b.index === index && b.kind === kind && (prefix.startsWith(b.prefix) || b.prefix.startsWith(prefix)));
+    if (!block) return;
+    block.rcKey = key;
+    const added = block.done ? "" : text.slice(block.length);
+    if (added) { block.length = text.length; block.prefix = prefix; }
+    return { key: block.key, text: added };
+  }
+
+  /** The request behind RC block `key` was given up: nothing may join its row again, so a later mod fragment or line
+   * of that block cannot revive the words the abandonment just emptied. */
+  retire(key: string): void {
+    for (const block of this.live.values()) if (block.rcKey === key) block.done = true;
+  }
+
+  final(message: string, uuid: string, kind: string, text: string, at: number | null): void {
+    if (!text) return;
+    const prefix = text.slice(0, 256);
+    const key = this.key(message, uuid);
+    if (key.startsWith("mod:")) return; // a rewrite of a line already pinned to the mod
+    const match = [...this.live.values()].find(block => !block.done && block.kind === kind &&
+      (block.rcKey ? block.rcKey === key : key.endsWith(`:${block.index}`) && (at === null || at >= block.startedAt) && prefix.startsWith(block.prefix)));
+    if (match) { match.done = true; match.rcKey = key; this.alias(uuid, match.key); }
+    this.recent.set(key, { kind, prefix, at: at ?? Date.now(), taken: !!match });
+    if (this.recent.size > 32) this.recent.delete(this.recent.keys().next().value!);
+  }
+
   /** Record `uuid` as the next line of `message` (a line seen again keeps its place). */
   note(message: string, uuid: string): void {
     let list = this.lines.get(message);
@@ -374,6 +457,7 @@ export class MessageKeys {
   }
   /** The stream named the key of the block line `uuid` holds. */
   alias(uuid: string, key: string): void {
+    if (this.aliases.get(uuid)?.startsWith("mod:")) return;
     this.aliases.set(uuid, key);
     if (this.aliases.size > 512) this.aliases.delete(this.aliases.keys().next().value!);
   }
@@ -592,6 +676,12 @@ function convertLine(line: string, cwd: string, summarize: Summarize, sink?: Ima
   } else if (r.type === "assistant" && message && Array.isArray(message.content)) {
     const tools: ToolCall[] = [];
     const msg = str(r.uuid) || str(message.id);
+    if (subs?.keys && messageId && src && !sidechain) {
+      for (const value of message.content) {
+        const block = object(value);
+        if (block?.type === "text" || block?.type === "thinking") subs.keys.final(messageId, src, block.type, str(block[block.type]), at);
+      }
+    }
     // A thinking line takes the key its words streamed under, as a text line does (sessions.ts DesktopStream
     // streams thinking blocks live), so it replaces that row in place and the phone shows the block once.
     const thinkingMsg = !!subs?.keys && !!messageId && !!src && !sidechain && message.content.some(value => object(value)?.type === "thinking") ? subs.keys.key(messageId, src) : msg;
@@ -841,6 +931,12 @@ export class DesktopSessions {
   private projects: string;
   private sources = new Map<string, Source>();
   private imported = new Map<string, Imported>();
+  /** Background whole-transcript imports, each replacing its session's preview when done (see `preview`). */
+  private jobs = new Map<string, ImportJob>();
+  /** Sessions whose background-task scan is catching up with a big transcript in the background (see `scan`). */
+  private scanning = new Set<string>();
+  /** Sessions whose tail restart seed is being read in the background (see `seedLater`). */
+  private seeding = new Set<string>();
   private subImports = new Map<string, Imported>();
   private tasks = new Map<string, { file: string; offset: number; tracker: BackgroundTasks; copies: LineCopies }>();
   /** Per-session subagent state for an incremental tail (a bridged session), so a tool_result in a
@@ -887,6 +983,7 @@ export class DesktopSessions {
     return Array.from(this.sources.values()).filter(s => !excluded.has(s.summary.id)).map(s => {
       // Unfinished-looking tasks linger in old transcripts; only a busy process can have any running.
       const live = this.liveProcess(s.summary.id);
+      if (live?.modTurn) s.summary = { ...s.summary, state: live.modTurn };
       if (live?.bridgeSessionId) {
         const working = live.status === "busy" || live.status === "shell";
         const taskList = this.backgroundTaskList(s.summary.id);
@@ -924,6 +1021,18 @@ export class DesktopSessions {
     this.scannedAt = -Infinity;
   }
 
+  private modTurns = new Map<string, { running: boolean; at: number }>();
+
+  /** Only accepted main-loop activity reaches here. A new start supersedes the end even when background
+   * workers keep the registry continuously busy. Without renewals the transcript takes over again. */
+  modTurn(id: string, running: boolean, at: number): boolean {
+    const previous = this.modTurns.get(id);
+    this.modTurns.delete(id);
+    this.modTurns.set(id, { running, at });
+    if (this.modTurns.size > 100) this.modTurns.delete(this.modTurns.keys().next().value!);
+    return previous?.running !== running;
+  }
+
   liveProcess(id: string, maxAgeMs = 1000): DesktopProcess | undefined {
     return this.settled(id, this.registered(id, maxAgeMs));
   }
@@ -941,6 +1050,14 @@ export class DesktopSessions {
    * is written before the Stop hook runs, and the hook may send the turn on: only its summary, or a
    * minute without one, ends the turn. */
   private settled(id: string, p: DesktopProcess | undefined): DesktopProcess | undefined {
+    const turn = this.modTurns.get(id);
+    if (turn && p && (p.startedAt ?? 0) <= turn.at && p.status !== "waiting" && p.status !== "shell") {
+      const age = (this.opts.now ?? Date.now)() - turn.at;
+      if (turn.running && age < 15_000) return { ...p, status: "busy", modTurn: "running" };
+      if (!turn.running && age < STOP_HOOK_GRACE_MS && (p.status !== "busy" || (p.statusAt ?? 0) <= turn.at)) {
+        return { ...p, status: "idle", modTurn: "idle", turnEndedAt: turn.at, ...(p.status === "busy" ? { backgroundOnly: true } : {}) };
+      }
+    }
     if (p?.status !== "busy" || p.statusAt === undefined) return p;
     const tracker = this.scan(id);
     const ended = tracker?.turnEndedAt;
@@ -1014,6 +1131,9 @@ export class DesktopSessions {
       if (size < offset) throw new Error("Desktop transcript was truncated.");
       let state = this.tailSubs.get(id);
       const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
+      // A big span to seed (a host restarted under a long conversation) is read in the background, in slices, as an
+      // import is: read at once it held the loop for seconds. Nothing is tailed until it is done; the next tail goes on.
+      if (!state && Math.min(offset, size) > SYNC_IMPORT_MAX) { this.seedLater(id, source, Math.min(offset, size)); return offset; }
       if (!state) {
         state = new Map();
         this.tailSubs.set(id, state);
@@ -1059,7 +1179,45 @@ export class DesktopSessions {
     } finally { fs.closeSync(fd); }
   }
 
-  private keysFor(id: string): MessageKeys {
+  /** `tail`'s restart seed of the span before `end`, read in slices that yield; it takes effect only if no tail state
+   * was set meanwhile (an import handed over its own). */
+  private seedLater(id: string, source: Source, end: number): void {
+    if (this.seeding.has(id)) return;
+    this.seeding.add(id);
+    const seeded = new Map<string, SubagentState>();
+    const copies = new LineCopies();
+    const keys = this.keysFor(id);
+    const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
+    const started = performance.now();
+    void (async () => {
+      let fd: number | null = null;
+      try {
+        fd = this.open(source.file);
+        const scanner = new LineScanner(fd, end);
+        for (;;) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          if (this.tailSubs.has(id) || this.sources.get(id)?.file !== source.file) return;
+          const done = scanner.step(line => {
+            if (copies.copy(line)) return;
+            transcriptEvents(line, source.summary.cwd, this.opts.summarize, undefined, { state: seeded, resolve, keys });
+          }, SLICE_MS);
+          if (!done) continue;
+          if (this.tailSubs.has(id)) return;
+          this.tailSubs.set(id, seeded);
+          this.tailCopies.set(id, copies);
+          this.opts.log?.(`[tail] ${id} seeded ${end} bytes in the background in ${Math.round(performance.now() - started)} ms`);
+          return;
+        }
+      } catch (error) {
+        this.opts.log?.(`[tail] ${id} seed failed: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        if (fd !== null) fs.closeSync(fd);
+        this.seeding.delete(id);
+      }
+    })();
+  }
+
+  keysFor(id: string): MessageKeys {
     let keys = this.tailKeys.get(id);
     if (!keys) { keys = new MessageKeys(); this.tailKeys.set(id, keys); }
     return keys;
@@ -1291,10 +1449,42 @@ export class DesktopSessions {
         cached = { file: source.file, offset: 0, tracker: new BackgroundTasks(), copies: new LineCopies() };
         this.tasks.set(id, cached);
       }
+      if (this.scanning.has(id)) return null;
       // A copy of an older human prompt must not start a turn: that would clear the live per-turn
       // plan and move the turn start back to the copied line's time (#126, 2026-11-05).
-      cached.offset = scanLines(fd, size, line => { if (!cached!.copies.copy(line)) cached!.tracker.accept(line); }, cached.offset);
-      return cached.tracker;
+      const entry = cached;
+      const visit = (line: string) => { if (!entry.copies.copy(line)) entry.tracker.accept(line); };
+      // A first read of a big transcript (a phone opened a session closed for long) is a background one, in slices:
+      // read whole at once it held the host's loop 0.6 s for 200 MB. Until it is done nothing is known (null).
+      if (size - entry.offset <= SYNC_IMPORT_MAX) { entry.offset = scanLines(fd, size, visit, entry.offset); return entry.tracker; }
+      this.scanning.add(id);
+      void (async () => {
+        let slice = -1;
+        try {
+          // One scanner and one file for the whole pass, as the full import has: a scanner made per slice resumes at
+          // the last whole line, so a line too long for one slice was read again from its start for ever (red team
+          // 2026-12-18 M12). `entry.offset` still moves only over whole lines, for the next pass.
+          const source = this.sources.get(id);
+          if (!source || source.file !== entry.file) return;
+          slice = this.open(source.file);
+          const scanner = new LineScanner(slice, fs.fstatSync(slice).size, entry.offset);
+          for (;;) {
+            await new Promise<void>(resolve => setImmediate(resolve));
+            // close() empties `tasks`: a pass that outlives its reader stops here.
+            if (this.tasks.get(id) !== entry || this.sources.get(id)?.file !== entry.file) return;
+            const done = scanner.step(visit, SLICE_MS);
+            entry.offset = scanner.end;
+            if (done) return;
+          }
+        } catch (error) {
+          if (this.tasks.get(id) === entry) this.tasks.delete(id);
+          this.opts.log?.(`[tasks] ${id}: ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          if (slice !== -1) try { fs.closeSync(slice); } catch { /* closed */ }
+          this.scanning.delete(id);
+        }
+      })();
+      return null;
     } finally { fs.closeSync(fd); }
   }
 
@@ -1495,7 +1685,17 @@ export class DesktopSessions {
 
   /** Convert directly into the durable host log, preserving timestamps and externalized blobs. */
   importInto(id: string, dir: string, now: () => number): EventLog {
-    return this.importWithCursor(id, dir, now, true).log;
+    // A background import still reading is finished here and now: what remains of it is read once, not twice.
+    const job = this.jobs.get(id);
+    if (job) {
+      try {
+        this.stepImport(job.run, Infinity);
+        this.completeJob(id, job);
+      } catch { this.replace(id); }
+    }
+    const log = this.adopt(id, dir, now) ?? this.importWithCursor(id, dir, now, true).log;
+    this.restore(id, log);
+    return log;
   }
 
   /** One transcript line's events into `log`, a person's message under the id the phone sent it with. */
@@ -1569,56 +1769,81 @@ export class DesktopSessions {
   /** What an import needs to go on from where it stopped: the end of the last complete line it read, and
    * the transcript it read it from (inode, and the bytes just before that end, which an in-place rewrite changes). */
   private importWithCursor(id: string, dir: string, now: () => number, handsOverToTail: boolean): { log: EventLog; cursor: ImportCursor } {
+    const run = this.startImport(id, dir, now);
+    try {
+      this.stepImport(run, Infinity);
+      return this.finishImport(run, handsOverToTail);
+    } catch (error) { run.log.close(); throw error; }
+    finally { fs.closeSync(run.fd); }
+  }
+
+  /** Opens the transcript and the log an import writes. `from` (a line start) and `keys` are a preview's: its own
+   * keys, since lines of a message that began before `from` would take other places in the session's shared ones. */
+  private startImport(id: string, dir: string, now: () => number, from = 0, keys?: MessageKeys): ImportRun {
     if (!this.has(id)) throw new Error("no such session");
     const source = this.sources.get(id)!;
     const fd = this.open(source.file);
-    const clock = { at: source.summary.createdAt, importing: true };
-    const state = new Map<string, SubagentState>();
-    const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
-    const log = EventLog.open({ dir, now: () => clock.importing ? clock.at : now() });
     try {
       const stat = fs.fstatSync(fd);
-      source.size = scanLines(fd, stat.size, line => {
-        // The whole conversation is rebuilt here, and a bridge reconnect may already have copied an
-        // old block into it: convert each uuid once, as the live tail does (#126).
-        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys: this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
-        clock.at = parsed.at ?? clock.at;
-        for (const body of parsed.bodies) this.appendConverted(id, log, body);
-      });
-      const cursor: ImportCursor = { offset: source.size, ino: stat.ino, edge: edgeBytes(fd, source.size), state, clock };
-      // A worker's own final answer or interruption closes it even when the parent never got
-      // a notification; preserve stopped versus done rather than inventing a successful result.
-      for (const [toolUseId, running] of state) {
-        const info = resolve(toolUseId, running.input);
-        const terminal = settledTerminal(running, info);
-        if (terminal) {
-          log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: terminal, steps: info.steps });
-          retireWorker(state, toolUseId);
-        }
+      const clock = { at: source.summary.createdAt, importing: true };
+      const log = EventLog.open({ dir, now: () => clock.importing ? clock.at : now() });
+      return { id, fd, stat, source, log, dir, scanner: new LineScanner(fd, stat.size, from), state: new Map(), clock, keys: keys ?? this.keysFor(id) };
+    } catch (error) { fs.closeSync(fd); throw error; }
+  }
+
+  /** Converts lines for at most `budgetMs` (checked between windows of the file); true once the import read them all. */
+  private stepImport(run: ImportRun, budgetMs: number): boolean {
+    const { id, source, log, state, clock, keys } = run;
+    const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
+        return run.scanner.step(line => {
+      // The whole conversation is rebuilt here, and a bridge reconnect may already have copied an
+      // old block into it: convert each uuid once, as the live tail does (#126).
+      const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys }, (src, hash) => log.lineSeen(src, hash));
+      clock.at = parsed.at ?? clock.at;
+      for (const body of parsed.bodies) this.appendConverted(id, log, body);
+    }, budgetMs);
+  }
+
+  /** The end of an import that read everything: the workers it left open that their own transcripts close, and
+   * what the host holds beyond the transcript. The run's file is the caller's to close. */
+  private finishImport(run: ImportRun, handsOverToTail: boolean): { log: EventLog; cursor: ImportCursor } {
+    const { id, fd, stat, source, log, state, clock } = run;
+    const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
+    source.size = run.scanner.end;
+    const cursor: ImportCursor = { offset: run.scanner.end, ino: stat.ino, edge: edgeBytes(fd, run.scanner.end), state, clock, ...(run.keys !== this.tailKeys.get(id) ? { keys: run.keys } : {}) };
+    // A worker's own final answer or interruption closes it even when the parent never got
+    // a notification; preserve stopped versus done rather than inventing a successful result.
+    for (const [toolUseId, running] of state) {
+      const info = resolve(toolUseId, running.input);
+      const terminal = settledTerminal(running, info);
+      if (terminal) {
+        log.append({ kind: "subagent", toolUseId, sub: `sub-${toolUseId}`, description: running.description, model: info.model ?? running.model, ...effortField(info), ...backgroundField(running), status: terminal, steps: info.steps });
+        retireWorker(state, toolUseId);
       }
-      // An attached timeline starts tailing after this import, not from the worker's launch line.
-      // A snapshot keeps its own state: it is extended by its own cursor, and a tail of the same
-      // session (one that handed off to a record) must not close workers under it, or the reverse.
-      if (handsOverToTail) {
-        this.tailSubs.set(id, state);
-        this.tailCopies.delete(id); // an import writes line identities to the log, which dedupes from here
-        // Delivered messages still waiting on their sender's record are the tail's to look at again from here: the
-        // tail goes on in this log, and it asks only its own list.
-        const waiting = this.logDeliveries.get(log);
-        if (waiting?.size) {
-          const tail = this.tailPendingOf(id);
-          for (const [key, entry] of waiting) tail.set(key, entry);
-          while (tail.size > DELIVERY_PENDING_MAX) tail.delete(tail.keys().next().value!);
-          this.logDeliveries.delete(log);
-        }
-      }
-      clock.importing = false;
-      for (const body of this.opts.held?.(id) ?? []) log.append(body);
-      const figures = this.opts.figures?.(id);
-      if (figures) log.append({ kind: "figures", figures });
-      return { log, cursor };
-    } catch (error) { log.close(); throw error; }
-    finally { fs.closeSync(fd); }
+    }
+    // An attached timeline starts tailing after this import, not from the worker's launch line.
+    // A snapshot keeps its own state: it is extended by its own cursor, and a tail of the same
+    // session (one that handed off to a record) must not close workers under it, or the reverse.
+    if (handsOverToTail) this.handOverToTail(id, log, state);
+    clock.importing = false;
+    for (const body of this.opts.held?.(id) ?? []) log.append(body);
+    const figures = this.opts.figures?.(id);
+    if (figures) log.append({ kind: "figures", figures });
+    return { log, cursor };
+  }
+
+  private handOverToTail(id: string, log: EventLog, state: Map<string, SubagentState>): void {
+    this.tailSubs.set(id, state);
+    this.tailCopies.delete(id); // an import writes line identities to the log, which dedupes from here
+    // Delivered messages still waiting on their sender's record are the tail's to look at again from here: the
+    // tail goes on in this log, and it asks only its own list.
+    const waiting = this.logDeliveries.get(log);
+    if (waiting?.size) {
+      const tail = this.tailPendingOf(id);
+      for (const [key, entry] of waiting) tail.set(key, entry);
+      while (tail.size > DELIVERY_PENDING_MAX) tail.delete(tail.keys().next().value!);
+      this.logDeliveries.delete(log);
+    }
   }
 
   /**
@@ -1633,10 +1858,10 @@ export class DesktopSessions {
     if (!cursor || !source || stat.ino !== cursor.ino || stat.size < cursor.offset || edgeBytes(fd, cursor.offset) !== cursor.edge) return false;
     const { log, cursor: { state, clock } } = cached as Imported & { cursor: ImportCursor };
     const resolve = (toolUseId: string, input: RecordValue) => this.subInfo(id, toolUseId, input);
-    try {
+        try {
       clock.importing = true;
       cursor.offset = scanLines(fd, stat.size, line => {
-        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys: this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
+        const parsed = transcriptEvents(line, this.registered(id)?.cwd ?? source.summary.cwd, this.opts.summarize, data => log.image(data), { state, resolve, keys: cursor.keys ?? this.keysFor(id) }, (src, hash) => log.lineSeen(src, hash));
         clock.at = parsed.at ?? clock.at;
         for (const body of parsed.bodies) this.appendConverted(id, log, body);
       }, cursor.offset);
@@ -1775,7 +2000,8 @@ export class DesktopSessions {
     for (const id of this.tailKeys.keys()) if (!next.has(id)) this.tailKeys.delete(id);
     for (const id of this.tailDeliveries.keys()) if (!next.has(id)) this.tailDeliveries.delete(id);
     for (const id of this.agentMaps.keys()) if (!next.has(id)) this.agentMaps.delete(id);
-    for (const [id, cached] of this.imported) if (!next.has(id)) { this.dispose(cached); this.imported.delete(id); }
+    for (const id of [...this.imported.keys()]) if (!next.has(id)) this.drop(id);
+    for (const id of [...this.salvaged.keys()]) if (!next.has(id)) this.discardSalvage(id);
     for (const [key, cached] of this.subImports) if (!next.has(key.slice(0, key.indexOf("::")))) { this.dispose(cached); this.subImports.delete(key); }
   }
 
@@ -1836,6 +2062,8 @@ export class DesktopSessions {
     const fd = this.open(source.file);
     try {
       const stat = fs.fstatSync(fd);
+      // A preview whose background import gave up is rebuilt, with another try at the whole.
+      if (this.imported.get(id)?.preview?.cancelled) this.replace(id);
       const cached = this.imported.get(id);
       if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs && this.childrenUnchanged(id, cached.children)) {
         // A delivered message's sender record may have been written since: its row is updated in the same log.
@@ -1845,13 +2073,227 @@ export class DesktopSessions {
       // A transcript that only grew is read from where the last pass stopped (same log, same epoch);
       // one that was replaced, shortened or rewritten is rebuilt, with a new epoch.
       if (cached && this.extendSnapshot(id, cached, fd, stat)) return cached.log;
-      if (cached) { this.dispose(cached); this.imported.delete(id); }
+      if (cached) this.replace(id);
       this.temp ??= fs.mkdtempSync(path.join(os.tmpdir(), "ripple-desktop-"));
+      // A big transcript: its end now, the whole of it in the background (see SYNC_IMPORT_MAX).
+      if (stat.size > SYNC_IMPORT_MAX) return this.preview(id, fd, stat).log;
       const dir = fs.mkdtempSync(path.join(this.temp, "snapshot-"));
       const { log, cursor } = this.importWithCursor(id, dir, this.opts.now ?? Date.now, false);
-      this.imported.set(id, { size: stat.size, mtime: stat.mtimeMs, log, dir, cursor, children: new Map([...cursor.state].map(([toolUseId, child]) => [toolUseId, { ...child }])) });
+      this.install(id, { size: stat.size, mtime: stat.mtimeMs, log, dir, cursor, children: new Map([...cursor.state].map(([toolUseId, child]) => [toolUseId, { ...child }])) });
       return log;
     } finally { fs.closeSync(fd); }
+  }
+
+  /** Whether `log` (and `importInto`) can give the whole conversation now without reading a big transcript first. */
+  importReady(id: string): boolean {
+    const cached = this.imported.get(id);
+    if (cached && !cached.preview) return true;
+    if (this.jobs.has(id)) return false;
+    const source = this.sources.get(id);
+    if (!source) return true;
+    try { return fs.statSync(source.file).size <= SYNC_IMPORT_MAX; } catch { return true; }
+  }
+
+  /** Whether the session's snapshot is a preview of the transcript's end while the whole of it is being read. */
+  previewing(id: string): boolean { return !!this.imported.get(id)?.preview; }
+
+  /** Settles once the background import of `id` is in place or given up (tests; nothing waits on it otherwise). */
+  whenImported(id: string): Promise<void> | undefined { return this.jobs.get(id)?.done; }
+
+  /**
+   * A snapshot of the transcript's last PREVIEW_BYTES, converted now, while the whole transcript is read in the
+   * background into another log. That log gets a new epoch when it takes the preview's place: a phone on the preview
+   * is then sent its tail (`opts.onImported`). The preview's conversion starts mid-conversation, so a result whose
+   * call came before its start reads without it until then.
+   */
+  /**
+   * What a snapshot holds that its replacement cannot rebuild: the blobs a phone's upload was acknowledged with (their ids
+   * were handed out) and the answer still being written. Both are kept per session, outside any one snapshot, from the
+   * moment a snapshot is replaced until the replacement has taken them: a preview replaced by the whole log, a failed
+   * background import dropped and started again, a rewritten transcript rebuilt (red team round 2 R2-H3). A blob keeps its
+   * id: a blob id is only a UUID, and the epoch bound into it matters to the minting, not to the reading. A blob the
+   * conversion stored under the same id counts too, if the phone was acknowledged with it (round 2 H3).
+   */
+  private salvaged = new Map<string, { dir: string; blobs: string[]; live: EventBody[] }>();
+
+  private salvage(id: string, from: Imported): void {
+    const held = this.salvaged.get(id) ?? { dir: "", blobs: [], live: [] };
+    try { held.live.push(...from.log.unfinishedLive()); }
+    catch (error) { this.opts.log?.(`[import] the live answer could not be kept: ${error instanceof Error ? error.message : String(error)}`); }
+    for (const blob of from.log.uploadedBlobs()) {
+      if (!UUID.test(blob) || held.blobs.includes(blob)) continue;
+      try {
+        held.dir ||= fs.mkdtempSync(path.join(this.temp ??= fs.mkdtempSync(path.join(os.tmpdir(), "ripple-desktop-")), "salvage-"));
+        const file = path.join(from.dir, "blobs", `${blob}.txt`);
+        try { fs.renameSync(file, path.join(held.dir, `${blob}.txt`)); } catch { fs.copyFileSync(file, path.join(held.dir, `${blob}.txt`)); }
+        held.blobs.push(blob);
+      } catch (error) { this.opts.log?.(`[import] a photo uploaded to the snapshot could not be kept: ${error instanceof Error ? error.message : String(error)}`); }
+    }
+    if (held.blobs.length || held.live.length) this.salvaged.set(id, held);
+  }
+
+  /** Gives what `salvage` kept to the log that replaces the snapshot, before anything is published under its epoch. */
+  private restore(id: string, to: EventLog): void {
+    const held = this.salvaged.get(id);
+    if (!held) return;
+    this.salvaged.delete(id);
+    for (const blob of held.blobs) {
+      try { to.putImage(blob, fs.readFileSync(path.join(held.dir, `${blob}.txt`), "utf8")); to.markUploaded(blob); }
+      catch (error) { this.opts.log?.(`[import] a photo uploaded to the snapshot could not be kept: ${error instanceof Error ? error.message : String(error)}`); }
+    }
+    if (held.dir) fs.rmSync(held.dir, { recursive: true, force: true });
+    // A block the whole log already finished is hidden by its final line, whatever is appended here.
+    try { for (const body of held.live) to.append(body); }
+    catch (error) { this.opts.log?.(`[import] the live answer could not be carried over: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+
+  private discardSalvage(id: string): void {
+    const held = this.salvaged.get(id);
+    if (!held) return;
+    this.salvaged.delete(id);
+    if (held.dir) fs.rmSync(held.dir, { recursive: true, force: true });
+  }
+
+  /** `drop` for a snapshot that a new one takes the place of: what it held is kept for the new one. */
+  private replace(id: string): void {
+    const cached = this.imported.get(id);
+    if (cached) this.salvage(id, cached);
+    this.drop(id);
+  }
+
+  private install(id: string, cached: Imported): void {
+    this.restore(id, cached.log);
+    this.imported.set(id, cached);
+  }
+
+  private preview(id: string, fd: number, stat: fs.Stats): Imported {
+    const from = lineStartAt(fd, stat.size - PREVIEW_BYTES, stat.size);
+    const dir = fs.mkdtempSync(path.join(this.temp!, "preview-"));
+    const run = this.startImport(id, dir, this.opts.now ?? Date.now, from, new MessageKeys());
+    let cached: Imported;
+    try {
+      this.stepImport(run, Infinity);
+      const { log, cursor } = this.finishImport(run, false);
+      cached = { size: stat.size, mtime: stat.mtimeMs, log, dir, cursor, children: new Map([...cursor.state].map(([toolUseId, child]) => [toolUseId, { ...child }])) };
+    } catch (error) { run.log.close(); fs.rmSync(dir, { recursive: true, force: true }); throw error; }
+    finally { fs.closeSync(run.fd); }
+    try { cached.preview = this.startJob(id); }
+    catch (error) { this.dispose(cached); throw error; }
+    this.install(id, cached);
+    return cached;
+  }
+
+  private startJob(id: string): ImportJob {
+    const dir = fs.mkdtempSync(path.join(this.temp!, "snapshot-"));
+    const run = this.startImport(id, dir, this.opts.now ?? Date.now);
+    const job: ImportJob = { run, finished: false, cancelled: false, done: Promise.resolve() };
+    this.jobs.set(id, job);
+    const started = performance.now();
+    job.done = (async () => {
+      try {
+        for (;;) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          if (job.finished || job.cancelled) return;
+          if (!this.stepImport(run, SLICE_MS)) continue;
+          if (this.completeJob(id, job)) {
+            this.opts.log?.(`[import] ${id} ${run.stat.size} bytes in the background in ${Math.round(performance.now() - started)} ms`);
+            this.opts.onImported?.(id);
+          }
+          return;
+        }
+      } catch (error) {
+        this.opts.log?.(`[import] ${id} gave up: ${error instanceof Error ? error.message : String(error)}`);
+        // A job that failed while being finalized (completeJob marks it finished first) is cancelled all the same, or
+        // the session would stay on its preview for good: the next read sees a cancelled job and starts over.
+        if (job.finished) job.cancelled = true;
+        else this.cancelJob(id, job);
+        // The preview stays until the next read finds it behind (and starts over) or the session goes.
+      }
+    })();
+    return job;
+  }
+
+  /**
+   * Puts a background import that read its whole range in its preview's place, brought up to the transcript's end
+   * first. True when it took the place; false when there was no preview left for it (the session went, or was
+   * rebuilt) or the transcript was rewritten under it, which drops the preview too so the next read starts over.
+   */
+  private completeJob(id: string, job: ImportJob): boolean {
+    if (job.finished || job.cancelled) return false;
+    job.finished = true;
+    if (this.jobs.get(id) === job) this.jobs.delete(id);
+    const { run } = job;
+    let full: Imported;
+    try {
+      const { log, cursor } = this.finishImport(run, false);
+      full = { size: run.stat.size, mtime: run.stat.mtimeMs, log, dir: run.dir, cursor, children: new Map([...cursor.state].map(([toolUseId, child]) => [toolUseId, { ...child }])) };
+    } catch (error) { run.log.close(); fs.rmSync(run.dir, { recursive: true, force: true }); throw error; }
+    finally { fs.closeSync(run.fd); }
+    const preview = this.imported.get(id);
+    if (preview?.preview !== job) { this.dispose(full); return false; }
+    let current = false;
+    try {
+      const fd = this.open(run.source.file);
+      try {
+        const stat = fs.fstatSync(fd);
+        current = stat.size === full.size && stat.mtimeMs === full.mtime || this.extendSnapshot(id, full, fd, stat);
+      } finally { fs.closeSync(fd); }
+    } catch { current = false; }
+    this.salvage(id, preview);
+    this.dispose(preview);
+    if (!current) { this.dispose(full); this.imported.delete(id); return true; }
+    this.install(id, full);
+    return true;
+  }
+
+  private cancelJob(id: string, job: ImportJob): void {
+    if (this.jobs.get(id) === job) this.jobs.delete(id);
+    if (job.finished || job.cancelled) return;
+    job.cancelled = true;
+    job.run.log.close();
+    try { fs.closeSync(job.run.fd); } catch { /* closed */ }
+    fs.rmSync(job.run.dir, { recursive: true, force: true });
+  }
+
+  /** Forgets the session's snapshot, and stops the background import that would have replaced it. */
+  private drop(id: string): void {
+    const cached = this.imported.get(id);
+    if (!cached) return;
+    this.imported.delete(id);
+    if (cached.preview) this.cancelJob(id, cached.preview);
+    this.dispose(cached);
+  }
+
+  /**
+   * The current snapshot, moved to be a host record's log at `dir` (importInto): the same epoch and seqs, so a phone
+   * that holds the snapshot goes on from its place, and the transcript is not read a second time. Null when there is
+   * no whole, current snapshot, or `dir` exists already, or the move failed: the caller imports instead.
+   */
+  private adopt(id: string, dir: string, now: () => number): EventLog | null {
+    const cached = this.imported.get(id);
+    const source = this.sources.get(id);
+    if (!cached?.cursor || cached.preview || !source || fs.existsSync(dir)) return null;
+    const fd = this.open(source.file);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!(cached.size === stat.size && cached.mtime === stat.mtimeMs) && !this.extendSnapshot(id, cached, fd, stat)) return null;
+    } finally { fs.closeSync(fd); }
+    const { log, cursor } = cached;
+    try {
+      fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
+      log.moveTo(dir);
+    } catch (error) {
+      // Left as the snapshot it was (a rename across volumes, say): the caller imports into `dir` instead.
+      this.opts.log?.(`[import] ${id} snapshot not moved, importing again: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+    this.imported.delete(id);
+    // From here the log is the host's: its clock is the host's own (the import's is done), and `now` says it.
+    cursor.clock.importing = false;
+    log.setClock(now);
+    this.handOverToTail(id, log, cursor.state);
+    source.size = cursor.offset;
+    return log;
   }
 
   /** The snapshot a phone may be reading, only while it still matches the transcript. Never builds one. */
@@ -1867,10 +2309,11 @@ export class DesktopSessions {
 
   private dispose(cached: Imported): void { cached.log.close(); fs.rmSync(cached.dir, { recursive: true, force: true }); }
   close(): void {
-    for (const cached of this.imported.values()) this.dispose(cached);
-    this.imported.clear();
+    for (const id of [...this.imported.keys()]) this.drop(id);
+    for (const [id, job] of [...this.jobs]) this.cancelJob(id, job);
     for (const cached of this.subImports.values()) this.dispose(cached);
     this.subImports.clear();
+    this.tasks.clear(); // a background task scan under way sees its entry gone and stops
     this.tailSubs.clear();
     this.tailCopies.clear();
     this.tailKeys.clear();
@@ -1951,28 +2394,62 @@ async function scanLinesAsync(fd: number, size: number, visit: (line: string) =>
 
 // Streaming chunks, not readFileSync: no full-file buffer, even for a multi-GB transcript.
 function scanLines(fd: number, size: number, visit: (line: string) => void, from = 0): number {
-  const buffer = Buffer.alloc(WINDOW);
+  const scanner = new LineScanner(fd, size, from);
+  scanner.step(visit);
+  return scanner.end;
+}
+
+/** `scanLines` that can stop once a time budget is spent and go on later from where it stopped (a background import). */
+class LineScanner {
+  private buffer = Buffer.alloc(WINDOW);
   // The unterminated end of a line is kept as slices and joined once, when its newline arrives: a
   // line many windows long is copied once, not once per window.
-  let parts: Buffer[] = [];
-  let carried = 0;
-  for (let offset = from; offset < size;) {
+  private parts: Buffer[] = [];
+  private carried = 0;
+  private offset: number;
+  private fd: number;
+  private size: number;
+  constructor(fd: number, size: number, from = 0) { this.fd = fd; this.size = size; this.offset = from; }
+
+  /** Reads windows until the end, or until `budgetMs` is spent (checked after each window); true once all is read. */
+  step(visit: (line: string) => void, budgetMs = Infinity): boolean {
+    const until = budgetMs === Infinity ? Infinity : performance.now() + budgetMs;
+    while (this.offset < this.size) {
+      const n = fs.readSync(this.fd, this.buffer, 0, Math.min(this.buffer.length, this.size - this.offset), this.offset);
+      if (!n) { this.size = this.offset; break; }
+      this.offset += n;
+      const data = this.buffer.subarray(0, n);
+      let start = 0;
+      for (let end = data.indexOf(10); end !== -1; end = data.indexOf(10, start)) {
+        if (this.parts.length) {
+          this.parts.push(data.subarray(start, end));
+          const line = Buffer.concat(this.parts).toString("utf8");
+          this.parts = [];
+          this.carried = 0;
+          visit(line);
+        } else visit(data.toString("utf8", start, end));
+        start = end + 1;
+      }
+      if (start < n) { this.parts.push(Buffer.from(data.subarray(start))); this.carried += n - start; }
+      if (performance.now() >= until) return this.offset >= this.size;
+    }
+    return true;
+  }
+
+  /** The end of the last complete line read. An in-flight unterminated append is ignored until the next read. */
+  get end(): number { return this.offset - this.carried; }
+}
+
+/** Where the first whole line at or after `at` starts (0 for the file's start). */
+function lineStartAt(fd: number, at: number, size: number): number {
+  if (at <= 0) return 0;
+  const buffer = Buffer.alloc(64 * 1024);
+  for (let offset = at - 1; offset < size;) {
     const n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
     if (!n) break;
+    const newline = buffer.subarray(0, n).indexOf(10);
+    if (newline !== -1) return offset + newline + 1;
     offset += n;
-    const data = buffer.subarray(0, n);
-    let start = 0;
-    for (let end = data.indexOf(10); end !== -1; end = data.indexOf(10, start)) {
-      if (parts.length) {
-        parts.push(data.subarray(start, end));
-        visit(Buffer.concat(parts).toString("utf8"));
-        parts = [];
-        carried = 0;
-      } else visit(data.toString("utf8", start, end));
-      start = end + 1;
-    }
-    if (start < n) { parts.push(Buffer.from(data.subarray(start))); carried += n - start; }
   }
-  // An in-flight unterminated append is ignored until the next snapshot.
-  return size - carried;
+  return size;
 }
