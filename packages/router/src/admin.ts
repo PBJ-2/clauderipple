@@ -46,7 +46,7 @@ import { adminPort, headerValueProblem, homeDir, outboundProxy, searchProviderFo
 export { adminPort } from "./config.ts";
 import { accountDisplayName, agentRenames, generatedAgents, savedWorkerAgents } from "./agents.ts";
 import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
-import { KEPT_WHEN_ABSENT, ModSettingsInputError, idleCompactionWanted, readModSettings, validateSettings, validateSettingsSchema, writeAutoCompactWindow, writeIdleCompaction, writeModSettings } from "./mod-settings.ts";
+import { KEPT_WHEN_ABSENT, ModSettingsInputError, clearCompactOverrides, idleCompactionWanted, readModSettings, validateSettings, validateSettingsSchema, writeAutoCompactWindow, writeIdleCompaction, writeModSettings } from "./mod-settings.ts";
 import { billingOf, claudeChoices, fillLadder, ladderNeedsFill } from "../../mod/hooks/ladder.ts";
 import { latestClaudeIds, normalizeSettings, twoLevelRungs } from "../../mod/hooks/settings.ts";
 import type { Billing, DomainRules, Effort, LadderChoice, Rungs, Settings, Step } from "../../mod/types/index.d.ts";
@@ -2985,12 +2985,19 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         try { parsed = JSON.parse(bytes.toString("utf8")); }
         catch { throw new ModSettingsInputError("invalid JSON"); }
         validateSettingsSchema(parsed);
-        const body = parsed as { settings?: unknown; compactAt?: unknown; resetLanguage?: unknown };
+        const body = parsed as { settings?: unknown; compactAt?: unknown; clearCompactOverrides?: unknown; resetLanguage?: unknown };
         // The compaction point lives in Claude Code's own settings.json, not the mod's store: a
         // dashboard save writes the same key `/autocompact` does, or removes it for the default.
         if (body && typeof body === "object" && body.compactAt !== undefined) {
           if (body.compactAt !== null && typeof body.compactAt !== "number") throw new ModSettingsInputError("compactAt must be a number of tokens or null");
           writeAutoCompactWindow(body.compactAt);
+          syncContextWindows(deps.config(), deps.agentDir ? [deps.agentDir] : undefined);
+        }
+        // Per-model values the user wrote outrank the global one; clearing them is a separate, named
+        // request (a plain compaction-point save never erases them), and only the ids listed go.
+        if (body && typeof body === "object" && body.clearCompactOverrides !== undefined) {
+          clearCompactOverrides(body.clearCompactOverrides);
+          // The models just freed follow the global point again: their generated values are written now, not at the next restart.
           syncContextWindows(deps.config(), deps.agentDir ? [deps.agentDir] : undefined);
         }
         if (body && typeof body === "object" && body.settings && typeof body.settings === "object" && !Array.isArray(body.settings)) {
@@ -3005,7 +3012,7 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           body.settings = normalized;
         }
         if (!body || typeof body !== "object" || body.settings === undefined) {
-          if (body && typeof body === "object" && body.compactAt !== undefined) {
+          if (body && typeof body === "object" && (body.compactAt !== undefined || body.clearCompactOverrides !== undefined)) {
             // A compaction-point-only save: its answer is the same snapshot shape the dashboard reads.
             const snapshot = readModSettings();
             sendJson(res, 200, { ...snapshot, settings: await withFilledLadder(deps, scores, snapshot.settings) });

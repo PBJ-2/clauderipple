@@ -13,7 +13,9 @@ import {
   KEPT_WHEN_ABSENT,
   ModSettingsInputError,
   claudeSettingsPath,
+  clearCompactOverrides,
   idleCompactionWanted,
+  readCompactOverrides,
   readAutoCompactWindow,
   readModSettings,
   reconcileIdleCompaction,
@@ -21,6 +23,7 @@ import {
   writeIdleCompaction,
   writeModSettings,
 } from "../src/mod-settings.ts";
+import { ownerHomeKey, ownersPath } from "../../cli/src/owners.ts";
 import { MOD_SETTINGS_SCHEMA_VERSION, normalizeSettings } from "../../mod/hooks/settings.ts";
 
 function tempDir(): string {
@@ -237,5 +240,143 @@ test("a save without bandLimits (a mod from before it existed) keeps the stored 
     assert.deepEqual(save({ bandLimits: [{ provider: "chatgpt", show: "all" }] }).bandLimits, [{ provider: "chatgpt", show: "all" }], "a present key replaces");
     assert.deepEqual(save({ bandLimits: [] }).bandLimits, [], "a present [] clears");
     assert.deepEqual(save({ keepWarm: false }).bandLimits, [], "and a cleared choice stays cleared");
+  } finally { t.restore(); }
+});
+
+// Hand-written per-model values outrank the global compaction point; the dashboard must be able to say so and clear them.
+function claimOwned(file: string, windows: Record<string, number>): void {
+  fs.writeFileSync(ownersPath(file), JSON.stringify({ version: 1, homes: { [ownerHomeKey(path.dirname(file))]: { compactWindows: windows } } }));
+}
+
+test("compactOverrides lists unowned per-model values that differ from the global one, by id, and shows odd values as written", () => {
+  const t = withSettingsFile({
+    autoCompactWindow: 500000,
+    modelSettings: {
+      "claude-sonnet-5": { autoCompactWindow: 400000, effortLevel: "high" },
+      "claude-opus-5-5": { autoCompactWindow: 400000 },
+      "claude-haiku-5-5": { autoCompactWindow: "auto" },
+      "same-as-global": { autoCompactWindow: 500000 },
+      "gpt-test": { autoCompactWindow: 475000 }, // ClaudeRipple wrote this one
+      "gpt-test-changed": { autoCompactWindow: 300000 }, // claimed at another value: the user's now
+      "no-window": { effortLevel: "low" },
+      "not-an-object": 7,
+    },
+  });
+  try {
+    claimOwned(t.file, { "gpt-test": 475000, "gpt-test-changed": 250000 });
+    const expected = [
+      { model: "claude-haiku-5-5", value: "auto" },
+      { model: "claude-opus-5-5", value: 400000 },
+      { model: "claude-sonnet-5", value: 400000 },
+      { model: "gpt-test-changed", value: 300000 },
+    ];
+    assert.deepEqual(readCompactOverrides(), expected);
+    assert.deepEqual(readModSettings(t.dir).compactOverrides, expected);
+  } finally { t.restore(); }
+});
+
+test("compactOverrides is empty without a settings file, models, a readable file or a readable ownership record", () => {
+  const missing = withSettingsFile();
+  try { assert.deepEqual(readCompactOverrides(), []); assert.deepEqual(readModSettings(missing.dir).compactOverrides, []); } finally { missing.restore(); }
+  const corrupt = withSettingsFile("{ not json");
+  try { assert.deepEqual(readCompactOverrides(), []); } finally { corrupt.restore(); }
+  const none = withSettingsFile({ autoCompactWindow: 500000, modelSettings: {} });
+  try { assert.deepEqual(readCompactOverrides(), []); } finally { none.restore(); }
+  const unknownOwners = withSettingsFile({ autoCompactWindow: 500000, modelSettings: { a: { autoCompactWindow: 400000 } } });
+  try {
+    fs.writeFileSync(ownersPath(unknownOwners.file), "{ broken");
+    assert.deepEqual(readCompactOverrides(), [], "without the ownership record nothing is called the user's");
+  } finally { unknownOwners.restore(); }
+});
+
+test("a per-model value every model agrees on is the compaction point shown, not an override of it", () => {
+  const t = withSettingsFile({ modelSettings: { a: { autoCompactWindow: 400000 }, b: { autoCompactWindow: 400000 } } });
+  try {
+    assert.equal(readAutoCompactWindow(), 400000);
+    assert.deepEqual(readCompactOverrides(), []);
+  } finally { t.restore(); }
+  const split = withSettingsFile({ modelSettings: { a: { autoCompactWindow: 400000 }, b: { autoCompactWindow: 600000 } } });
+  try {
+    assert.equal(readAutoCompactWindow(), null);
+    assert.deepEqual(readCompactOverrides().map(o => o.model), ["a", "b"]);
+  } finally { split.restore(); }
+});
+
+test("clearing removes only the listed unowned values, keeps other keys and owned values, backs up, and prunes empty entries", () => {
+  const t = withSettingsFile({
+    autoCompactWindow: 500000,
+    permissions: { allow: ["Read"] },
+    modelSettings: {
+      "claude-opus-5-5": { autoCompactWindow: 400000 },
+      "claude-sonnet-5": { autoCompactWindow: 400000, effortLevel: "high" },
+      "claude-haiku-5-5": { autoCompactWindow: "auto" },
+      "gpt-test": { autoCompactWindow: 475000 },
+    },
+  });
+  try {
+    claimOwned(t.file, { "gpt-test": 475000 });
+    // An owned model, one the file does not have, and one without a value are asked for too: they stay as they are.
+    const cleared = clearCompactOverrides(["claude-opus-5-5", "claude-sonnet-5", "gpt-test", "missing", "claude-opus-5-5"]);
+    assert.deepEqual(cleared, ["claude-opus-5-5", "claude-sonnet-5"]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(t.file, "utf8")), {
+      autoCompactWindow: 500000,
+      permissions: { allow: ["Read"] },
+      modelSettings: { "claude-sonnet-5": { effortLevel: "high" }, "claude-haiku-5-5": { autoCompactWindow: "auto" }, "gpt-test": { autoCompactWindow: 475000 } },
+    });
+    assert.equal(fs.readdirSync(t.dir).filter(name => name.startsWith("settings.json.bak-clauderipple-")).length, 1);
+    assert.deepEqual(readCompactOverrides(), [{ model: "claude-haiku-5-5", value: "auto" }]);
+
+    // Nothing left to clear: no rewrite, no new backup.
+    const before = fs.readFileSync(t.file, "utf8");
+    assert.deepEqual(clearCompactOverrides(["gpt-test", "claude-sonnet-5"]), []);
+    assert.equal(fs.readFileSync(t.file, "utf8"), before);
+  } finally { t.restore(); }
+});
+
+test("clearing what the dashboard showed leaves a value changed since then alone", () => {
+  const t = withSettingsFile({ autoCompactWindow: 500000, modelSettings: { a: { autoCompactWindow: 300000 }, b: { autoCompactWindow: 400000 } } });
+  try {
+    // The page still showed a at 400k; /autocompact has since set it to 300k.
+    assert.deepEqual(clearCompactOverrides([{ model: "a", value: 400000 }, { model: "b", value: 400000 }]), ["b"]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(t.file, "utf8")), { autoCompactWindow: 500000, modelSettings: { a: { autoCompactWindow: 300000 } } });
+  } finally { t.restore(); }
+});
+
+test("clearing the last override drops modelSettings; a missing or corrupt file is left alone", () => {
+  const t = withSettingsFile({ autoCompactWindow: 500000, modelSettings: { a: { autoCompactWindow: 400000 } } });
+  try {
+    assert.deepEqual(clearCompactOverrides(["a"]), ["a"]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(t.file, "utf8")), { autoCompactWindow: 500000 });
+  } finally { t.restore(); }
+  const missing = withSettingsFile();
+  try { assert.deepEqual(clearCompactOverrides(["a"]), []); assert.equal(fs.existsSync(missing.file), false); } finally { missing.restore(); }
+  const corrupt = withSettingsFile("{ not json");
+  try {
+    assert.throws(() => clearCompactOverrides(["a"]), (error: unknown) => error instanceof ModSettingsInputError && error.status === 409);
+    assert.equal(fs.readFileSync(corrupt.file, "utf8"), "{ not json");
+  } finally { corrupt.restore(); }
+  const unknownOwners = withSettingsFile({ modelSettings: { a: { autoCompactWindow: 400000 } } });
+  try {
+    fs.writeFileSync(ownersPath(unknownOwners.file), "{ broken");
+    assert.throws(() => clearCompactOverrides(["a"]), (error: unknown) => error instanceof ModSettingsInputError && error.status === 409);
+    assert.equal(JSON.parse(fs.readFileSync(unknownOwners.file, "utf8")).modelSettings.a.autoCompactWindow, 400000);
+  } finally { unknownOwners.restore(); }
+});
+
+test("a global dashboard save still never erases a per-model value", () => {
+  const t = withSettingsFile({ autoCompactWindow: 500000, modelSettings: { a: { autoCompactWindow: 400000 } } });
+  try {
+    writeAutoCompactWindow(600000);
+    assert.deepEqual(readCompactOverrides(), [{ model: "a", value: 400000 }]);
+  } finally { t.restore(); }
+});
+
+test("clearCompactOverrides refuses input that is not a short array of model ids", () => {
+  const t = withSettingsFile({ modelSettings: { a: { autoCompactWindow: 400000 } } });
+  try {
+    for (const bad of ["a", null, {}, 5, [""], ["  "], [1], [null], ["a", {}], ["x".repeat(201)], Array.from({ length: 501 }, (_, i) => `m${i}`)]) {
+      assert.throws(() => clearCompactOverrides(bad), (error: unknown) => error instanceof ModSettingsInputError && error.status === 400, JSON.stringify(bad)?.slice(0, 40));
+    }
+    assert.equal(JSON.parse(fs.readFileSync(t.file, "utf8")).modelSettings.a.autoCompactWindow, 400000);
   } finally { t.restore(); }
 });

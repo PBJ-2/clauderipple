@@ -270,6 +270,11 @@ export type ModSettingsSnapshot = {
    * the band and a session's `/autocompact` share.
    */
   compactAt?: number | null
+  /**
+   * Per-model `autoCompactWindow` values the user wrote by hand (not ClaudeRipple's own) that differ
+   * from the global one: Claude Code honors them over `compactAt`, so it does not apply to these models.
+   */
+  compactOverrides?: { model: string; value: number | string }[]
   /** The stored settings still held field overrides or Auto, which the four workers replaced; true until the next save. */
   legacy?: boolean
 }

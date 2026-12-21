@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { homeDir } from "./config.ts";
 import { withFileLock, writeJsonAtomic } from "./locked-file.ts";
-import { readOwners } from "../../cli/src/owners.ts";
+import { readOwners, type OwnerStore } from "../../cli/src/owners.ts";
 import { MOD_SETTINGS_SCHEMA_VERSION, hadRetiredRouting, normalizeSettings } from "../../mod/hooks/settings.ts";
 import type { ModSettingsSnapshot } from "../../mod/types/index.d.ts";
 
@@ -77,6 +77,11 @@ function tokenCount(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
+/** A per-model value ClaudeRipple wrote itself (recorded in some home's claims); anything else is the user's. */
+function ownedCompactValue(store: OwnerStore, id: string, value: unknown): boolean {
+  return value !== undefined && Object.values(store.homes).some(claim => claim.compactWindows?.[id] === value);
+}
+
 /**
  * Claude Code's own compaction window from settings.json: the top-level `autoCompactWindow`, else
  * the one value `/autocompact <n>` saved under `modelSettings.<model>` (it saves per model, and a
@@ -98,7 +103,7 @@ export function readAutoCompactWindow(): number | null {
     const models = object(settings.modelSettings) ? Object.entries(settings.modelSettings) : [];
     const { store } = readOwners(claudeSettingsPath());
     const values = new Set(models.map(([id, m]) => {
-      if (!object(m) || Object.values(store.homes).some(c => c.compactWindows?.[id] === m.autoCompactWindow)) return null;
+      if (!object(m) || ownedCompactValue(store, id, m.autoCompactWindow)) return null;
       return tokenCount(m.autoCompactWindow);
     }).filter(v => v !== null));
     return values.size === 1 ? [...values][0]! : null;
@@ -146,6 +151,114 @@ export function writeAutoCompactWindow(tokens: number | null): void {
       fs.chmodSync(backup, 0o600);
     }
     writeJsonAtomic(file, next);
+  });
+}
+
+/** A hand-written per-model `autoCompactWindow` that outranks the global one (the number, or any other value as written, shown as text). */
+export type CompactOverride = { model: string; value: number | string };
+export const MAX_CLEAR_COMPACT_OVERRIDES = 500;
+const MAX_MODEL_ID_LENGTH = 200;
+
+/** The value `compactAt` shows: the global one, else the one value every unowned per-model entry agrees on. */
+function effectiveGlobalWindow(settings: Record<string, unknown>, store: OwnerStore): number | null {
+  const top = tokenCount(settings.autoCompactWindow);
+  if (top !== null) return top;
+  const models = object(settings.modelSettings) ? Object.entries(settings.modelSettings) : [];
+  const values = new Set(models.map(([id, m]) => !object(m) || ownedCompactValue(store, id, m.autoCompactWindow) ? null : tokenCount(m.autoCompactWindow)).filter(v => v !== null));
+  return values.size === 1 ? [...values][0]! : null;
+}
+
+/** Every `modelSettings.<id>.autoCompactWindow` the user wrote that the dashboard's compaction point does not govern, by id. */
+function unownedCompactOverrides(settings: Record<string, unknown>, store: OwnerStore): CompactOverride[] {
+  if (!object(settings.modelSettings)) return [];
+  const global = effectiveGlobalWindow(settings, store);
+  const found: CompactOverride[] = [];
+  for (const [id, entry] of Object.entries(settings.modelSettings)) {
+    if (!object(entry)) continue;
+    const value = entry.autoCompactWindow;
+    if (value === undefined || ownedCompactValue(store, id, value) || (global !== null && value === global)) continue;
+    found.push({ model: id, value: typeof value === "number" || typeof value === "string" ? value : JSON.stringify(value) });
+  }
+  return found.sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
+}
+
+/**
+ * Per-model compaction values the user wrote by hand that differ from the global one. Claude Code
+ * honors them over the global value, so the dashboard's compaction point does not apply to these
+ * models. Empty when there are none, or when the file or ownership store is missing or unreadable
+ * (without the ownership record nothing can be called the user's).
+ */
+export function readCompactOverrides(): CompactOverride[] {
+  try {
+    const text = fs.readFileSync(claudeSettingsPath(), "utf8");
+    if (!text.trim()) return [];
+    const settings: unknown = JSON.parse(text);
+    if (!object(settings)) return [];
+    const { store, error } = readOwners(claudeSettingsPath());
+    return error ? [] : unownedCompactOverrides(settings, store);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Remove the per-model `autoCompactWindow` the user wrote from each listed model, so it follows the
+ * global compaction point. Ownership is re-checked under the file lock: a value ClaudeRipple wrote,
+ * or one that was changed or removed meanwhile, is left alone, and so is every other key. An entry
+ * left empty is dropped, and `modelSettings` with it. Same locked, backed-up, atomic path as
+ * `writeAutoCompactWindow`. Returns the ids actually cleared.
+ */
+export function clearCompactOverrides(models: unknown): string[] {
+  if (!Array.isArray(models) || models.length > MAX_CLEAR_COMPACT_OVERRIDES) throw new ModSettingsInputError(`clearCompactOverrides must be an array of at most ${MAX_CLEAR_COMPACT_OVERRIDES} model ids`);
+  // An entry is a model id, or `{ model, value }` as the dashboard showed it: then a value changed
+  // since (another `/autocompact` while the page stood open) is the person's newer choice, and stays.
+  const ids = new Map<string, { value: unknown } | null>();
+  for (const item of models) {
+    const id = object(item) ? item.model : item;
+    if (typeof id !== "string" || !id.trim() || id.length > MAX_MODEL_ID_LENGTH) throw new ModSettingsInputError(`clearCompactOverrides entries must be non-empty model ids of at most ${MAX_MODEL_ID_LENGTH} characters`);
+    ids.set(id, object(item) ? { value: item.value } : null);
+  }
+  if (!ids.size) return [];
+  const file = claudeSettingsPath();
+  if (!fs.existsSync(file)) return [];
+  return withFileLock(file, () => {
+    let previous: string;
+    try { previous = fs.readFileSync(file, "utf8"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+    let current: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(previous);
+      if (!object(parsed)) throw new Error("not an object");
+      current = parsed;
+    } catch {
+      throw new ModSettingsInputError("settings.json is not a JSON object; the per-model values were not cleared", 409);
+    }
+    const record = readOwners(file);
+    if (record.error) throw new ModSettingsInputError("the ownership record is unreadable; the per-model values were not cleared", 409);
+    if (!object(current.modelSettings)) return [];
+    const modelSettings: Record<string, unknown> = { ...current.modelSettings };
+    const cleared: string[] = [];
+    for (const [id, shown] of ids) {
+      const entry = modelSettings[id];
+      if (!object(entry) || entry.autoCompactWindow === undefined || ownedCompactValue(record.store, id, entry.autoCompactWindow)) continue;
+      if (shown && shown.value !== entry.autoCompactWindow) continue;
+      const { autoCompactWindow: _user, ...rest } = entry;
+      if (Object.keys(rest).length) modelSettings[id] = rest;
+      else delete modelSettings[id];
+      cleared.push(id);
+    }
+    if (!cleared.length) return [];
+    const next = { ...current };
+    if (Object.keys(modelSettings).length) next.modelSettings = modelSettings;
+    else delete next.modelSettings;
+    const backup = `${file}.bak-clauderipple-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`;
+    fs.copyFileSync(file, backup);
+    fs.chmodSync(backup, 0o600);
+    writeJsonAtomic(file, next);
+    return cleared;
   });
 }
 
@@ -205,7 +318,7 @@ export function reconcileIdleCompaction(home = homeDir()): boolean {
   return writeIdleCompaction(idleCompactionWanted(readModRoutingSettings(home).settings));
 }
 
-type StoredModSettings = Omit<ModSettingsSnapshot, "compactAt">;
+type StoredModSettings = Omit<ModSettingsSnapshot, "compactAt" | "compactOverrides">;
 const modSettingsCache = new Map<string, { version: string; snapshot: StoredModSettings; compactModel: string | undefined }>();
 
 /** Absence is not the UI's normalized Haiku default: an unset compaction target changes nothing. */
@@ -244,7 +357,7 @@ export function readModRoutingSettings(home = homeDir()): StoredModSettings {
 }
 
 export function readModSettings(home = homeDir()): ModSettingsSnapshot {
-  return { ...readModRoutingSettings(home), compactAt: readAutoCompactWindow() };
+  return { ...readModRoutingSettings(home), compactAt: readAutoCompactWindow(), compactOverrides: readCompactOverrides() };
 }
 
 /** Reject old writers before normalization/fill can erase evidence of their format. */
@@ -292,7 +405,7 @@ export function writeModSettings(body: unknown, home = homeDir()): ModSettingsWr
     // An explicit reset disambiguates those old snapshots from a deliberate switch to Auto.
     if (current.settings.language === "fr" && settings.language === "auto" && !resetLanguage) settings.language = current.settings.language;
     // `compactAt` is reported in the answer but never stored here: settings.json is its one home.
-    const next: ModSettingsSnapshot = { settings, revision: current.revision + 1, stored: true, compactAt: readAutoCompactWindow() };
+    const next: ModSettingsSnapshot = { settings, revision: current.revision + 1, stored: true, compactAt: readAutoCompactWindow(), compactOverrides: readCompactOverrides() };
     if (current.stored) backupModSettings(file, current.revision);
     writeJsonAtomic(file, { settings: next.settings, revision: next.revision, stored: next.stored });
     return { stale: false, current: next };

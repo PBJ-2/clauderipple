@@ -703,7 +703,7 @@ test("admin mod-settings keeps ten exact previous files and refuses unsupported 
 
 test("admin mod-settings returns full defaults before storage, normalizes writes and persists revisions", async () => {
   await withAdmin(makeCfg(), async ({ port, home }) => {
-    const defaults = { settings: normalizeSettings(null), revision: 0, stored: false, compactAt: null };
+    const defaults = { settings: normalizeSettings(null), revision: 0, stored: false, compactAt: null, compactOverrides: [] };
     assert.deepEqual(await (await fetch(`${base()}:${port}/api/mod-settings`)).json(), defaults);
     const input = { effortAuto: false, judge: "invalid", layout: "invalid", language: "invalid", keepWarmMinTokens: 1234, rules: { general: { mode: "auto", allow: [] } }, future: [1, null, { nested: true }] };
     // Auto is a ladder with no rung set; saving fills it from the connected models (here only Claude's own).
@@ -711,7 +711,7 @@ test("admin mod-settings returns full defaults before storage, normalizes writes
     const settings = normalizeSettings({ ...input, rules: { general: { mode: "ladder", rungs: { light: claude("haiku", "low"), standard: claude("sonnet", "medium"), hard: claude("opus", "high"), plan: claude("opus", "high") } } } });
     const saved = await putModSettings(port, { settings: input, revision: 0 });
     assert.equal(saved.status, 200);
-    const snapshot = { settings, revision: 1, stored: true, compactAt: null };
+    const snapshot = { settings, revision: 1, stored: true, compactAt: null, compactOverrides: [] };
     assert.deepEqual(await saved.json(), snapshot);
     assert.deepEqual(await (await fetch(`${base()}:${port}/api/mod-settings`)).json(), snapshot);
     assert.equal(settings.judge, defaults.settings.judge);
@@ -783,6 +783,38 @@ test("admin mod-settings save derives Claude Code's idleCompaction from the togg
   });
 });
 
+test("admin mod-settings lists hand-written per-model compaction values and clears only the ones asked for", async () => {
+  await withAdmin(makeCfg(), async ({ port }) => {
+    const file = process.env.CLAUDE_SETTINGS_PATH!;
+    fs.writeFileSync(file, JSON.stringify({ autoCompactWindow: 500000, model: "opus", modelSettings: { "claude-opus-5-5": { autoCompactWindow: 400000 }, "claude-sonnet-5": { autoCompactWindow: "auto", effortLevel: "high" }, "claude-haiku-5-5": { autoCompactWindow: 400000 } } }));
+    const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+    const overrides = async () => ((await (await fetch(`${base()}:${port}/api/mod-settings`)).json()) as ModSettingsSnapshot).compactOverrides;
+    assert.deepEqual(await overrides(), [{ model: "claude-haiku-5-5", value: 400000 }, { model: "claude-opus-5-5", value: 400000 }, { model: "claude-sonnet-5", value: "auto" }]);
+    // A plain compaction-point save never erases them.
+    assert.equal((await putModSettings(port, { compactAt: 600000 })).status, 200);
+    assert.equal((await overrides())?.length, 3);
+
+    const cleared = await putModSettings(port, { clearCompactOverrides: ["claude-opus-5-5", "claude-sonnet-5"] });
+    assert.equal(cleared.status, 200);
+    const answer = await cleared.json() as ModSettingsSnapshot;
+    assert.deepEqual(answer.compactOverrides, [{ model: "claude-haiku-5-5", value: 400000 }]);
+    assert.equal(answer.compactAt, 600000);
+    const after = read();
+    assert.equal(after.model, "opus");
+    assert.deepEqual(after.modelSettings["claude-sonnet-5"], { effortLevel: "high" });
+    assert.equal(after.modelSettings["claude-opus-5-5"], undefined);
+    assert.deepEqual(after.modelSettings["claude-haiku-5-5"], { autoCompactWindow: 400000 });
+
+    // Input checks: nothing changes on a refusal.
+    const before = fs.readFileSync(file, "utf8");
+    for (const bad of ["claude-haiku-5-5", null, [""], [7], ["a".repeat(201)], Array.from({ length: 501 }, (_, i) => `m${i}`)]) {
+      const refused = await putModSettings(port, { clearCompactOverrides: bad });
+      assert.equal(refused.status, 400, JSON.stringify(bad)?.slice(0, 40));
+    }
+    assert.equal(fs.readFileSync(file, "utf8"), before);
+  });
+});
+
 test("admin mod-settings keeps the band limits choice when an older mod's save leaves the key out; a named [] clears it", async () => {
   await withAdmin(makeCfg(), async ({ port }) => {
     const chosen = [{ provider: "chatgpt", show: "accounts", accounts: ["fa928bf4-0000-4000-8000-000000000000"] }, { provider: "claude-anthropic", show: "all" }];
@@ -814,7 +846,7 @@ test("admin mod-settings empty-store conflicts include normalized defaults and s
   await withAdmin(makeCfg(), async ({ port, home }) => {
     const response = await putModSettings(port, { settings: { language: "ko" }, revision: 1 });
     assert.equal(response.status, 409);
-    assert.deepEqual(await response.json(), { settings: normalizeSettings(null), revision: 0, stored: false, compactAt: null });
+    assert.deepEqual(await response.json(), { settings: normalizeSettings(null), revision: 0, stored: false, compactAt: null, compactOverrides: [] });
     assert.equal(fs.existsSync(path.join(home, "mod-settings.json")), false);
   });
 });
@@ -824,7 +856,7 @@ test("admin mod-settings normalizes legacy stored settings on GET without rewrit
     const old = { settings: { layout: "invalid", language: "pt", tiers: { light: { agent: "legacy" } } }, revision: 7 };
     const file = path.join(home, "mod-settings.json");
     fs.writeFileSync(file, JSON.stringify(old));
-    assert.deepEqual(await (await fetch(`${base()}:${port}/api/mod-settings`)).json(), { settings: normalizeSettings(old.settings), revision: 7, stored: true, compactAt: null });
+    assert.deepEqual(await (await fetch(`${base()}:${port}/api/mod-settings`)).json(), { settings: normalizeSettings(old.settings), revision: 7, stored: true, compactAt: null, compactOverrides: [] });
     assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), old);
   });
 });
@@ -950,7 +982,7 @@ test("admin mod-settings refuses nonobjects, invalid revisions and secrets at an
     for (const revision of [-1, 0.5, null, "0"]) assert.equal((await putModSettings(port, { settings: {}, revision })).status, 400);
     const malformed = await fetch(`${base()}:${port}/api/mod-settings`, { method: "PUT", body: "{" });
     assert.equal(malformed.status, 400);
-    assert.deepEqual(await (await fetch(`${base()}:${port}/api/mod-settings`)).json(), { settings: normalizeSettings(null), revision: 0, stored: false, compactAt: null });
+    assert.deepEqual(await (await fetch(`${base()}:${port}/api/mod-settings`)).json(), { settings: normalizeSettings(null), revision: 0, stored: false, compactAt: null, compactOverrides: [] });
     // A count named for tokens is a setting the mod has, not a credential.
     assert.equal((await putModSettings(port, { settings: { keepWarmMinTokens: 30000, rules: { general: { mode: "pin" } } } })).status, 200);
   });

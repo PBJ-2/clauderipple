@@ -158,3 +158,11 @@ test("context API exposes per-model effective windows including native Claude wi
   assert.equal(body.resolvedWindows["gpt-test@high"]?.compactWindow, 200000);
   assert.equal(fs.readFileSync(f.file, "utf8"), initial);
 });
+
+test("a hand-written per-model value on a native Claude model is the compaction window the band reads, over the global one", t => {
+  const f = fixture(t);
+  f.save({ autoCompactWindow: 500000, modelSettings: { "claude-opus-5-5": { autoCompactWindow: 400000 }, "claude-sonnet-5": { effortLevel: "high" } } });
+  const snapshot = contextWindowSnapshot(f.cfg, [{ id: "claude-opus-5-5", contextWindow: 1000000 }, { id: "claude-sonnet-5", contextWindow: 1000000 }], []);
+  assert.equal(snapshot.resolvedWindows["claude-opus-5-5"]?.compactWindow, 400000);
+  assert.equal(snapshot.resolvedWindows["claude-sonnet-5"]?.compactWindow, 500000, "no per-model value: the global one");
+});

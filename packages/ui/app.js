@@ -6248,7 +6248,8 @@ const MOD_COMPACT_MAX = 1000000;
 
 // `base` is the router's copy `settings` was edited from: what differs between them is this page's own change.
 // `compactAt` is Claude Code's own compaction window (settings.json `autoCompactWindow`), saved apart.
-let modState = { settings: null, base: null, revision: 0, options: null, compactAt: null, retiredNote: false };
+// `compactOverrides` are the per-model values written by hand in that file, which outrank `compactAt` for their models.
+let modState = { settings: null, base: null, revision: 0, options: null, compactAt: null, compactOverrides: [], retiredNote: false };
 let modSaveTimer = null;
 let modSaving = false;
 let modSaveAgain = false;
@@ -6358,6 +6359,13 @@ function modAdopt(snapshot, drop) {
   if (changes.some((change) => change.path[0] === "bandLimits")) modBandLimitsFit();
   modState.revision = Number(snapshot.revision) || 0;
   modState.compactAt = typeof snapshot.compactAt === "number" && Number.isFinite(snapshot.compactAt) ? snapshot.compactAt : null;
+  modState.compactOverrides = modCompactOverridesOf(snapshot);
+}
+/** The router's `compactOverrides`, kept only where well formed; an older router has none. */
+function modCompactOverridesOf(snapshot) {
+  return Array.isArray(snapshot && snapshot.compactOverrides)
+    ? snapshot.compactOverrides.filter((item) => item && typeof item.model === "string" && item.model && (typeof item.value === "number" || typeof item.value === "string"))
+    : [];
 }
 
 function modCap(text) { return text ? text.charAt(0).toLocaleUpperCase() + text.slice(1) : text; }
@@ -6497,9 +6505,28 @@ async function saveCompactAt(value) {
   try {
     const out = await api("/api/mod-settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ schemaVersion: 2, compactAt: value }) });
     modState.compactAt = out && typeof out.compactAt === "number" && Number.isFinite(out.compactAt) ? out.compactAt : null;
+    // Which models a hand-written value outranks depends on the global one just saved.
+    modState.compactOverrides = modCompactOverridesOf(out);
     modStatus(t("mod.saved"));
   } catch (error) {
     modState.compactAt = previous;
+    modStatus(`${t("common.saveFailed")} ${error.message}`, true);
+  }
+  modRefresh();
+}
+/**
+ * Removes the per-model values listed in the warning under the compaction point, so those models
+ * follow it. Only the ids and values the page showed are sent; the router drops a value only if it is
+ * still the user's and still that value, and answers with what is left.
+ */
+async function clearCompactOverrides(models) {
+  modStatus(t("slots.saving"));
+  try {
+    const out = await api("/api/mod-settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ schemaVersion: 2, clearCompactOverrides: models }) });
+    modState.compactOverrides = modCompactOverridesOf(out);
+    modState.compactAt = out && typeof out.compactAt === "number" && Number.isFinite(out.compactAt) ? out.compactAt : null;
+    modStatus(t("mod.compactOverridesCleared"));
+  } catch (error) {
     modStatus(`${t("common.saveFailed")} ${error.message}`, true);
   }
   modRefresh();
@@ -7212,10 +7239,16 @@ function modCompactCard() {
   });
   const outOfRange = at !== null && (at < MOD_COMPACT_MIN || at > MOD_COMPACT_MAX);
   const hint = outOfRange ? t("mod.compactAtRange") : modCap(t("mod.compactAtHint"));
+  // A value written by hand for a model outranks the one above: say which models, and offer to drop them.
+  const overrides = modState.compactOverrides;
+  const overrideNote = overrides.length ? [
+    el("span", { class: "cell-sub warn-text", "data-key": "compact-overrides", text: t("mod.compactOverrides", { models: overrides.map((item) => `${item.model} ${typeof item.value === "number" ? `${item.value / 1000}k` : item.value}`).join(", ") }) }),
+    el("div", {}, [el("button", { type: "button", class: "btn secondary compact", "data-key": "compact-overrides-clear", text: t("mod.compactOverridesClear"), onclick: (event) => { event.currentTarget.disabled = true; void clearCompactOverrides(overrides.map((item) => ({ model: item.model, value: item.value }))); } })]),
+  ] : [];
   return modCard("compact", t("mod.compaction"), t("mod.compactionBlurb"), [modSection(null, [
     cell(t("mod.compactModel"), modSelect("compact-model", modCompactModelItems(), s.compactModel, t("mod.compactModel"), (compactModel) => modPatch({ compactModel })), null, "wide"),
     modCompactChoices(s),
-    cell(t("mod.compactAt"), el("div", { class: "mode-until compact-at" }, [preset, custom]), el("span", { class: outOfRange ? "cell-sub warn-text" : undefined, text: hint }), "wide"),
+    cell(t("mod.compactAt"), el("div", { class: "mode-until compact-at" }, [preset, custom]), [el("span", { class: outOfRange ? "cell-sub warn-text" : "cell-sub", text: hint }), ...overrideNote], "wide"),
     // Claude Code's own `idleCompaction` follows this toggle alone. A chat whose keep-warm will hold its
     // cache skips the idle summary inside the mod, so the second caption says that, always (not only
     // while the global keep-warm is on: the flame switches it per chat).
