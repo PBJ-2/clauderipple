@@ -146,6 +146,8 @@ export class EventLog {
   /** Timeline key of an assistant message or tool result → its newest entry, kept only while that
    * entry still lists a file that was not delivered (see `refusedEvents`). Rebuilt on open. */
   private refusedLatest = new Map<string, number>();
+  /** Every tool call id whose result this log holds (see `hasResult`). Rebuilt on open from the same keys as `refusedLatest`. */
+  private resultIds = new Set<string>();
   /** Original seq → the event as it reads now (see `substitute`). Loaded from `substitutes.jsonl`. */
   private substitutes = new Map<number, { event: SessionEvent; length: number }>();
   /** Seq of an appended restatement → the original it restates, and the inert event served in its place by
@@ -313,6 +315,7 @@ export class EventLog {
       }
     }
     if (key !== null) {
+      if (kind === "tool_result") this.resultIds.add(key.slice(1));
       if (refused) this.refusedLatest.set(key, this.entries.length);
       else this.refusedLatest.delete(key);
     }
@@ -365,6 +368,12 @@ export class EventLog {
     this.assertOpen();
     // The original as written, not as served: one that already has a substitute was repaired.
     return [...this.refusedLatest.values()].sort((a, b) => a - b).filter(i => !this.substitutes.has(i + 1)).map(i => this.readRaw(this.entries[i]!));
+  }
+
+  /** Whether the log holds a result for the tool call: answered from the index built on open, with no read from disk. */
+  hasResult(toolUseId: string): boolean {
+    this.assertOpen();
+    return this.resultIds.has(toolUseId);
   }
 
   private substitutesFile(): string { return join(this.dir, "substitutes.jsonl"); }

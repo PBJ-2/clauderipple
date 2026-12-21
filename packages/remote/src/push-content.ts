@@ -3,7 +3,7 @@ import type { PushEvent } from "./protocol.ts";
 import { cutAtWord, redactSecrets, toolObject, toolVerb } from "./tool-labels.ts";
 
 /** Private context, resolved locally only for devices with a push key. Never sent in clear. */
-export interface PushContext { title?: string; cwd?: string; text?: string; tool?: string; summary?: string; error?: string }
+export interface PushContext { title?: string; cwd?: string; text?: string; tool?: string; summary?: string; error?: string; /** the request is a start_session offer (sessions.ts isSessionOffer): the person picks on the Claude app's card */ offer?: boolean }
 export interface PushContent { v: 1; title: string; body: string }
 
 /** Plain notification copy: preserve link labels and code text, not Markdown layout. */
@@ -23,8 +23,11 @@ export function pushContent(event: PushEvent, lang: "ko" | "en", context: PushCo
   if (event.kind === "permission") {
     const tool = "tool" in event ? event.tool : context.tool;
     const summary = "summary" in event ? event.summary : context.summary;
-    if (tool === "AskUserQuestion" || tool === "ExitPlanMode" || tool === "EnterPlanMode") {
-      const label = tool === "AskUserQuestion" ? (lang === "ko" ? "답변이 필요합니다" : "Answer needed")
+    // A session offer waits for the person's pick ("New session" / "Do it here"), not for an approval: it reads as an
+    // answer needed, with the session's title.
+    const offer = context.offer === true && tool === "mcp__ccd_session__start_session";
+    if (tool === "AskUserQuestion" || tool === "ExitPlanMode" || tool === "EnterPlanMode" || offer) {
+      const label = tool === "AskUserQuestion" || offer ? (lang === "ko" ? "답변이 필요합니다" : "Answer needed")
         : tool === "ExitPlanMode" ? (lang === "ko" ? "계획 검토가 필요합니다" : "Plan review needed")
         : (lang === "ko" ? "계획 모드 전환이 필요합니다" : "Plan mode requested");
       body = [label, summary ? redactSecrets(summary) : ""].filter(Boolean).join(" · ");

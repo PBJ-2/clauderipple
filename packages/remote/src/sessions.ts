@@ -282,6 +282,20 @@ function relativeToCwd(file: string, cwd: string): string {
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative) ? relative : file;
 }
 
+/** The Claude app's own tool that starts or offers another session. */
+const START_SESSION_TOOL = "mcp__ccd_session__start_session";
+
+/**
+ * A start_session call with `initiation: "offer"`: the Claude app shows its own "New session" / "Do it here" card while
+ * the call runs, and only there. The app decides the call's permission by its own server policy (the transcript's
+ * `permissionDecision` reads `ruleSource: "mcpServerPolicy"`), so a permission request that Remote Control or the mod's
+ * hook relays for it is not one the phone may answer: approving it would not choose either button, and denying it
+ * refuses the offer outright ("User rejected tool use"). The phone reads it as the call's own row, by its title.
+ */
+export function isSessionOffer(tool: string, input: Record<string, unknown> | null | undefined): boolean {
+  return tool === START_SESSION_TOOL && input?.initiation === "offer";
+}
+
 /** One line a person reads to know what a tool call does. */
 export function summarize(tool: string, input: Record<string, unknown>, cwd: string): string {
   const rel = (file: string): string => relativeToCwd(file, cwd);
@@ -302,6 +316,8 @@ export function summarize(tool: string, input: Record<string, unknown>, cwd: str
     // A read, list or delete has neither: it says its action and the page it acts on.
     case "Artifact": return oneLine(str(input.title) || str(input.description) || [str(input.action), str(input.url)].filter(Boolean).join(" "));
     case "AskUserQuestion": return oneLine(str(object(Array.isArray(input.questions) ? input.questions[0] : null)?.question));
+    // What the session is for, never its `initiation`, `context` or `target` (enum words like "offer" that come first).
+    case START_SESSION_TOOL: return oneLine(str(input.title) || str(input.prompt));
     case "ExitPlanMode": return oneLine(str(input.plan));
     case "EnterPlanMode": return "";
     case "TodoWrite": return Array.isArray(input.todos) ? `${input.todos.length}` : "";
@@ -870,6 +886,9 @@ export class Sessions {
    * may never reach its stored events), and a replay an hour later revived the card (issue #82). */
   private answeredBridge = new Map<string, number>();
   private static readonly ANSWERED_CAP = 2_000;
+  /** Tool calls whose result the transcript has shown (`${session}/${toolUseId}`), so a Remote Control request for one is
+   * known answered even when the desktop app never records its answer there. Bounded like answeredBridge. */
+  private endedCalls = new Set<string>();
   /** Recent phone message ids per session, so resend checks skip the log scan while warm. */
   private seenIds = new Map<string, Set<string>>();
   private static readonly SEEN_INDEX_CAP = 200;
@@ -1664,6 +1683,7 @@ export class Sessions {
     const log = this.log(r.id);
     const stream = this.desktopStreams.get(r.id);
     r.transcriptOffset = this.desktop.tail(desktopId, before, body => {
+      if (body.kind === "tool_result") this.callEnded(r.id, body.toolUseId);
       if (stream) {
         if (body.kind === "assistant" || body.kind === "thinking" || body.kind === "narration") {
           stream.written.add(body.msg);
@@ -2461,8 +2481,13 @@ export class Sessions {
     if (event.kind === "permission" && !("tool" in event)) {
       const bridgeId = this.desktop?.liveProcess(record?.sdkSessionId ?? id)?.bridgeSessionId;
       if (bridgeId) {
-        const request = (await this.bridge.openRequests(bridgeId))?.[0];
-        if (request) { context.tool = request.tool; context.summary = summarize(request.tool, request.input, summary?.cwd ?? ""); }
+        // The newest: a request the desktop app answered may stay listed open for good, and the oldest one would name it.
+        const request = (await this.bridge.openRequests(bridgeId))?.at(-1);
+        if (request) {
+          context.tool = request.tool;
+          context.summary = summarize(request.tool, request.input, summary?.cwd ?? "");
+          if (isSessionOffer(request.tool, request.input)) context.offer = true;
+        }
       }
     }
     return context;
@@ -4055,6 +4080,9 @@ export class Sessions {
     // A held question or plan says this host takes its answer: a mod that holds those for the phone waits for that word
     // (an older host holds them as a plain tool card it cannot answer, and the mod leaves them to the Mac's dialog).
     const holding = (tool: string): { state: "hold"; answers?: true } => ({ state: "hold", ...(tool === "AskUserQuestion" || tool === "ExitPlanMode" ? { answers: true as const } : {}) });
+    // A session offer is the Claude app's own card to answer (isSessionOffer): no hold, no card and no "approve on the Mac"
+    // notice; the app goes on to show the offer, and the phone reads the call's row.
+    if (isSessionOffer(req.tool, req.input)) return { state: "local" };
     const known = this.approvals.get(req.askId);
     if (known) return known.recordId && known.state === "pending" ? holding(known.tool) : { state: "local" };
     const phoneId = this.recordForCli(req.session)?.id ?? req.session;
@@ -5520,6 +5548,9 @@ export class Sessions {
     // The permission stream can beat the transcript watch/poll. Publish the assistant's
     // completed blocks first, or its question reaches the phone without its preamble.
     this.tailBridge(r);
+    // Answered on the Mac already (its result is in the transcript), or a session offer only the Claude app's own card
+    // answers (isSessionOffer): no card, and a replay that lists it again skips it.
+    if (isSessionOffer(req.tool, req.input) || this.callHasEnded(id, req.toolUseId)) { this.rememberAnsweredBridge(id, req.requestId); return; }
     const { record, decision } = this.opts.permissions.request({ session: id, tool: req.tool, title: "", summary: summarize(req.tool, req.input, r.cwd), input: req.input }, connection.abort.signal);
     const rules = sessionPermissionRules(req.tool, req.permissionSuggestions, req.suppressAlwaysAllowRule);
     this.permissionRules.set(record.id, rules);
@@ -5585,6 +5616,42 @@ export class Sessions {
       this.opts.permissions.expire(pending.id, "cancelled"); // its decision handler writes the event
     }
     for (const req of open) this.openBridgePermission(id, connection, r, req);
+  }
+
+  /**
+   * The transcript shows a call's result: the call was decided (it ran, or was refused) wherever that happened. A
+   * Remote Control card still open for it closes, as when the app's answer reaches Remote Control; the desktop app does
+   * not always record its answer there (a call its own policy allows, or a card answered in the app), and the phone kept
+   * an approval the Mac had long settled.
+   */
+  private callEnded(id: string, toolUseId: string): void {
+    this.endedCalls.add(`${id}/${toolUseId}`);
+    while (this.endedCalls.size > Sessions.ANSWERED_CAP) this.endedCalls.delete(this.endedCalls.values().next().value!);
+    const connection = this.bridges.get(id);
+    if (!connection) return;
+    for (const [requestId, pending] of [...connection.permissions]) {
+      if (pending.toolUseId !== toolUseId) continue;
+      // The phone's own answer is on its way (the Mac may run a fast command before the POST returns): that answer closes
+      // the card as decided. Only if it fails does the ended call close it.
+      const sending = this.bridgeDecisions.get(pending.id);
+      if (sending) {
+        void sending.catch(() => false).then(() => { if (connection.permissions.get(requestId) === pending) this.closeEndedCall(id, connection, requestId, pending); });
+        continue;
+      }
+      this.closeEndedCall(id, connection, requestId, pending);
+    }
+  }
+
+  private closeEndedCall(id: string, connection: { permissions: Map<string, BridgePending> }, requestId: string, pending: BridgePending): void {
+    connection.permissions.delete(requestId);
+    this.rememberAnsweredBridge(id, requestId);
+    this.opts.permissions.expire(pending.id, "cancelled"); // its decision handler writes the event
+  }
+
+  /** Whether the call's result has been seen: in this run, or anywhere in the session's log (a request replayed after a restart). */
+  private callHasEnded(id: string, toolUseId: string): boolean {
+    if (this.endedCalls.has(`${id}/${toolUseId}`)) return true;
+    try { return this.log(id).hasResult(toolUseId); } catch { return false; }
   }
 
   /**

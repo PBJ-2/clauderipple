@@ -2931,6 +2931,19 @@ test("away from the Mac, a mod approval is held for the phone; its allow answers
   assert.equal(f.boundary.queries.length, 0, "the phone's answer never starts a host writer");
 });
 
+for (const away of [true, false]) {
+  test(`a start_session offer is the Claude app's card to answer: no hold, no card, no notice (${away ? "away" : "at the Mac"})`, async t => {
+    const f = appNativeModFixture(t, 500, { away: async () => away });
+    f.registry.get(APP_ID)!.status = "busy";
+    const offer = askOf(`offer-${away}`, { tool: "mcp__ccd_session__start_session", input: { initiation: "offer", title: "맘보 바리스타 목업(PC·MO) SEO 점검" } });
+    assert.deepEqual(await f.sessions.modApprovalStart(offer), { state: "local" });
+    assert.equal(kindsOf(f, "permission").length, 0);
+    assert.equal(kindsOf(f, "notice").length, 0, "no approve-it-in-the-app notice");
+    assert.notEqual(f.sessions.summaryOf(APP_ID)?.state, "waiting");
+    assert.deepEqual(await f.sessions.modApprovalPoll(offer.askId, 20), { state: "unknown" }, "no ask is held");
+  });
+}
+
 test("a phone deny carries its message to the model, and a second answer is refused", async t => {
   const f = appNativeModFixture(t, 500, { away: async () => true });
   f.registry.get(APP_ID)!.status = "busy";
