@@ -1119,6 +1119,10 @@ export class DesktopSessions {
     return () => watcher.close();
   }
 
+  /** Whether `tail` for this session returns its offset without having read (no transcript source, or the restart seed
+   * still being read in the background): a caller that needs to know the file was read asks after its tail call. */
+  tailUnread(id: string): boolean { return !this.sources.has(id) || this.seeding.has(id); }
+
   /** Tail complete transcript lines into an existing host log; never write the transcript.
    * `seen` skips a line whose uuid the log already emitted (issue #126, 2026-11-05); the seed scan below
    * consults no log but skips a line a copy repeated inside the file itself. */

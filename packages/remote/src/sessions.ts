@@ -203,6 +203,8 @@ export interface SessionsOptions {
   environmentModeMs?: number;
   modOfferMs?: number;
   modResultMs?: number;
+  /** How long a session offer's call may stay open before the phone is told it waits (default OFFER_GRACE_MS). */
+  offerGraceMs?: number;
   /** How long a claimed slash command may run before the host stops waiting for its result (default 15 minutes). */
   modCommandResultMs?: number;
   /** Desktop-first create: how long a launch offer waits for its parent's mod, and a claimed launch for its result. */
@@ -284,13 +286,27 @@ function relativeToCwd(file: string, cwd: string): string {
 
 /** The Claude app's own tool that starts or offers another session. */
 const START_SESSION_TOOL = "mcp__ccd_session__start_session";
+/**
+ * How long a session offer's call stays open before it counts as a card waiting for the person. A card-less offer
+ * returns 23–43 ms after its call (seven transcripts, 2026-11-17..12-21), and the Remote Control request relayed for any
+ * offer is withdrawn by about 0.62 s after the call (host.log): 1.5 s clears both with room for a busy Mac, while the
+ * person, who has a card to answer, waits that much longer for the push.
+ */
+const OFFER_GRACE_MS = 1_500;
+/** How long a session offer's process must stay missing, over two polls, before its waits and cards are closed. */
+const OFFER_GONE_MS = 1_000;
 
 /**
- * A start_session call with `initiation: "offer"`: the Claude app shows its own "New session" / "Do it here" card while
- * the call runs, and only there. The app decides the call's permission by its own server policy (the transcript's
- * `permissionDecision` reads `ruleSource: "mcpServerPolicy"`), so a permission request that Remote Control or the mod's
- * hook relays for it is not one the phone may answer: approving it would not choose either button, and denying it
- * refuses the offer outright ("User rejected tool use"). The phone reads it as the call's own row, by its title.
+ * A start_session call with `initiation: "offer"`. The Claude app allows the call by its own server policy (the
+ * transcript's `permissionDecision` reads `ruleSource: "mcpServerPolicy"`, for a card answered or none shown alike), and
+ * only then decides, inside the call, whether to ask: with the person's "always here" setting (or nobody at its composer)
+ * the call returns at once ("No card was shown", `ccdSideSessionResult.outcome: "no_card"`, 23–43 ms after the call in
+ * transcripts 2026-11-17..12-21); otherwise it shows its "New session" / "Do it here" card and the call waits for the
+ * pick. So the permission request Remote Control relays for it is settled before it arrives (it came 0.4–0.6 s after the
+ * call and was withdrawn 15–30 ms later, host.log 2026-12-18/21) and is never the phone's to answer: approving it would
+ * choose neither button, and denying it would refuse the offer outright ("User rejected tool use"). The pick has no
+ * relay: the app answers it from its own window only. A call still open after OFFER_GRACE_MS is a card waiting for the
+ * person, and the phone is told so (Sessions.offerGraceEnded); the phone answers it at the Mac.
  */
 export function isSessionOffer(tool: string, input: Record<string, unknown> | null | undefined): boolean {
   return tool === START_SESSION_TOOL && input?.initiation === "offer";
@@ -438,6 +454,8 @@ const MOD_CLEAR_FAILED = "Claude 앱에서 대화를 비우지 못했습니다. 
 const APPROVAL_LOCAL = "Claude 앱에서 이 승인 요청을 이미 처리했습니다. 휴대폰에서는 승인할 수 없습니다.";
 /** Shown on the phone's session while an approval waits at the Mac (the phone holds none). */
 const APPROVAL_AT_MAC = "승인 요청이 컴퓨터의 Claude 앱에 표시되었습니다. Claude 앱에서 승인해 주세요.";
+/** A session offer is picked only on the Claude app's own card ("New session" / "Do it here"): the phone cannot answer it. */
+const OFFER_AT_COMPUTER = "새 세션 제안이 컴퓨터의 Claude 앱에 표시되었습니다. Claude 앱에서 선택해 주세요.";
 const APPROVAL_DENIED = "The user denied this from their phone.";
 /** A session id the CLI itself writes: a UUID. The phone never supplies one for a move. */
 const CLI_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -767,7 +785,26 @@ export class Sessions {
     return (process.status === "busy" || process.status === "shell" || process.backgroundOnly === true) && state !== "running" && state !== "waiting";
   }
 
+  /** A session offer's card that waits for the person's pick outranks the engine's own running/idle: the call is open, so
+   * the session waits for an answer (never running, never finished). */
+  private offerWaiting(id: string): boolean {
+    if (!this.offerCards.size) return false;
+    for (const [call, permId] of this.offerCards) if (call.startsWith(`${id}/`) && this.opts.permissions.get(permId)?.state === "pending") return true;
+    return false;
+  }
+
+  private offerState(id: string, state: SessionState): SessionState {
+    return (state === "idle" || state === "running") && this.offerWaiting(id) ? "waiting" : state;
+  }
+
   private bridgeState(process: DesktopProcess, bridgeId = process.bridgeSessionId): SessionState {
+    const state = this.engineState(process, bridgeId);
+    if (!this.offerCards.size) return state;
+    const owner = this.recordForCli(process.sessionId) ?? this.records.get(process.sessionId);
+    return owner ? this.offerState(owner.id, state) : state;
+  }
+
+  private engineState(process: DesktopProcess, bridgeId = process.bridgeSessionId): SessionState {
     const id = bridgeId;
     const sent = id ? this.bridgeRunning.get(id) : undefined;
     if (sent !== undefined && this.now() - sent < 9000) return "running";
@@ -790,8 +827,8 @@ export class Sessions {
   private environmentState(r: SessionRecord): SessionState {
     const id = r.environmentBridgeId!;
     const sent = this.bridgeRunning.get(id);
-    if (sent !== undefined && this.now() - sent < 9000) return "running";
-    return this.bridgeStates.get(id)?.state ?? r.state;
+    if (sent !== undefined && this.now() - sent < 9000) return this.offerState(r.id, "running");
+    return this.offerState(r.id, this.bridgeStates.get(id)?.state ?? r.state);
   }
 
   private pollBridgeState(id: string): Promise<void> {
@@ -889,6 +926,12 @@ export class Sessions {
   /** Tool calls whose result the transcript has shown (`${session}/${toolUseId}`), so a Remote Control request for one is
    * known answered even when the desktop app never records its answer there. Bounded like answeredBridge. */
   private endedCalls = new Set<string>();
+  /** Session offers whose call is still open, waiting out OFFER_GRACE_MS (`${session}/${toolUseId}`). */
+  private offerWaits = new Map<string, { timer: ReturnType<typeof setTimeout> | null; input: Record<string, unknown>; retried: boolean }>();
+  /** When a poll first found the process of a session holding offers missing (see expireOffersOfGoneProcess). */
+  private offerProcessMissing = new Map<string, number>();
+  /** The phone's card for an offer whose call outlasted its grace (`${session}/${toolUseId}` → permission id). */
+  private offerCards = new Map<string, string>();
   /** Recent phone message ids per session, so resend checks skip the log scan while warm. */
   private seenIds = new Map<string, Set<string>>();
   private static readonly SEEN_INDEX_CAP = 200;
@@ -1502,6 +1545,7 @@ export class Sessions {
       if (live?.restartAfterTurn && this.sdkIdle(r, live)) { this.restartSettings(r, live); continue; }
       if (r.desktopHandoff === "pending" || r.desktopHandoff === "failed" && this.now() >= (r.desktopHandoffRetryAt ?? 0)) this.handoff(r);
       if (!this.desktop) continue;
+      this.expireOffersOfGoneProcess(r);
       const desktopProcess = r.sdkSessionId ? this.desktop.liveProcess(r.sdkSessionId) : undefined;
       // The Claude app worker has Remote Control on for a conversation the host is still driving
       // (a phone session, or one the phone resumed): the app is the writer now. Stop our own query
@@ -1531,7 +1575,7 @@ export class Sessions {
           // never settled and every message after an app-run turn sat queued (2026-10-27, twice).
           // Write the app's own run state here, after the tail, as a bridged session's poll does.
           const status = this.desktop?.liveProcess(r.sdkSessionId!)?.status;
-          const state: SessionState = status === "busy" || status === "shell" ? "running" : status === "waiting" ? "waiting" : "idle";
+          const state: SessionState = this.offerState(r.id, status === "busy" || status === "shell" ? "running" : status === "waiting" ? "waiting" : "idle");
           this.setState(r, state, undefined, BUSY.has(state));
           // No app process holds this conversation (closed, or the app quit): nothing it started can
           // still run, as for a host query that ended. Without this a task whose end the transcript
@@ -1684,6 +1728,12 @@ export class Sessions {
     const stream = this.desktopStreams.get(r.id);
     r.transcriptOffset = this.desktop.tail(desktopId, before, body => {
       if (body.kind === "tool_result") this.callEnded(r.id, body.toolUseId);
+      if (body.kind === "assistant") {
+        for (const tool of body.tools) {
+          const input = tool.name === START_SESSION_TOOL ? toolInput(tool.input) : null;
+          if (input && isSessionOffer(tool.name, input)) this.awaitOffer(r.id, tool.id, input);
+        }
+      }
       if (stream) {
         if (body.kind === "assistant" || body.kind === "thinking" || body.kind === "narration") {
           stream.written.add(body.msg);
@@ -1772,6 +1822,16 @@ export class Sessions {
       if (seen) { this.bridgeEchoes.delete(src); stream?.awaiting.delete(src); stream?.announced.delete(src); }
       return seen;
     }, src => { stream?.awaiting.delete(src); stream?.announced.delete(src); });
+    // A read succeeded: an offer whose own read failed (offerGraceEnded) asks again, with a fresh grace. A tail that
+    // returned without reading (no source yet, or the restart seed still in progress) is no read.
+    if (this.offerWaits.size && !this.desktop.tailUnread(desktopId)) {
+      const prefix = `${r.id}/`;
+      for (const [call, wait] of this.offerWaits) {
+        if (wait.timer || !call.startsWith(prefix)) continue;
+        wait.retried = false;
+        wait.timer = this.offerTimer(r.id, call.slice(prefix.length));
+      }
+    }
     if (r.transcriptOffset !== before) {
       this.saveCursor(r);
       if (r.desktopBridge) {
@@ -1959,7 +2019,7 @@ export class Sessions {
    * drive, so a short turn between two polls is not missed.
    */
   private bridgedTurnEnded(r: SessionRecord): void {
-    if (!this.alertsArmed || this.archived.has(r.id)) return;
+    if (!this.alertsArmed || this.archived.has(r.id) || this.offerWaiting(r.id)) return;
     // The turn's last lines first: a result line among them pushes through its appended event instead.
     try { this.tailBridge(r); } catch (error) { (this.opts.log ?? console.error)(`[desktop tail] ${r.id}: ${String(error)}`); }
     if (this.bridgedResults.delete(r.id)) return;
@@ -2107,6 +2167,8 @@ export class Sessions {
     this.logs.set(id, log);
     this.records.set(id, r);
     this.save();
+    // The import moved the cursor to the end: an offer the transcript left open before it is still the app's card waiting.
+    if (bridgeMode) this.awaitOpenOffers(id);
     if (!settingsOnly) this.append(id, { kind: "notice", code: bridgeMode ? "desktop_bridge" : "desktop_resumed" });
     this.opts.onSessions();
     return r;
@@ -2432,6 +2494,7 @@ export class Sessions {
 
   /** Folds record `old` into `into`: its queue, receipts, attention and read mark move, and its id leads to `into` (the list's `supersedes`). */
   private foldRecord(old: SessionRecord, into: SessionRecord): void {
+    this.closeOffers(old.id, "aborted");
     this.closeBridge(old.id);
     this.unwatchDesktop(old.id);
     for (const [key, log] of [...this.logs]) {
@@ -2478,6 +2541,11 @@ export class Sessions {
         context.text = log.lastAssistantText(seq);
       } else Object.assign(context, this.desktop?.pushContext(id));
     }
+    // A carded session offer reads as the answer it waits for, with its title.
+    if (event.kind === "permission" && "id" in event) {
+      const asked = this.opts.permissions.get(event.id);
+      if (asked && isSessionOffer(asked.tool, object(asked.input))) context.offer = true;
+    }
     if (event.kind === "permission" && !("tool" in event)) {
       const bridgeId = this.desktop?.liveProcess(record?.sdkSessionId ?? id)?.bridgeSessionId;
       if (bridgeId) {
@@ -2517,7 +2585,7 @@ export class Sessions {
     const tailed = !r.desktopBridge && this.canTailHandoff(r);
     const appRun = tailed ? this.desktop?.liveProcess(r.sdkSessionId!) : undefined;
     const appState: SessionState | undefined = appRun && appRun.status !== "idle" ? (appRun.status === "waiting" ? "waiting" : "running") : undefined;
-    const state = r.environmentBridgeId && r.state === "error" ? r.state : process ? this.bridgeState(process, r.environmentBridgeId ?? process.bridgeSessionId) : r.environmentBridgeId ? this.environmentState(r) : r.desktopBridge ? "stopped" : appState ?? r.state;
+    const state = this.offerState(r.id, r.environmentBridgeId && r.state === "error" ? r.state : process ? this.bridgeState(process, r.environmentBridgeId ?? process.bridgeSessionId) : r.environmentBridgeId ? this.environmentState(r) : r.desktopBridge ? "stopped" : appState ?? r.state);
     // Remember the last sight of work for workActive's idle tail (called for every record each poll).
     if (BUSY.has(state)) this.lastBusyAt = this.now();
     // Main-turn idleness does not finish background work. Keep transcript observations separate
@@ -2814,6 +2882,8 @@ export class Sessions {
   }
 
   private setState(r: SessionRecord, state: SessionState, detail?: string, touch = true): void {
+    // An open session offer is a wait for the person: whatever the engine reports, the session is not running or done.
+    state = this.offerState(r.id, state);
     if (r.state === state && !detail) return;
     const from = r.state;
     r.state = state;
@@ -4080,8 +4150,10 @@ export class Sessions {
     // A held question or plan says this host takes its answer: a mod that holds those for the phone waits for that word
     // (an older host holds them as a plain tool card it cannot answer, and the mod leaves them to the Mac's dialog).
     const holding = (tool: string): { state: "hold"; answers?: true } => ({ state: "hold", ...(tool === "AskUserQuestion" || tool === "ExitPlanMode" ? { answers: true as const } : {}) });
-    // A session offer is the Claude app's own card to answer (isSessionOffer): no hold, no card and no "approve on the Mac"
-    // notice; the app goes on to show the offer, and the phone reads the call's row.
+    // A session offer is never held here (isSessionOffer): the hook runs before the app knows whether it asks at all (an
+    // "always here" setting returns with no card), a hold would keep the app's own card from the person at the Mac, and
+    // neither answer the phone could give picks a button (deny refuses the offer). A card the app does show reaches the
+    // phone from the transcript once its call outlasts the grace (Sessions.offerGraceEnded).
     if (isSessionOffer(req.tool, req.input)) return { state: "local" };
     const known = this.approvals.get(req.askId);
     if (known) return known.recordId && known.state === "pending" ? holding(known.tool) : { state: "local" };
@@ -4730,6 +4802,7 @@ export class Sessions {
     if (other.sdkSessionId !== cli || own !== cli && !this.cliHistory(cli).has(own)) return false;
     if (other.desktopLaunch || this.live.has(own) || this.handingOff.has(own) || this.closing.has(own)) return false;
     if (this.sendQueue.items(own).some(item => item.claimedBy)) return false;
+    this.closeOffers(own, "aborted");
     this.closeBridge(own);
     for (const [key, log] of [...this.logs]) {
       if (key !== own && !key.startsWith(`${own}/`)) continue;
@@ -4742,9 +4815,15 @@ export class Sessions {
     // A phone that has the child's row open, under either id, follows it to the create's.
     this.moved.set(own, r.id);
     if (own !== cli) this.moved.set(cli, r.id);
+    // The row's id is retired as a fold's is: a late read by it (a phone's pump retry, a timer that names it) reaches the
+    // create's row (log), never the CLI conversation the create's row is about to hold under it.
+    this.retired.delete(r.id);
+    this.retired.add(own);
+    for (const id of [...this.retired].slice(0, Math.max(0, this.retired.size - RETIRED_MAX))) this.retired.delete(id);
     this.saveListState();
     this.save();
     (this.opts.log ?? console.error)(`[desktop create] ${r.id}: folded the child's own row ${own.slice(0, 8)} into the create's`);
+    this.opts.onRetired?.(own, r.id);
     return true;
   }
 
@@ -5246,6 +5325,8 @@ export class Sessions {
     r.contextWindow = null;
     r.transcriptOffset = this.desktop.transcriptSize(r.sdkSessionId ?? r.id);
     this.save();
+    // The rebuilt log's cursor is at the end: an offer the transcript left open before it still waits for the person.
+    this.awaitOpenOffers(r.id);
     this.opts.onSessions();
   }
 
@@ -5315,7 +5396,7 @@ export class Sessions {
       this.bridge.closeControls(connection.bridgeId);
     }
     connection.abort.abort();
-    this.opts.permissions.expireSession(id, "aborted");
+    this.expireBridgeCards(id, "aborted");
     this.bridges.delete(id);
     // With nothing pending, a permission attention would otherwise stick: markSeen skips it and
     // decide on an expired record returns false, so clear it the way answering does.
@@ -5325,7 +5406,7 @@ export class Sessions {
   private bridgeFailure(id: string, error: unknown): void {
     const connection = this.bridges.get(id);
     if (connection) { connection.failed = true; connection.abort.abort(); }
-    this.opts.permissions.expireSession(id, "aborted");
+    this.expireBridgeCards(id, "aborted");
     this.clearPermissionAttention(id);
     // Logged, not shown: a dropped permission stream reconnects on the next poll and says nothing
     // new to the user — unless the login is the cause, which noteBridge tells phones once.
@@ -5548,9 +5629,11 @@ export class Sessions {
     // The permission stream can beat the transcript watch/poll. Publish the assistant's
     // completed blocks first, or its question reaches the phone without its preamble.
     this.tailBridge(r);
-    // Answered on the Mac already (its result is in the transcript), or a session offer only the Claude app's own card
-    // answers (isSessionOffer): no card, and a replay that lists it again skips it.
-    if (isSessionOffer(req.tool, req.input) || this.callHasEnded(id, req.toolUseId)) { this.rememberAnsweredBridge(id, req.requestId); return; }
+    // Answered on the Mac already (its result is in the transcript): no card, and a replay that lists it again skips it.
+    if (this.callHasEnded(id, req.toolUseId)) { this.rememberAnsweredBridge(id, req.requestId); return; }
+    // A session offer's request was settled by the app's own policy (isSessionOffer): never an approval card. The call
+    // itself may still be the app's card waiting for the person, which its grace tells (the transcript usually started it).
+    if (isSessionOffer(req.tool, req.input)) { this.rememberAnsweredBridge(id, req.requestId); this.awaitOffer(id, req.toolUseId, req.input); return; }
     const { record, decision } = this.opts.permissions.request({ session: id, tool: req.tool, title: "", summary: summarize(req.tool, req.input, r.cwd), input: req.input }, connection.abort.signal);
     const rules = sessionPermissionRules(req.tool, req.permissionSuggestions, req.suppressAlwaysAllowRule);
     this.permissionRules.set(record.id, rules);
@@ -5625,8 +5708,14 @@ export class Sessions {
    * an approval the Mac had long settled.
    */
   private callEnded(id: string, toolUseId: string): void {
-    this.endedCalls.add(`${id}/${toolUseId}`);
+    const call = `${id}/${toolUseId}`;
+    this.endedCalls.add(call);
     while (this.endedCalls.size > Sessions.ANSWERED_CAP) this.endedCalls.delete(this.endedCalls.values().next().value!);
+    // A session offer answered (or never shown) within its grace is not told; one already carded closes as the Mac's.
+    const waiting = this.offerWaits.get(call);
+    if (waiting) { if (waiting.timer) clearTimeout(waiting.timer); this.offerWaits.delete(call); }
+    const card = this.offerCards.get(call);
+    if (card) { this.offerCards.delete(call); this.opts.permissions.expire(card, "cancelled"); }
     const connection = this.bridges.get(id);
     if (!connection) return;
     for (const [requestId, pending] of [...connection.permissions]) {
@@ -5646,6 +5735,140 @@ export class Sessions {
     connection.permissions.delete(requestId);
     this.rememberAnsweredBridge(id, requestId);
     this.opts.permissions.expire(pending.id, "cancelled"); // its decision handler writes the event
+  }
+
+  /**
+   * A session offer's call is open (isSessionOffer): seen in the transcript, or relayed by Remote Control. Once a grace
+   * has passed with no result it is the Claude app's card waiting for the person, and the phone gets a card and a push.
+   * A card-less offer ("No card was shown") returns well within the grace, and its result cancels the wait (callEnded).
+   * One wait or card per call, whichever way it was seen (the transcript tail, an attach's import, Remote Control).
+   */
+  private awaitOffer(id: string, toolUseId: string, input: Record<string, unknown>): void {
+    const call = `${id}/${toolUseId}`;
+    if (this.offerWaits.has(call) || this.offerCards.has(call) || this.callHasEnded(id, toolUseId)) return;
+    this.offerWaits.set(call, { timer: this.offerTimer(id, toolUseId), input, retried: false });
+  }
+
+  private offerTimer(id: string, toolUseId: string): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => this.offerGraceEnded(id, toolUseId), this.opts.offerGraceMs ?? OFFER_GRACE_MS);
+    timer.unref?.();
+    return timer;
+  }
+
+  /**
+   * A session just opened for the phone (an attach's import, a rebase) already holds the calls the transcript wrote
+   * before: an offer still open there (no result in the imported log) is the Claude app's card waiting, and takes the
+   * same grace and the same one card as one seen live. Only the newest turn's calls count: a person's message after a
+   * call means it is no longer what the session waits for.
+   */
+  private awaitOpenOffers(id: string): void {
+    try {
+      const log = this.log(id);
+      const events = log.tail().events;
+      for (let i = events.length - 1; i >= 0; i--) {
+        const event = events[i]!;
+        if (event.kind === "user") break;
+        if (event.kind !== "assistant") continue;
+        for (const tool of event.tools) {
+          const input = tool.name === START_SESSION_TOOL ? toolInput(tool.input) : null;
+          if (input && isSessionOffer(tool.name, input) && !log.hasResult(tool.id)) this.awaitOffer(id, tool.id, input);
+        }
+      }
+    } catch (error) { (this.opts.log ?? console.error)(`[session offer] ${id}: ${String(error)}`); }
+  }
+
+  /** Whether any session offer of the session still waits out its grace or holds a card. */
+  private hasOffers(id: string): boolean {
+    const prefix = `${id}/`;
+    for (const call of this.offerWaits.keys()) if (call.startsWith(prefix)) return true;
+    for (const call of this.offerCards.keys()) if (call.startsWith(prefix)) return true;
+    return false;
+  }
+
+  /** The session's offers end: no more grace to wait out, and a card on the phone closes (the call can no longer be answered). */
+  private closeOffers(id: string, reason: string): void {
+    const prefix = `${id}/`;
+    this.offerProcessMissing.delete(id);
+    for (const [call, wait] of [...this.offerWaits]) if (call.startsWith(prefix)) { if (wait.timer) clearTimeout(wait.timer); this.offerWaits.delete(call); }
+    for (const [call, card] of [...this.offerCards]) if (call.startsWith(prefix)) { this.offerCards.delete(call); this.opts.permissions.expire(card, reason); }
+  }
+
+  /**
+   * A Remote Control failure or reconnect closes the approvals that stream relayed. A session offer's card is the
+   * transcript's, not the stream's: it stays, and closes only by its call's result, a confirmed exit of its process, or
+   * the session's end.
+   */
+  private expireBridgeCards(id: string, reason: string): void {
+    const offers = new Set(this.offerCards.values());
+    for (const record of this.opts.permissions.pending(id)) if (!offers.has(record.id)) this.opts.permissions.expire(record.id, reason);
+  }
+
+  /**
+   * The poll's check: a Claude Code process that is gone answers no offer, so its waits and cards close. One registry
+   * read that misses is not proof (the registry is read afresh, and a file mid-rewrite or a process table that
+   * lags reads as absent for a moment, while the transcript's cursor is already past the call, so the card would not
+   * come back): the process must be missing on two polls at least OFFER_GONE_MS apart, with none that saw it between.
+   */
+  private expireOffersOfGoneProcess(r: SessionRecord): void {
+    if (!this.hasOffers(r.id) || this.desktop?.liveProcess(r.sdkSessionId ?? r.id, 0)) { this.offerProcessMissing.delete(r.id); return; }
+    const first = this.offerProcessMissing.get(r.id);
+    if (first === undefined) { this.offerProcessMissing.set(r.id, this.now()); return; }
+    if (this.now() - first < OFFER_GONE_MS) return;
+    this.offerProcessMissing.delete(r.id);
+    this.closeOffers(r.id, "aborted");
+    this.clearPermissionAttention(r.id);
+    this.opts.onSessions();
+  }
+
+  /**
+   * The offer's grace has passed. The transcript is read to now first, so a result written meanwhile ends it here
+   * whatever the watch's pace; a call still open in a live session is the app's card waiting, and the phone gets the
+   * call's card by its title. The phone cannot pick for the person (the app takes the pick from its own window only):
+   * the card says the session waits, its answer is refused (decideOnce), and it closes when the call's result comes.
+   * A read that failed proves nothing: no card then (a card-less offer's result may sit in the unread part, and a push
+   * for it would be false). It is read once more after another grace; a tail that succeeds later sees the call again.
+   */
+  private offerGraceEnded(id: string, toolUseId: string): void {
+    const call = `${id}/${toolUseId}`;
+    const waiting = this.offerWaits.get(call);
+    const r = this.records.get(id);
+    if (!waiting || !r || this.shuttingDown) { this.offerWaits.delete(call); return; }
+    let read = true;
+    try { this.tailBridge(r); } catch (error) { read = false; (this.opts.log ?? console.error)(`[desktop tail] ${id}: ${String(error)}`); }
+    // A tail that returned its cursor without reading (no transcript source, or the restart seed still in progress)
+    // proves nothing either: the call's result may sit in the part it has not read.
+    if (read && this.desktop?.tailUnread(r.sdkSessionId ?? id)) read = false;
+    // callEnded took the wait away if the result was in what was read.
+    if (this.offerWaits.get(call) !== waiting) return;
+    if (this.callHasEnded(id, toolUseId) || this.offerCards.has(call)) { this.offerWaits.delete(call); return; }
+    if (!read) {
+      // Read once more after another grace; if that fails too, the wait rests until a tail succeeds (tailBridge) and
+      // is then asked afresh. A call the log never shows again would otherwise be lost.
+      if (waiting.retried) waiting.timer = null;
+      else { waiting.retried = true; waiting.timer = this.offerTimer(id, toolUseId); }
+      return;
+    }
+    this.offerWaits.delete(call);
+    // A call of a CLI that is gone waits for nobody: an offer left open by a crash is not news.
+    if (!this.desktop?.liveProcess(r.sdkSessionId ?? id)) return;
+    const summary = summarize(START_SESSION_TOOL, waiting.input, r.cwd);
+    let opened: ReturnType<PermissionQueue["request"]>;
+    try { opened = this.opts.permissions.request({ session: id, tool: START_SESSION_TOOL, title: "", summary, input: waiting.input }); }
+    catch (error) { (this.opts.log ?? console.error)(`[session offer] ${id}: ${String(error)}`); return; }
+    const { record, decision } = opened;
+    this.offerCards.set(call, record.id);
+    this.append(id, { kind: "permission", id: record.id, tool: record.tool, title: "", summary, input: permissionDetail(record.tool, waiting.input, r.cwd), canAlways: false, requestKind: "tool" });
+    this.setState(r, "waiting");
+    this.opts.onSessions();
+    // Never rejects: it runs after the card closes, which may be the very step that removed this record (a launch child
+    // merged into its create's row, a fold), and nothing awaits it. Its record gone, there is no log to write the end to.
+    void decision.then(answer => {
+      if (this.offerCards.get(call) === record.id) this.offerCards.delete(call);
+      if (this.shuttingDown || this.records.get(id) !== r) return;
+      this.append(id, { kind: "permission_decided", id: record.id, decision: answer.decision, ...(answer.reason ? { reason: answer.reason } : {}) });
+      this.clearPermissionAttention(id);
+      this.opts.onSessions();
+    }).catch(error => (this.opts.log ?? console.error)(`[session offer] ${id}: ${String(error)}`));
   }
 
   /** Whether the call's result has been seen: in this run, or anywhere in the session's log (a request replayed after a restart). */
@@ -5723,6 +5946,9 @@ export class Sessions {
 
   private decideOnce(id: string, permId: string, decision: "allow" | "allow_always" | "deny", message: string | undefined, answers: Record<string, string> | undefined, key: string): boolean | Promise<boolean> {
     if (decision !== "allow" && decision !== "allow_always" && decision !== "deny") throw new Error("invalid decision");
+    // A session offer's card waits for the person's pick in the Claude app, which takes it from its own window only
+    // (offerGraceEnded): the phone's answer is refused, and the card stays until the call's result closes it.
+    if (this.opts.permissions.get(permId)?.state === "pending" && [...this.offerCards.values()].includes(permId)) throw new Error(OFFER_AT_COMPUTER);
     if (decision === "allow_always" && !this.permissionRules.get(permId)?.length) throw new Error("이 요청에는 안전한 세션 허용 규칙이 없습니다");
     const connection = this.bridges.get(id);
     const pending = connection && [...connection.permissions].find(([, value]) => value.id === permId);
@@ -6198,6 +6424,8 @@ export class Sessions {
     this.settingsJobs.close();
     for (const timer of this.adoptionTimers.values()) clearTimeout(timer);
     this.adoptionTimers.clear();
+    for (const { timer } of this.offerWaits.values()) if (timer) clearTimeout(timer);
+    this.offerWaits.clear();
     for (const timer of this.launchTimers.values()) clearTimeout(timer);
     this.launchTimers.clear();
     this.closeQueueWatch();

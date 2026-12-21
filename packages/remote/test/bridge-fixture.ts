@@ -27,7 +27,7 @@ export interface BridgeFixture {
 }
 
 /** A Mac session in bridge mode with a scripted Remote Control transport. */
-export function bridgeFixture(t: import("node:test").TestContext, opts: { streamBodyless?: () => boolean; registry?: () => Map<string, DesktopProcess>; query?: QueryFn; failSend?: boolean; watchTranscript?: SessionsOptions["watchTranscript"]; onEvent?: SessionsOptions["onEvent"]; stateResponse?: () => Promise<Response> } = {}): BridgeFixture {
+export function bridgeFixture(t: import("node:test").TestContext, opts: { streamBodyless?: () => boolean; registry?: () => Map<string, DesktopProcess>; query?: QueryFn; failSend?: boolean; watchTranscript?: SessionsOptions["watchTranscript"]; onEvent?: SessionsOptions["onEvent"]; stateResponse?: () => Promise<Response>; offerGraceMs?: number; onAlert?: SessionsOptions["onAlert"]; away?: SessionsOptions["away"] } = {}): BridgeFixture {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-redteam-"));
   const projects = path.join(root, "projects");
   fs.mkdirSync(path.join(projects, "project"), { recursive: true });
@@ -55,7 +55,7 @@ export function bridgeFixture(t: import("node:test").TestContext, opts: { stream
   const permissions = PermissionQueue.open(path.join(root, "permissions.json"));
   const sessions = new Sessions({ now: () => now, log() {}, dir: path.join(root, "host"), desktopProjects: projects, desktopRegistry: () => registry, desktopProcesses: () => "", bridgeClient: client, permissions,
     router: { status: async () => ({ ok: true, proxyEnv: {} }), figures: async () => { throw new Error("unused"); } },
-    queryFn: opts.query ?? (() => { throw new Error("must not spawn SDK"); }), ...(opts.watchTranscript ? { watchTranscript: opts.watchTranscript } : {}), onEvent: opts.onEvent ?? (() => {}), onSessions: () => { sessionsCalls++; } });
+    queryFn: opts.query ?? (() => { throw new Error("must not spawn SDK"); }), ...(opts.watchTranscript ? { watchTranscript: opts.watchTranscript } : {}), ...(opts.offerGraceMs !== undefined ? { offerGraceMs: opts.offerGraceMs } : {}), ...(opts.onAlert ? { onAlert: opts.onAlert } : {}), ...(opts.away ? { away: opts.away } : {}), onEvent: opts.onEvent ?? (() => {}), onSessions: () => { sessionsCalls++; } });
   t.after(async () => { sessions.shutdown(); await tick(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   let sequence = 0;
   return { root, file, registry, sessions, posts, permissions, history,
