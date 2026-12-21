@@ -326,3 +326,32 @@ export function bandPriority(state: {
   for (const band of ['judgeDown', 'hot', 'result', 'cold', 'swamp', 'kept'] as const) if (state[band]) return band
   return 'dashboard'
 }
+
+/** What a conversation swap is, in the words the classic SessionStart hook's `source` uses. */
+export type LoadSource = 'resume' | 'clear' | 'fork'
+
+/**
+ * What a `session.load` swap is, from its pinned input (SessionLoadInput): `{ id }` resumes, `{ messages }` with
+ * rows of the running conversation (each kept row carries a `handle`) branches, and `{ messages }` with no kept
+ * row starts afresh as a /clear does (a plan's "clear context" seeds the new chat with its plan, rows with no
+ * handle). Both together rewind, which stays the same conversation: null.
+ *
+ * `session.load` reaches a person's mod where Claude Code's sec-default sends `classic.SessionStart` past it
+ * (issue #211), so a conversation's start is told from this event as well.
+ */
+export function loadSource(e: { id?: string; messages?: readonly { handle?: string }[] }): LoadSource | null {
+  if (e.id) return e.messages ? null : 'resume'
+  return e.messages?.some(row => typeof row.handle === 'string' && row.handle !== '') ? 'fork' : 'clear'
+}
+
+/**
+ * What a conversation start does to the keep-warm figures, given the conversation they stand for (`owner`: null before
+ * a start has named one) and the one it enters (`entered`). The classic SessionStart hook and `session.load` both
+ * tell a swap, in an order the engine does not state, so each decides from the owner alone:
+ * - `drop`: the figures stand for another conversation, and a ping must not warm the new one on them;
+ * - `told`: the other event has already told this swap (the figures stand for `entered`), so the second leaves the
+ *   model figures the first set from its own, and the restored memo stands.
+ */
+export function chatStart(owner: string | null, entered: string, fromLoad: boolean): { drop: boolean; told: boolean } {
+  return { drop: owner !== null && owner !== entered, told: fromLoad && owner === entered }
+}

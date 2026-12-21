@@ -15,7 +15,7 @@ import { activeModeOf, chatgptProviders, claudeWindow, eagerNote, gptLimitsFrom,
 import type { QuotaWindow } from './modes'
 import type { Spawn, WorkerFix } from './worker'
 import { afterPing, cacheMemoryKey, CACHE_MEMORY_PREFIX, laterMemo, liveContextTokens, nextMemo, restoreFromResume, savedMemory, shouldPing, staleMemory, warmWillHold } from './cache'
-import { CLAUDE_PROVIDERS_MAX, HEAVY_PERCENT, bandPriority, claudeLimitsFrom, claudeProvidersFrom, claudeScopedFrom, coldAlert, contextWindow, countsPrecisely, modelCompactWindow, hotAlert, hottest, hotWindowMoved, keptAlert, costFromSummary, localMidnight, routerLimitItems, saveUntil as limitSaveUntil, swampAlert, swamped } from './session'
+import { CLAUDE_PROVIDERS_MAX, HEAVY_PERCENT, bandPriority, chatStart, loadSource, claudeLimitsFrom, claudeProvidersFrom, claudeScopedFrom, coldAlert, contextWindow, countsPrecisely, modelCompactWindow, hotAlert, hottest, hotWindowMoved, keptAlert, costFromSummary, localMidnight, routerLimitItems, saveUntil as limitSaveUntil, swampAlert, swamped } from './session'
 import type { ScopedLimit } from './session'
 import { QUICK_PROMPT, wrapForNewChat } from './handoff'
 import { APPROVAL_BODY_CAP, APPROVAL_FRESH_MARGIN_MS, APPROVAL_FRESH_MS, askId, decisionOf, heldReply, needsInput, usableAnswer } from './approval'
@@ -2733,6 +2733,13 @@ async function pollSettingsJobs($: EngineInterface): Promise<void> {
  */
 /** The context the store kept for this chat, until the live count is known again. */
 let rememberedContext: number | null = null
+/**
+ * The conversation whose keep-warm figures the atoms (cache, lastRealReplyAt, context, kept) and rememberedContext
+ * hold, once a start has named one (null before: a restarted process, which reads its own chat back). A start into
+ * another id drops them before the new chat's own are taken (conversationStarted), whichever of the classic
+ * SessionStart hook and `session.load` is heard first.
+ */
+let bookkeptFor: string | null = null
 
 /** Mirrors this chat's atoms into the store, dropping other chats' entries that can no longer be used. */
 async function saveWarm($: EngineInterface, model: string): Promise<void> {
@@ -3736,6 +3743,108 @@ async function renderFailure($: EngineInterface, e: RenderInput, error: unknown,
   ) as RenderElement
 }
 
+/**
+ * What a conversation's start resets, told by the classic SessionStart hook or by `session.load` (loadSource). Where
+ * Claude Code's sec-default is seated, `classic.*` goes past a person's mods and only `session.load` is heard (issue
+ * #211); without it both are, and the second run sets everything to the same values again (bindCount replaces the
+ * count it bound). Only the classic event carries the figures a resumed cache is restored from.
+ */
+type ConversationStart = {
+  source: string
+  session_id?: string
+  model?: string
+  seconds_since_last_response?: number
+  prompt_cache_likely_expired?: boolean
+}
+async function conversationStarted($: EngineInterface, e: ConversationStart, fromLoad = false): Promise<void> {
+  try {
+    // A /clear the host asked for in place: the session's new id is what the host must follow.
+    if (e.source === 'clear') clearedTo = e.session_id ?? null
+    if (['clear', 'resume', 'fork'].includes(e.source)) {
+      generation++
+      retireQueue()
+      await bindCount($, e.session_id, e.source === 'clear')
+      await update($, compactedWords, () => [])
+      await update($, heardPrompts, () => [])
+      // The phone's live line: each hook files its work under the id `$.session.id()` answers as it fires; the id
+      // this event names is only the fallback for a hook whose read failed (after a /clear or resume it can be the old one).
+      try { if (typeof e.session_id === 'string') activityOf($).conversation(generation, e.session_id) } catch (error) { await report($, 'session activity', error) }
+      judgeSequence++
+      // A count that started in the old chat must not land in this one.
+      contextRun += 1
+      fullMark = null
+      await update($, contextFull, () => null)
+      // A resumed or forked chat is another chat: the asked level of the one before it stays in that chat's own key,
+      // and loadSettings restores this chat's own from its session id (the starting pick is the shared, bounded one).
+      // The restored level only covers a turn cut off by the reload: the next prompt is judged and clears it.
+      const switched = e.source !== 'clear'
+      const newId = e.session_id || await $.session.id()
+      const chatId = switched ? newId : undefined
+      // Whose bookkeeping stands: another chat's keep-warm figures are not this one's, or a ping would warm the
+      // resumed chat on the old chat's cache. A start that names the id they already stand for (the second of the
+      // two events) leaves them, so what the classic hook restored for this id is not lost to the load's run.
+      const owner = bookkeptFor
+      bookkeptFor = newId
+      const { drop, told: sameId } = chatStart(owner, newId, fromLoad)
+      const told = sameId && switched
+      if (switched && drop) {
+        await update($, cache, () => null)
+        await update($, context, () => null)
+        await update($, lastRealReplyAt, () => null)
+        rememberedContext = null
+        if (await read($, kept)) await update($, kept, () => null)
+      }
+      if (switched && (await read($, pick))?.asked) await update($, pick, () => null)
+      await loadSettings($, chatId)
+      if (chatId && !(await read($, pick))?.asked) {
+        const own = effortOf(object(await $.store.get(ASKED_PREFIX + chatId)).level)
+        if (own) await update($, pick, p => ({ why: '', by: 'jev' as const, at: 0, ...p, effort: own, asked: own }))
+      }
+      await update($, busy, () => false)
+      await update($, appEffort, () => null)
+      await update($, heldPick, () => null)
+      await update($, deciding, () => false)
+      if (e.source === 'clear') {
+        // A fresh conversation starts without the level asked for in the old one.
+        const askedPick = await read($, pick)
+        if (askedPick?.asked) { const { asked: _released, ...rest } = askedPick; await update($, pick, () => rest); await rememberAsked($, undefined) }
+        await update($, cache, () => null)
+        await update($, context, () => null)
+        await update($, lastRealReplyAt, () => null)
+        await forgetWarm($)
+        if (await read($, kept)) await update($, kept, () => null)
+      }
+      // A load that comes after the classic hook for the same id leaves the model figures the hook set from its own.
+      if (e.model && !told) await update($, modelIs, () => e.model!)
+      // A /clear starts an empty chat on the model the app names for it, which need not be the one its requests
+      // then run on (an alias, a model the router links on): painting the band paused from that name dimmed a new
+      // session until its first message. So a /clear reads the session's own model, the source a prompt reads,
+      // instead of the name (picking native Opus and clearing in place un-dims the band at once); a resumed or
+      // forked chat has its own history, so the name it carries decides.
+      if (e.source !== 'clear') { if (!told) await update($, paused, () => e.model ? !isCacheSafeModel(e.model) : false) }
+      else {
+        let sessionModel: string | null = null
+        try { sessionModel = await $.session.model() } catch (error) { await report($, 'SessionStart model', error) }
+        if (sessionModel) await update($, paused, () => !isCacheSafeModel(sessionModel!))
+      }
+    }
+    if (!fromLoad && ['resume', 'fork'].includes(e.source)) {
+      const now = await $.clock.now()
+      const current = await read($, cache)
+      const offered = restoreFromResume(e.seconds_since_last_response, e.prompt_cache_likely_expired, current?.ttlMs ?? 3600000, now)
+      // A memo a ping refreshed can outlive the figure a resume counts from (laterMemo).
+      const memo = laterMemo(current, offered, now)
+      if (memo !== current) {
+        await update($, cache, () => memo)
+        await update($, lastRealReplyAt, () => memo?.lastReplyAt ?? null)
+      }
+      if (memo && memo.expiresAt > now) await saveWarm($, e.model ?? await $.session.model())
+      else await forgetWarm($)
+    }
+    startTimers($)
+  } catch (error) { await report($, fromLoad ? 'session.load start' : 'classic.SessionStart', error) }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const result = await next(e)
@@ -3804,14 +3913,37 @@ export const register: Register = on => {
     // Does nothing: Claude Code attaches the person's queued message to this result.
     return { result: 'ok', content: [{ type: 'text', text: 'ok' }] } as ToolCallResult
   })
-  // A rewind can keep the same session id while dropping recent instructions.
+  // A rewind can keep the same session id while dropping recent instructions. A clear, resume or branch starts
+  // another conversation: told here as well as at classic SessionStart, which sec-default sends past this mod where
+  // it is seated (issue #211). /clear, /resume and /branch in the session raise this event; `claude --resume` at
+  // launch does not, and its session.start begins afresh anyway.
   on('session.load', async ($, e, next) => {
-    const result = await next(e)
+    // The conversation the keep-warm figures stand for, if no start has named one yet: the one being left.
+    if (bookkeptFor === null) { try { bookkeptFor = await $.session.id() } catch (error) { await report($, 'session.load id', error) } }
+    let result: Awaited<ReturnType<typeof next>>
+    try { result = await next(e) } catch (error) {
+      // A hook may refuse the load's note after the swap took effect (engine types: session.load): the conversation
+      // still changed, so the old one's figures must not stay on the new one before the refusal goes on.
+      const source = loadSource(e)
+      let now: string | null = null
+      try { now = await $.session.id() } catch { /* the refusal stands either way */ }
+      if (source && now && now !== bookkeptFor) {
+        try { await conversationStarted($, { source, session_id: now }, true) } catch (inner) { await report($, 'session.load refused', inner) }
+      }
+      throw error
+    }
     if (result.id) {
-      retireQueue()
-      await bindCount($, result.id)
-      await update($, compactedWords, () => [])
-      await update($, heardPrompts, () => [])
+      const source = loadSource(e)
+      if (source) {
+        let model: string | undefined
+        try { model = await $.session.model() } catch (error) { await report($, 'session.load model', error) }
+        await conversationStarted($, { source, session_id: result.id, ...(model ? { model } : {}) }, true)
+      } else {
+        retireQueue()
+        await bindCount($, result.id)
+        await update($, compactedWords, () => [])
+        await update($, heardPrompts, () => [])
+      }
     }
     return result
   })
@@ -3837,76 +3969,7 @@ export const register: Register = on => {
     return next(e)
   })
   on('classic.SessionStart', async ($, e, next) => {
-    try {
-      // A /clear the host asked for in place: the session's new id is what the host must follow.
-      if (e.source === 'clear') clearedTo = e.session_id
-      if (['clear', 'resume', 'fork'].includes(e.source)) {
-        generation++
-        retireQueue()
-        await bindCount($, e.session_id, e.source === 'clear')
-        await update($, compactedWords, () => [])
-        await update($, heardPrompts, () => [])
-        // The phone's live line: each hook files its work under the id `$.session.id()` answers as it fires; the id
-        // this event names is only the fallback for a hook whose read failed (after a /clear or resume it can be the old one).
-        try { if (typeof e.session_id === 'string') activityOf($).conversation(generation, e.session_id) } catch (error) { await report($, 'session activity', error) }
-        judgeSequence++
-        // A count that started in the old chat must not land in this one.
-        contextRun += 1
-        fullMark = null
-        await update($, contextFull, () => null)
-        // A resumed or forked chat is another chat: the asked level of the one before it stays in that chat's own key,
-        // and loadSettings restores this chat's own from its session id (the starting pick is the shared, bounded one).
-        // The restored level only covers a turn cut off by the reload: the next prompt is judged and clears it.
-        const switched = e.source !== 'clear'
-        const chatId = switched ? e.session_id || await $.session.id() : undefined
-        if (switched && (await read($, pick))?.asked) await update($, pick, () => null)
-        await loadSettings($, chatId)
-        if (chatId && !(await read($, pick))?.asked) {
-          const own = effortOf(object(await $.store.get(ASKED_PREFIX + chatId)).level)
-          if (own) await update($, pick, p => ({ why: '', by: 'jev' as const, at: 0, ...p, effort: own, asked: own }))
-        }
-        await update($, busy, () => false)
-        await update($, appEffort, () => null)
-        await update($, heldPick, () => null)
-        await update($, deciding, () => false)
-        if (e.source === 'clear') {
-          // A fresh conversation starts without the level asked for in the old one.
-          const askedPick = await read($, pick)
-          if (askedPick?.asked) { const { asked: _released, ...rest } = askedPick; await update($, pick, () => rest); await rememberAsked($, undefined) }
-          await update($, cache, () => null)
-          await update($, context, () => null)
-          await update($, lastRealReplyAt, () => null)
-          await forgetWarm($)
-          if (await read($, kept)) await update($, kept, () => null)
-        }
-        if (e.model) await update($, modelIs, () => e.model!)
-        // A /clear starts an empty chat on the model the app names for it, which need not be the one its requests
-        // then run on (an alias, a model the router links on): painting the band paused from that name dimmed a new
-        // session until its first message. So a /clear reads the session's own model, the source a prompt reads,
-        // instead of the name (picking native Opus and clearing in place un-dims the band at once); a resumed or
-        // forked chat has its own history, so the name it carries decides.
-        if (e.source !== 'clear') await update($, paused, () => e.model ? !isCacheSafeModel(e.model) : false)
-        else {
-          let sessionModel: string | null = null
-          try { sessionModel = await $.session.model() } catch (error) { await report($, 'SessionStart model', error) }
-          if (sessionModel) await update($, paused, () => !isCacheSafeModel(sessionModel!))
-        }
-      }
-      if (['resume', 'fork'].includes(e.source)) {
-        const now = await $.clock.now()
-        const current = await read($, cache)
-        const offered = restoreFromResume(e.seconds_since_last_response, e.prompt_cache_likely_expired, current?.ttlMs ?? 3600000, now)
-        // A memo a ping refreshed can outlive the figure a resume counts from (laterMemo).
-        const memo = laterMemo(current, offered, now)
-        if (memo !== current) {
-          await update($, cache, () => memo)
-          await update($, lastRealReplyAt, () => memo?.lastReplyAt ?? null)
-        }
-        if (memo && memo.expiresAt > now) await saveWarm($, e.model ?? await $.session.model())
-        else await forgetWarm($)
-      }
-      startTimers($)
-    } catch (error) { await report($, 'classic.SessionStart', error) }
+    await conversationStarted($, e)
     return next(e)
   })
   on('classic.Stop', async ($, e, next) => {
@@ -4008,18 +4071,24 @@ export const register: Register = on => {
     void work.catch(error => report($, 'agent instruction', error).catch(() => undefined))
     return next(e)
   })
-  on('session.append', async ($, e, next) => {
-    // A command a worker left running reports its end to that worker's conversation, never to main's
-    // prompt.submit: the panel kept one it had killed as running until main's turn ended (2026-10-31).
-    // A row the model wrote or a tool returned may quote a notice, so neither ends anything.
-    if (e.agentId && (e.message.type === 'user' || e.message.type === 'attachment') && e.door !== 'tool-result' && e.door !== 'tool-message') {
+  // A command a worker left running reports its end to that worker's conversation, never to main's
+  // prompt.submit: the panel kept one it had killed as running until main's turn ended (2026-10-31).
+  // A row the model wrote or a tool returned may quote a notice, so neither ends anything.
+  // Two hooks, split by door (issue #211) with the rows handled exactly as before: this one takes every door but the
+  // tool's own two, the next takes `tool-result`.
+  on('session.append', { door: ['prompt', 'command', 'response', 'delivery', 'attachment', 'hook-context', 'note', 'compaction', 'notice', 'queue'] }, async ($, e, next) => {
+    if (e.agentId && (e.message.type === 'user' || e.message.type === 'attachment')) {
       const text = e.message.content.map(block => block.type === 'text' ? block.text : '').join('\n')
       if (text.includes('<task-notification>')) {
         try { await endBackground($, text) } catch (error) { await report($, 'session.append tasks', error) }
       }
     }
-    // A tool's result row confirms how its call ended (and is the only sign of a call refused before it ran).
-    if (e.door === 'tool-result') { try { activityOf($).appended(e.message.content, e.agentId) } catch (error) { await report($, 'session.append activity', error) } }
+    return next(e)
+  })
+  // A tool's result row confirms how its call ended (and is the only sign of a call refused before it ran).
+  // Its own hook, so this door is matched on its own (issue #211).
+  on('session.append', { door: 'tool-result' }, async ($, e, next) => {
+    try { activityOf($).appended(e.message.content, e.agentId) } catch (error) { await report($, 'session.append activity', error) }
     return next(e)
   })
   // The desktop's own words for what the turn does, and its tool rows' end flags: read as drawn, the drawing passed on unchanged.

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { hottest, limitLabel, saveUntil, swamped, contextWindow, modelCompactWindow, coldAlert, hotAlert, hotWindowMoved, swampAlert, keptAlert, bandPriority, claudeLimitsFrom, CLAUDE_USAGE_STALE_MS } from '../../packages/mod/hooks/session.ts'
+import { hottest, chatStart, loadSource, limitLabel, saveUntil, swamped, contextWindow, modelCompactWindow, coldAlert, hotAlert, hotWindowMoved, swampAlert, keptAlert, bandPriority, claudeLimitsFrom, CLAUDE_USAGE_STALE_MS } from '../../packages/mod/hooks/session.ts'
 const now = Date.parse('2026-10-10T00:00:00Z')
 const hot = { kind: 'five_hour', percent: 80, resetsAt: '2026-10-10T05:00:00Z' }
 
@@ -157,4 +157,31 @@ test('hotWindowMoved: only another window or a reset an hour later forgets a put
   assert.equal(hotWindowMoved(weekly, { kind: 'seven_day', percent: 81 }), false)
   assert.equal(hotWindowMoved(weekly, { ...weekly, resetsAt: '2026-10-23T06:20:00.000Z' }), true)
   assert.equal(hotWindowMoved(weekly, { kind: 'five_hour', percent: 90, resetsAt: '2026-10-15T01:00:00.000Z' }), true)
+})
+
+// Issue #211: where sec-default sends classic SessionStart past the mod, a session.load's pinned input tells the swap.
+test('a session.load reads as the SessionStart source it stands for; a rewind as none', () => {
+  const kept = { role: 'user' as const, text: 'earlier', toolUses: [], handle: 'h1' }
+  assert.equal(loadSource({ id: 'saved' }), 'resume')
+  assert.equal(loadSource({ messages: [] }), 'clear')
+  assert.equal(loadSource({}), 'clear')
+  assert.equal(loadSource({ messages: [kept, { role: 'assistant', text: 'reply', toolUses: [], handle: 'h2' }] }), 'fork')
+  // A plan's "clear context" seeds the new chat with rows of its own text, none kept from the old one.
+  assert.equal(loadSource({ messages: [{ role: 'user', text: 'Implement the plan.', toolUses: [] }] }), 'clear')
+  assert.equal(loadSource({ messages: [kept, { role: 'user', text: 'Plan B.', toolUses: [] }] }), 'fork')
+  assert.equal(loadSource({ id: 'running', messages: [kept] }), null)
+  assert.equal(loadSource({ id: 'running', messages: [] }), null)
+})
+
+// Issue #211: both the classic SessionStart hook and session.load tell a swap, in either order.
+test('a start into another conversation drops the keep-warm figures once; the second event for the same id leaves them', () => {
+  // Nothing named yet (a restarted process reading its own chat back): nothing to drop.
+  assert.deepEqual(chatStart(null, 'new', false), { drop: false, told: false })
+  assert.deepEqual(chatStart(null, 'new', true), { drop: false, told: false })
+  // The figures stand for the old chat: whichever event comes first drops them.
+  assert.deepEqual(chatStart('old', 'new', false), { drop: true, told: false })
+  assert.deepEqual(chatStart('old', 'new', true), { drop: true, told: false })
+  // The first event has bound them to the new id: the load that comes second drops nothing and is told; the classic one drops nothing.
+  assert.deepEqual(chatStart('new', 'new', true), { drop: false, told: true })
+  assert.deepEqual(chatStart('new', 'new', false), { drop: false, told: false })
 })

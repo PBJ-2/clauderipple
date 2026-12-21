@@ -3598,6 +3598,36 @@ test('clear reloads router settings and resume restores cache age', async ($, on
   expect(b.logs).toEqual([])
 })
 
+// Issue #211: a conversation swap reaches the mod as `session.load` where the classic SessionStart goes past it, and
+// as both where it does not, in an order the engine does not state. The old chat's keep-warm figures must not outlive
+// the swap into another chat (chatStart decides it from the id they stand for; the test kit has no bottom for
+// `session.load`, so the load's own wiring is read in the hook and the rule is tested in test/mod/session.test.ts).
+const resumeStart = (id: string, seconds: number) => ({ source: 'resume' as const, session_id: id, seconds_since_last_response: seconds, prompt_cache_likely_expired: false, model: 'claude-opus-5-5' })
+const debugText = async ($: Engine) => (await $.command.run({ command: 'ripple', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 140 }, args: 'debug' })).text
+test('a resume into another chat takes its own figures, not a later memo the old chat left', async ($, on) => {
+  boundaries(on, { keepWarm: true })
+  http(on)
+  judgeStub(on)
+  await start($)
+  // The old chat is warm (last reply 30 s ago), so its memo outlasts the one the resumed chat's 10 minutes give.
+  await $.classic.SessionStart(resumeStart('old-chat', 30))
+  expect(await debugText($)).toContain('"lastReplyAt": 970000')
+  await $.classic.SessionStart(resumeStart('new-chat', 600))
+  const out = await debugText($)
+  expect(out).toContain('"lastReplyAt": 400000')
+  expect(out).not.toContain('"lastReplyAt": 970000')
+})
+
+test('a resume of the chat the memo already stands for keeps a memo a ping refreshed', async ($, on) => {
+  boundaries(on, { keepWarm: true })
+  http(on)
+  judgeStub(on)
+  await start($)
+  await $.classic.SessionStart(resumeStart('same-chat', 30))
+  await $.classic.SessionStart(resumeStart('same-chat', 600))
+  expect(await debugText($)).toContain('"lastReplyAt": 970000')
+})
+
 test('Save caps a high judge pick until the reported limit resets', async ($, on) => {
   const b = boundaries(on, {}, { limits: [{ kind: 'five_hour', percentUsed: 86, resetsAt: new Date(NOW + 60000).toISOString() }] })
   http(on)
