@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.12.89 — 2026-12-21
+
+### Added
+
+- **The compaction setting shows the models it does not reach.** A model with its own
+  compaction value in Claude Code's settings ignores the dashboard's value. The Mods page now names
+  those models and has a button that removes their own values. A value that changed after the page
+  showed it is left alone.
+
+### Fixed
+
+- **The phone gets a card only for a real new-session offer.** When the Claude app settled a
+  session offer by itself (for example, with "Always do it here"), the phone still got an approval
+  notification for it. Now the phone waits a moment. An offer the app shows as a card reaches the
+  phone as a card, titled by the session's title. One the app settles at once sends nothing. The
+  choice itself is made in the Claude app on the computer.
+- **`/clear`, `/resume` and `/branch` reset the mod when Claude Code's sec-default mod is on**
+  (#211). That mod skips the mod's SessionStart hook, so a clear sent from the phone waited 20 s
+  and failed, and the previous chat's keep-warm figures carried over. The mod now also hears the
+  switch when the session loads.
+
 ## 0.12.88 — 2026-12-19
 
 ### Fixed
