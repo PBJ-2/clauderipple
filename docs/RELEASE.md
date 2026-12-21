@@ -15,8 +15,8 @@
 사용자에게 Node 24가 필요하지만, 설치 스크립트가 없으면 대신 깔아 줍니다.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/main/scripts/install.sh | sh   # macOS
-irm https://raw.githubusercontent.com/PBJ-2/clauderipple/main/scripts/install.ps1 | iex        # Windows
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.88/scripts/install.sh | sh   # macOS
+irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.88/scripts/install.ps1 | iex        # Windows
 ```
 
 `scripts/install.sh`와 `scripts/install.ps1`은 GitHub raw로 그대로 제공되므로 별도 호스팅이 없습니다.
@@ -41,6 +41,16 @@ Node를 우리가 내려받은 경우에는 npm이 만든 `env node` 셔뱅 링�
    ```
 
    `packages/router/src/version.ts`의 `VERSION` 상수도 같이 고칩니다.
+
+   README 6개 언어판의 설치 명령도 새 버전의 태그를 가리키게 합니다. 설치 명령은 내려받은 스크립트를 바로
+   실행하므로 `main`이 아니라 태그를 적습니다. 그래야 읽는 사람이 실행될 스크립트를 그대로 볼 수 있습니다.
+   `main`을 적었다가 목록 저장소에서 PR이 닫혔습니다(2026-12-20).
+
+   ```sh
+   node scripts/pin-install-links.mjs <같은 버전>
+   ```
+
+   이 커밋에 태그를 붙여 push해야 링크가 열립니다. 태그 없이 main만 push할 때는 이전 태그를 그대로 둡니다.
 
 2. 검사를 돌립니다.
 

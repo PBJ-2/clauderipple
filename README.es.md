@@ -492,19 +492,19 @@ Las ideas y los votos son bienvenidos en las [issues](https://github.com/PBJ-2/c
 **macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.88/scripts/install.sh | sh
 ```
 
 **Windows** (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/PBJ-2/clauderipple/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.88/scripts/install.ps1 | iex
 ```
 
 **Linux** (una sesión de escritorio con systemd)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.88/scripts/install.sh | sh
 ```
 
 El router se ejecuta como servicio de systemd por usuario: `systemctl --user status clauderipple`,
