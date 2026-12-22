@@ -371,7 +371,7 @@ const en: Record<Key, string> = {
   "state.idle": "Done",
   "state.stopped": "Paused",
   "state.error": "Error",
-  "time.now": "just now",
+  "time.now": "now",
   "time.min": "{n}m ago",
   "time.hour": "{n}h ago",
   "time.day": "{n}d ago",
