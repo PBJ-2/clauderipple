@@ -274,19 +274,19 @@ Claude 应用会话联动
 **macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.88/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.90/scripts/install.sh | sh
 ```
 
 **Windows**（PowerShell）
 
 ```powershell
-irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.88/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.90/scripts/install.ps1 | iex
 ```
 
 **Linux**（带 systemd 的桌面会话）
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.88/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.90/scripts/install.sh | sh
 ```
 
 路由服务以用户级 systemd 服务的形式运行：用 `systemctl --user status clauderipple` 查看状态，用 `journalctl --user -u clauderipple` 查看它的输出。选择器模式会在 Chromium 读取的 NSS 数据库（`~/.pki/nssdb`，仅限你的用户，无需 sudo）中信任本地 CA，这需要用到 `certutil`：在运行 `clauderipple picker on` 之前，先执行 `sudo apt install libnss3-tools`（Fedora：`sudo dnf install nss-tools`）。

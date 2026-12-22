@@ -392,19 +392,19 @@ Claude 데스크톱 앱에 일을 맡기고, 노트북을 덮고, 소파에서 �
 **macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.88/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.90/scripts/install.sh | sh
 ```
 
 **Windows** (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.88/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.90/scripts/install.ps1 | iex
 ```
 
 **Linux** (systemd가 있는 데스크톱 세션)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.88/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.90/scripts/install.sh | sh
 ```
 
 라우터는 사용자 단위 systemd 서비스로 돕니다. 상태는 `systemctl --user status clauderipple`, 출력은

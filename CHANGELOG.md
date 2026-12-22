@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.12.90 — 2026-12-23
+
+The computer's side of Ripple Remote 1.0.24, coming to the App Store and Google Play, whose first
+screen is now a board: what needs you, what is running and with how many workers, and what has
+finished. Older versions of the phone app keep working as before.
+
+### Added
+
+- **The phone's session list says what each session waits for and how its turn ended.** An open
+  approval comes with the exact command, a finished turn with its closing question and reply buttons
+  or the first words of the answer, and a failed one with the reason. The phone can approve, deny or
+  reply without opening the conversation. Approve is offered there only when the whole command is on
+  the screen. None of this is logged or put into a notification.
+- **The phone's model list names MiniMax and Antigravity** instead of showing their bare ids.
+
+### Changed
+
+- **Worker descriptions are about a third shorter.** Every session reads the list of generated
+  workers with its first request and after each compaction. With 28 workers it went from 6,922 to
+  4,856 characters, and it still says how to call each one.
+- **Notifications name iOS tools and account connectors the way a person would.** They no longer
+  show an internal id or a product name split at every capital letter.
+
+### Fixed
+
+- **The permission mode on the phone follows whichever side changed it last.** A mode set from the
+  phone used to hide every later change made on the computer.
+- **A session that goes on from the phone keeps the mode it had in the Claude app.** It used to
+  resume in the last mode set from the phone, so a session shown in plan mode could go on with edits
+  accepted.
+- **A reply from the phone's list no longer counts as looking at that session.** The end of such a
+  session sent no notification for three minutes.
+- **A second, different answer to an approval says that the request was already handled.** With two
+  phones, a Deny could be reported as done although the command had just been allowed.
+- **"Mark as read" on a session in the list is kept.**
+- **Previews and notifications keep file names and commands as they are written.** `src/my_file.ts`
+  no longer turns into `src/myfile.ts`.
+
 ## 0.12.89 — 2026-12-21
 
 ### Added
