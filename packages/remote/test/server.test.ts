@@ -16,6 +16,7 @@ import { MessageReceipts, OutcomeUnknownError } from "../src/receipts.ts";
 import { ATTACHMENT_CAP, CHUNK_MESSAGE_MAX, FRAME_CAP, PING_MS, SLOW_PING_MS, SLOW_STALE_MS, STALE_MS } from "../src/protocol.ts";
 import type { BlobChunk, BrowseResult, ClientMsg, HostInfo, HostMsg, SessionEvent } from "../src/protocol.ts";
 import { FrameAssembler } from "../src/chunks.ts";
+import { clientFeatures, clientSessions } from "../src/client-compat.ts";
 import { HostServer } from "../src/server.ts";
 import type { Peer as ServerPeer, ServerOptions } from "../src/server.ts";
 import { SLOW_VISIBLE_MS, VISIBLE_MS } from "../src/push.ts";
@@ -1205,8 +1206,9 @@ test("hello denies and closes a wrong token, and returns ready with sessions for
   // `diffScope`: the diff pane may ask for uncommitted work or the branch, not only the host's order.
   // `slowHeartbeat`: the phone may drop its end-to-end checks and presence to SLOW_PING_MS.
   // `markDoneV1`: the phone may send `t: "done"`; `sideChatV1`: `op: "side_chat"`.
-  assert.deepEqual(ready.host, { name: "test-host", version: "test-version", routerOk: true, queue: true, capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, markDoneV1: true, sideChatV1: true } });
-  assert.deepEqual(ready.sessions, f.sessions.list());
+  assert.deepEqual(ready.host, { name: "test-host", version: "test-version", routerOk: true, queue: true, capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, markDoneV1: true, sideChatV1: true, boardV1: true } });
+  // `boardV1`: the host sends a first-screen `board`, to a client that asked for it only.
+  assert.deepEqual(ready.sessions, clientSessions(f.sessions.list(), clientFeatures([])));
   assert.equal(ready.sessions[0]?.id, id);
   // A done for a session the host does not have is said back to the phone, not dropped.
   right.send({ t: "done", session: "no-such-session" });
@@ -1342,6 +1344,53 @@ test("seen requires fresh visible presence and an attached session, including re
   reconnected.send({ t: "seen", session: id });
   await reconnected.barrier();
   assert.equal(reason(), undefined);
+});
+
+test("an explicit seen marks a listed session read without opening it, for a boardV1 client only, and answers nothing", async t => {
+  const f = await fixture(t);
+  const id = await f.create();
+  const marked = () => f.sessions.list().find(s => s.id === id)?.attention?.reason;
+  const old = await f.auth();
+  old.send({ t: "seen", session: id, explicit: true });
+  await old.barrier();
+  assert.equal(marked(), "finished", "a client that did not announce boardV1 keeps the ordinary rule");
+  const peer = await f.connect();
+  peer.send({ t: "hello", token, clientId: "board-client", features: ["boardV1"] });
+  const ready = (await peer.take("ready")).msg;
+  assert.equal(ready.host.capabilities?.boardV1, true);
+  assert.deepEqual(ready.sessions[0]?.board, { answer: "pong" });
+  peer.send({ t: "seen", session: id });
+  peer.send({ t: "seen", session: "no-such-session", explicit: true });
+  await peer.barrier();
+  assert.equal(marked(), "finished", "without `explicit` the ordinary rule stands for it too");
+  peer.send({ t: "seen", session: id, explicit: true });
+  const list = (await peer.take("sessions", m => m.sessions.some(s => s.id === id && !s.attention))).msg;
+  assert.ok(!("board" in list.sessions[0]!), "every device's row loses its board with it");
+  const older = (await old.take("sessions", m => m.sessions.some(s => s.id === id && !s.attention))).msg;
+  assert.ok(!("board" in older.sessions[0]!));
+  assert.ok(![...old.received].some(frame => JSON.stringify(frame.msg).includes('"board"')), "an old client never got the field");
+  assert.equal(f.server.sessionSeenRecently(id), false, "marking read from the list is not looking at the session");
+});
+
+test("an explicit seen leaves an open request waiting", async t => {
+  const f = bridgeFixture(t);
+  f.sessions.log(bridgeId);
+  await tick(); await tick();
+  f.emit({ type: "control_request", request_id: "r1", request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "t1", input: { command: "true" } } });
+  await tick(); await tick();
+  const server = new HostServer({ listen: "127.0.0.1", port: 0, token, webDir, sessions: f.sessions, router, hostName: "test", version: "test", recentCli: async () => [] });
+  t.after(() => server.close());
+  const peer = new MemoryPeer();
+  server.connected(peer);
+  peer.receive({ t: "hello", token, clientId: "board-client", features: ["boardV1"] });
+  await peer.take("ready");
+  const before = f.sessions.list().find(s => s.id === bridgeId)!;
+  peer.receive({ t: "seen", session: bridgeId, explicit: true });
+  await tick();
+  const row = f.sessions.list().find(s => s.id === bridgeId)!;
+  assert.deepEqual([row.state, row.pending, row.attention, row.board], [before.state, 1, before.attention, before.board]);
+  assert.deepEqual([row.attention?.reason, row.board?.approval?.detail], ["permission", "true"]);
+  assert.equal(f.posts.length, 0);
 });
 
 test("a session read on a visible phone loses the app's unread dot in the next list, and a background seen cannot clear it", async t => {

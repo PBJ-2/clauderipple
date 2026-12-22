@@ -120,6 +120,9 @@ function prefix(text: string, length: number): string {
 /** The most characters of one streamed block a carried event holds. */
 const LIVE_CARRY_CHARS = 8_000;
 
+/** The most messages `turnEnd` reads back through. */
+const TURN_END_READS = 64;
+
 export class EventLog {
   readonly epoch: string;
   private dir: string;
@@ -626,6 +629,35 @@ export class EventLog {
       if (text.trim()) return text;
     }
     return "";
+  }
+
+  /**
+   * How the newest turn ended: its last `tool` call's input, its last words when it made no such call, and the error of
+   * the result that closed it. Unlike `lastAssistantText` this looks back over that result, never into the turn before.
+   * Reads at most TURN_END_READS messages: a long turn whose end says nothing is not read back to its start.
+   */
+  turnEnd(tool: string): { call?: Text; text: string; error: string } {
+    this.assertOpen();
+    let text = "", error = "", closed = false;
+    for (let i = this.entries.length - 1, reads = 0; i >= 0 && reads < TURN_END_READS; i--) {
+      const entry = this.entries[i]!;
+      if (entry.kind === "turn" || entry.kind === "user") break;
+      if (entry.kind === "result") {
+        if (closed || text) break;
+        closed = true;
+        const event = this.read(entry);
+        if (event.kind === "result" && !event.ok) error = event.error ?? "";
+        continue;
+      }
+      if (entry.kind !== "assistant" || this.restatements.has(entry.seq)) continue;
+      reads++;
+      const event = this.read(entry);
+      if (event.kind !== "assistant") continue;
+      const call = event.tools.findLast(one => one.name === tool && one.input !== undefined);
+      if (call) return { call: call.input!, text, error };
+      if (!text) { const said = typeof event.text === "string" ? event.text : event.text.preview; if (said.trim()) text = said; }
+    }
+    return { text, error };
   }
 
   /**

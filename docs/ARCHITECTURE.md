@@ -6797,3 +6797,26 @@ Bypass needs the record launched with it (`bypassAllowed`): an app session that 
 change. Desktop-first creation needs no such step: the mod's `start_session` already carries `permission_mode`, reads the
 child's actual one back (`childSettings`), and `applyLaunchSettings` records it and says when it differs.
 Tests: `test/sessions.test.ts` "handoff of a bypass session…" and the `handed-off session` mode cases.
+
+### 11c. What the phone's first screen needs: `boardV1` (2026-12-23)
+
+The phone opens on a board that says what each session waits for without opening it. A client announces the feature
+`boardV1`; the host says `capabilities.boardV1: true`. Shapes: `packages/remote/src/protocol.ts` (`SessionBoard`), shaping:
+`src/board.ts`, joined to each listed row in `Sessions.list()`. A client that did not announce it is sent the list without the field
+(`client-compat.ts clientSessions`), in the files' view and the app-state view (`appStateV1`) alike.
+- *`SessionSummary.board`.* Present only while a row waits for the person or has an unread end. While it waits: `approval`, the oldest
+  open request that `decide` would take from the phone, with `more` for the others. `whole: true` promises that `detail` is everything the person approves
+  (Bash, WebFetch, WebSearch and Read with no unlisted field, at most 600 characters and 12 lines, no hidden or reordering
+  character); only then may a phone offer Approve outside the conversation. A session offer is a `question` (the
+  computer answers it). Otherwise: `wrap` (the latest turn's closing box), or `answer` (its first words, 240 characters), and `error`
+  for a failed turn. Several boards of one session are never sent: it is the state now, and goes when the person answers, sends,
+  marks read or done, or a new turn starts.
+- *Reading.* The list is made for every change, so nothing is read for it: an end is read once, when the turn ends or at the next poll
+  after the transcript (or the session's own log) grew, and only for an unread row. Its contents are never logged and never in a push
+  (`summaryOf`, which pushes read, has no board).
+- *`{ t: "seen", session, explicit: true }`.* "Mark as read" on a list row. From a `boardV1` client it is taken for any listed session, with no
+  attachment and no visible-presence check; the ordinary `seen` keeps both. It answers nothing: an open request stays.
+- *The mode shown.* `SessionSummary.permissionMode` of a Claude app session is whichever was said last (`Sessions.modeInForce`): the
+  change confirmed for the phone (`modeConfirmedAt`), the newest prompt line in the transcript by its own timestamp, the mod's
+  report. Before, a confirmed change hid every later one made on the computer. A line without a timestamp never overrides.
+Tests: `test/board.test.ts`, `test/mode-in-force.test.ts`, `test/server.test.ts` ("an explicit seen …").

@@ -394,6 +394,34 @@ export const APP_VIEW: unique symbol = Symbol("appStateV1 view");
 /** Host-only seq before a run of progress that an older timeline cannot display. */
 export const LEGACY_LAST_SEQ: unique symbol = Symbol("legacy last seq");
 
+/**
+ * What a phone's first screen says of a session without opening it (client feature `boardV1`). Only on sessions that
+ * wait for the person or have an end nobody has read; it goes once they answer, send, mark read or done, or a new turn starts.
+ */
+export interface SessionBoard {
+  /** The oldest open request `decide` takes from the phone (or a session offer, which only the computer can answer). */
+  approval?: {
+    /** What `decide` takes. */
+    id: string;
+    kind: "tool" | "question" | "plan";
+    tool: string;
+    /** The call's own description, or the question's text; one line, at most 200 characters. */
+    title?: string;
+    /** The exact command, URL, query or path (another tool's one-line summary); never shortened when `whole`. */
+    detail?: string;
+    /** `detail` is everything the person would approve: only then may the phone offer Approve without the conversation. */
+    whole: boolean;
+    /** Other open requests of this session. */
+    more: number;
+  };
+  /** The closing box (wrap_up) of the latest turn. */
+  wrap?: { recap: string; ask?: string; blocked?: boolean; replies: { label: string; message: string }[] };
+  /** No closing box: the last answer's first words, plain text, at most 240 characters. */
+  answer?: string;
+  /** Why the last turn failed, at most 200 characters. */
+  error?: string;
+}
+
 export interface SessionSummary {
   id: string;
   origin?: "host" | "desktop";
@@ -473,6 +501,9 @@ export interface SessionSummary {
   /** The session wants the person's eye; the phone's `seen` clears all but a permission request.
    * Absent on older hosts; null means nothing is waiting. */
   attention?: Attention | null;
+  /** What this session waits for, or how its unread turn ended (`boardV1`). Absent when it neither waits nor has an
+   * unread end, when nothing is known of either, on older hosts and for a client that did not announce `boardV1`. */
+  board?: SessionBoard;
   /** Claude app sessions, `appStateV1` clients only: where the title, list status (state, unread, attention), archive
    * flag, pin and group came from. `app`: the Claude app's own row, reported fresh by an app session's mod. `files`: the
    * app's files as the host read them, because no fresh row stands for this session (the app closed, no mod or an
@@ -716,7 +747,10 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
     /** The host takes `t: "done"` (Sessions.markDone). Absent on an older host: phones leave "mark done" out. */
     markDoneV1?: boolean;
     /** The host takes `op: "side_chat"`. Absent on an older host: phones leave side chat out. */
-    sideChatV1?: boolean };
+    sideChatV1?: boolean;
+    /** The host sends `SessionSummary.board` to a client that announces `boardV1`, and takes that client's `seen` with
+     * `explicit: true` for a session it is not attached to. Absent on an older host. */
+    boardV1?: boolean };
   /** the mod's mode, effort range and provider limits; absent on older hosts or when the router is down */
   ripple?: RippleStatus;
   /** the host's drift check of the engine's plugin API; absent on older hosts. Old apps ignore it. */
@@ -730,8 +764,9 @@ export interface HostInfo { name: string; version: string; routerOk: boolean; ro
  * Per-connection opt-in. Missing/non-array lists mean no features; unknown entries are ignored. `appStateV1` (the Claude
  * app's own directory as the mods report it): a client that announces it gets each Claude app session as the app's fresh
  * row says it, with `stateSource` and `stateObservedAt`; one that does not gets the file-based summaries it always had.
+ * `boardV1`: the client draws `SessionSummary.board` and may send an explicit `seen`.
  */
-export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1", "deliveryV1", "appStateV1", "liveThinkingV1"] as const;
+export const CLIENT_FEATURES = ["settingsResult", "scopedAlways", "sessionFiles", "chunkedFrames", "folderFiles", "slowHeartbeat", "handoffUnavailableNotice", "queueSending", "activityV1", "genericItemsV1", "deliveryV1", "appStateV1", "liveThinkingV1", "boardV1"] as const;
 export type ClientFeature = typeof CLIENT_FEATURES[number];
 
 export type ClientMsg =
@@ -745,8 +780,10 @@ export type ClientMsg =
   /** `text` empty: the session is made and waits, nothing goes to Claude. `hint` then names it (its title, and the branch of a work-space copy) while the
    * first message, photos and files, follows as an ordinary `send` once they are uploaded to the new session. An older host ignores `hint`. */
   | { t: "create"; clientMsgId: string; cwd: string; model: string; effort: Effort | null; text: string; hint?: string; permissionMode?: PermissionMode; isolation?: Isolation; baseBranch?: string }
-  /** The phone is looking at this session now; clears its attention (a permission request stays). */
-  | { t: "seen"; session: string }
+  /** The phone is looking at this session now; clears its attention (a permission request stays). Taken only
+   * while the session is attached and the app visible, unless `explicit`: the person marked a listed session read without
+   * opening it (`boardV1` clients). Neither answers anything. */
+  | { t: "seen"; session: string; explicit?: boolean }
   /** Archive/unarchive: a flag only, the session's transcripts and files stay. */
   | { t: "archive"; session: string; archived: boolean }
   /** "Mark unread": put the attention back, guessed from what the session is doing now. */

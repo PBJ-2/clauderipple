@@ -1638,26 +1638,32 @@ export class DesktopSessions {
 
   /** Private notification context from a bounded, read-only tail; never imports a session log. */
   pushContext(id: string): { text: string; error: string } {
+    const { text, error } = this.lastWords(id);
+    return { text, error };
+  }
+
+  /** The newest turn's last words and error, from the same window. `at`: when those words were written, by their line's own time. */
+  lastWords(id: string): { text: string; error: string; at?: number } {
     const source = this.sources.get(id);
     if (!source) return { text: "", error: "" };
     const fd = this.open(source.file);
     try {
-      let answer = "", error = "";
+      let answer = "", error = "", at = NaN;
       for (const line of windowLines(fd, fs.fstatSync(fd).size, true)) {
         const r = record(line);
         if (!r || r.isSidechain === true || r.isMeta === true) continue;
-        if (prompt(r)) { answer = ""; error = ""; }
+        if (prompt(r)) { answer = ""; error = ""; at = NaN; }
         if (r.type === "assistant") {
           const content = object(r.message)?.content;
           const value = Array.isArray(content) ? content.flatMap(b => {
             const block = object(b);
             return block?.type === "text" ? [str(block.text)] : [];
           }).join("\n") : "";
-          if (value.trim()) answer = value;
+          if (value.trim()) { answer = value; at = typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN; }
         }
         if (r.type === "result" && (r.subtype !== "success" || r.is_error === true)) error = str(r.result) || str(r.subtype);
       }
-      return { text: answer, error };
+      return { text: answer, error, ...(Number.isFinite(at) ? { at } : {}) };
     } finally { fs.closeSync(fd); }
   }
 

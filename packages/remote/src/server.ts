@@ -204,7 +204,7 @@ export class HostServer {
     const desktopProblem = opts.sessions.desktopProblem?.();
     const canWriteAuto = typeof opts.router.setEffortAuto === "function";
     this.hostInfo = { name: opts.hostName, version: opts.version, routerOk: true, queue: true,
-      capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, markDoneV1: true, sideChatV1: true, ...(canWriteAuto ? { effortAuto: true } : {}) },
+      capabilities: { sessionFiles: true, folderFiles: true, diffScope: true, slowHeartbeat: true, markDoneV1: true, sideChatV1: true, boardV1: true, ...(canWriteAuto ? { effortAuto: true } : {}) },
       ...(desktopProblem ? { desktopProblem } : {}) };
     this.http = http.createServer((req, res) => this.serve(req, res));
     this.wss = new WebSocketServer({ noServer: true, maxPayload: FRAME_CAP });
@@ -840,6 +840,11 @@ export class HostServer {
         return;
       }
       case "seen":
+        // "Mark as read" on a list row: the person's own act on a session they need not open, so it needs no attachment.
+        if (msg.explicit === true && c.features.has("boardV1")) {
+          if (s.list().some(session => session.id === msg.session)) s.markSeen(msg.session);
+          return;
+        }
         if (c.attached.has(msg.session) && c.visibleAt > 0 && this.now() - c.visibleAt < this.visibleMs(c) && s.has(msg.session)) s.markSeen(msg.session);
         return;
       case "archive":

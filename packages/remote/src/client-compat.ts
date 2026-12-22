@@ -74,7 +74,7 @@ export function clientEvent(event: SessionEvent, features: ReadonlySet<ClientFea
  * that is running now (`sending`), or a steer the engine holds for the turn's end (`modHeld`), is left out of its list:
  * it sees the queue as it was before such items were listed. One that announces `appStateV1` gets each Claude app
  * session's APP_VIEW (as the app's fresh row says it, with `stateSource` and `stateObservedAt`); one that does not gets
- * the file-based summary. In both lists a routine's automatic completion belongs to its run history, not the review queue.
+ * the file-based summary. `board` goes only to a client that announces `boardV1`. In both lists a routine's automatic completion belongs to its run history, not the review queue.
  */
 export function clientSessions(sessions: SessionSummary[], features: ReadonlySet<ClientFeature>): SessionSummary[] {
   // The view is the session's whole summary but for the status line the server adds after listing (server.ts listed).
@@ -89,6 +89,8 @@ export function clientSessions(sessions: SessionSummary[], features: ReadonlySet
     if ((run.state === "idle" || run.state === "stopped") && !run.background && !run.pending && !run.attention?.marked) {
       if (run.unread) run.unread = false;
       if (run.attention?.reason === "finished") run.attention = null;
+      // Nothing of it is left to read: no end to show either.
+      if (!run.attention) delete run.board;
     }
     return run;
   });
@@ -98,7 +100,12 @@ export function clientSessions(sessions: SessionSummary[], features: ReadonlySet
     const { activity: _, ...rest } = session;
     return rest;
   });
-  const timed = features.has("liveThinkingV1") ? listed : listed.map(session => {
+  const boarded = features.has("boardV1") ? listed : listed.map(session => {
+    if (!session.board) return session;
+    const { board: _, ...rest } = session;
+    return rest;
+  });
+  const timed = features.has("liveThinkingV1") ? boarded : boarded.map(session => {
     const lastSeq = session[LEGACY_LAST_SEQ];
     return lastSeq === undefined ? session : { ...session, lastSeq };
   });
