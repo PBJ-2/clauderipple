@@ -5,14 +5,16 @@
 type Lang = "ko" | "en";
 const pick = (lang: Lang, ko: string, en: string): string => lang === "ko" ? ko : en;
 
-const PRODUCT_WORDS: Record<string, string> = { github: "GitHub", gitlab: "GitLab", slack: "Slack", notion: "Notion", linear: "Linear", figma: "Figma", google: "Google", jira: "Jira", sentry: "Sentry", vercel: "Vercel", supabase: "Supabase" };
+const ACCOUNT_CONNECTOR = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const PRODUCT_WORDS: Record<string, string> = { github: "GitHub", gitlab: "GitLab", slack: "Slack", notion: "Notion", linear: "Linear", figma: "Figma", google: "Google", jira: "Jira", sentry: "Sentry", vercel: "Vercel", supabase: "Supabase", claude: "Claude", gmail: "Gmail", ios: "iOS", macos: "macOS", iphone: "iPhone", ipad: "iPad" };
 
-/** `read_file` → "Read file", `SomeTool` → "Some tool". */
+/** `read_file` → "Read file", `SomeTool` → "Some tool", `iOS_Simulator` → "iOS simulator". */
 export function humanWords(id: string): string {
-  const spaced = id.replace(/[_-]+/g, " ").replace(/([a-z0-9])([A-Z])/g, "$1 $2").trim();
-  if (!spaced) return id;
-  const lower = spaced.toLowerCase().split(" ").map((word) => PRODUCT_WORDS[word] ?? word).join(" ");
-  return lower.charAt(0).toUpperCase() + lower.slice(1);
+  // A product's own capitals are not a seam between two words ("iOS"), so it is looked up before the rest is split.
+  const list = id.split(/[\s_-]+/).filter(Boolean).flatMap((part) => PRODUCT_WORDS[part.toLowerCase()] ? [part] : part.replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(" "));
+  if (!list.length) return id;
+  const [first, ...rest] = list.map((word) => PRODUCT_WORDS[word.toLowerCase()] ?? word.toLowerCase());
+  return [PRODUCT_WORDS[first!.toLowerCase()] ?? first!.charAt(0).toUpperCase() + first!.slice(1), ...rest].join(" ");
 }
 
 /** The tool as a verb phrase a person reads. */
@@ -37,7 +39,8 @@ export function toolVerb(tool: string, lang: Lang): string {
     case "mcp__ccd_session__start_session": return pick(lang, "새 세션 시작", "Start new session");
   }
   const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
-  if (mcp) return `${humanWords(mcp[1]!)} · ${humanWords(mcp[2]!)}`;
+  // A connector of the Claude account is named by its id alone, which says nothing to a reader.
+  if (mcp) return ACCOUNT_CONNECTOR.test(mcp[1]!) ? humanWords(mcp[2]!) : `${humanWords(mcp[1]!)} · ${humanWords(mcp[2]!)}`;
   return humanWords(name);
 }
 

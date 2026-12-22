@@ -28,6 +28,9 @@ test("a command, a file, a URL and an mcp tool read as a verb and a short object
   assert.equal(body("ko", "Edit", "packages/remote/src/my_file.ts"), "승인 요청 · 파일 편집: packages/remote/src/my_file.ts");
   assert.equal(body("en", "WebFetch", "https://example.com/a/b?q=1"), "Approval needed · Read web page: example.com");
   assert.equal(body("ko", "mcp__github__create_issue", "Fix the crash"), "승인 요청 · GitHub · Create issue: Fix the crash");
+  // A capital inside a product's name is no seam between two words, and a connector named by an id alone is left out.
+  assert.equal(body("ko", "mcp__Claude_Code_iOS_Simulator__control", "Tap"), "승인 요청 · Claude code iOS simulator · Control: Tap");
+  assert.equal(body("en", "mcp__cab5c277-e28d-4acc-8ab9-0de5c61c6113__send_mail", "Weekly report"), "Approval needed · Send mail: Weekly report");
   assert.equal(body("en", "Write", "src/a.ts"), "Approval needed · Write file: src/a.ts");
 });
 
