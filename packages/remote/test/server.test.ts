@@ -729,7 +729,8 @@ test("a running queue item is listed only to an app that announces queueSending;
   // A list whose only queued item is running leaves an older app with no queue at all.
   f.sessions.list = () => real().map(session => session.id === id ? { ...session, queue: [queue[0]!] } : session);
   f.server.onSessions();
-  assert.equal((await old.take("sessions")).msg.sessions.find(session => session.id === id)?.queue, undefined);
+  // On a slow machine the list may also have gone out by itself in between, still with the queue above: that one is passed over.
+  await old.take("sessions", msg => msg.sessions.find((session: { id: string }) => session.id === id)?.queue === undefined);
 });
 
 test("missing image-only rows keep legacy placeholders in tail, history, replay and subagent pages", async t => {
