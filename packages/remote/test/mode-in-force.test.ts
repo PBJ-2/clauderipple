@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { bridgeFixture, bridgeId, line, tick, type BridgeFixture } from "./bridge-fixture.ts";
 import type { PermissionMode } from "../src/protocol.ts";
+import type { QueryFn } from "../src/sessions.ts";
 
 const settle = async () => { for (let i = 0; i < 6; i++) await tick(); };
 const shown = (f: BridgeFixture) => f.sessions.list().find(s => s.id === bridgeId)?.permissionMode;
@@ -13,8 +14,8 @@ const prompt = (f: BridgeFixture, uuid: string, permissionMode: string, at?: num
   fs.appendFileSync(f.file, line({ type: "user", uuid, permissionMode, ...(at === undefined ? {} : { timestamp: new Date(at).toISOString() }), message: { content: `prompt ${uuid}` } }));
 
 /** A session whose mode the phone has just changed to `mode`, confirmed by the bridge. */
-async function changed(t: TestContext, mode: PermissionMode): Promise<BridgeFixture> {
-  const f = bridgeFixture(t);
+async function changed(t: TestContext, mode: PermissionMode, opts: Parameters<typeof bridgeFixture>[1] = {}): Promise<BridgeFixture> {
+  const f = bridgeFixture(t, opts);
   const changing = f.sessions.setMode(bridgeId, mode, "phone-change");
   await settle();
   const request = (f.posts[0] as { events: { payload: { request_id: string } }[] }).events[0]!.payload;
@@ -73,6 +74,25 @@ test("a dated prompt line after the change shows the computer's mode through the
   // The mod's later reading stands over the line in turn.
   f.sessions.modInbox.listen(bridgeId, f.now(), [], "auto");
   assert.equal(shown(f), "auto");
+});
+
+test("a session that goes on here once the app has let it go runs in the mode the phone shows for it", async t => {
+  const started: { permissionMode?: string; allowDangerouslySkipPermissions?: boolean }[] = [];
+  const query: QueryFn = ({ options }) => { started.push(options as never); return { async *[Symbol.asyncIterator]() {}, interrupt: async () => {}, setModel: async () => {}, setPermissionMode: async () => {}, close() {} } as never; };
+  for (const mode of ["plan", "bypassPermissions"] as const) {
+    const f = await changed(t, "acceptEdits", { query });
+    f.advance();
+    f.sessions.modInbox.listen(bridgeId, f.now(), [], mode);
+    f.registry.clear();
+    await f.sessions.pollDesktop();
+    assert.equal(shown(f), mode);
+    await f.sessions.send(bridgeId, `go-on-${mode}`, "go on");
+    await settle();
+    assert.equal(shown(f), mode);
+    assert.equal(started.at(-1)?.permissionMode, mode, "not in the last mode set from the phone");
+    assert.equal(!!started.at(-1)?.allowDangerouslySkipPermissions, mode === "bypassPermissions");
+  }
+  assert.equal(started.length, 2);
 });
 
 test("a confirmation saved by an earlier host, with no time of its own, yields only to what is said from now on", async t => {

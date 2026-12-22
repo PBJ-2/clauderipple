@@ -5403,7 +5403,17 @@ export class Sessions {
         if (!this.handedOff(id)) throw new DesktopBlockedError();
         if (this.appWorking(desktopId)) throw new DesktopBusyError();
       }
-      if (existing?.desktopBridge) { this.closeBridge(id); existing.desktopBridge = false; this.save(); }
+      if (existing?.desktopBridge) {
+        // It goes on here in the mode it had in the app, which is the one the phone shows, not in the last one set from here.
+        const mode = this.modeInForce(desktopId, existing);
+        if (mode && mode !== existing.permissionMode) {
+          if (mode === "bypassPermissions") existing.bypassAllowed = true;
+          this.recordMode(existing, mode);
+        }
+        this.closeBridge(id);
+        existing.desktopBridge = false;
+        this.save();
+      }
     }
     const r = this.records.get(id) ?? this.continueDesktop(id, clientMsgId);
     id = r.id;
