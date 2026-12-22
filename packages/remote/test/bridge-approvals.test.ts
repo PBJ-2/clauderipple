@@ -56,3 +56,18 @@ test("an answered request stays answered when a replay lists it hours later", as
   assert.equal(f.permissions.pending(bridgeId).length, 0);
   assert.equal(f.sessions.log(bridgeId).tail().events.filter(e => e.kind === "permission").length, 1);
 });
+
+for (const failSend of [false, true]) test(`a second phone's different answer is not taken for the one on its way, ${failSend ? "which fails" : "which lands"}`, async t => {
+  const f = bridgeFixture(t, { failSend });
+  f.sessions.log(bridgeId);
+  await tick(); await tick();
+  f.emit(approval("req-two"));
+  await tick();
+  const id = f.permissions.pending(bridgeId)[0]!.id;
+  const decide = async (decision: "allow" | "deny", phone: string) => f.sessions.decide(bridgeId, id, decision, undefined, undefined, phone);
+  const [first, other, same] = await Promise.allSettled([decide("allow", "phone-a"), decide("deny", "phone-b"), decide("allow", "phone-c")]);
+  assert.deepEqual(same, first, "the same decision shares its outcome");
+  if (failSend) assert.deepEqual(other, first);
+  else assert.deepEqual([first, other], [{ status: "fulfilled", value: true }, { status: "fulfilled", value: false }]);
+  assert.equal(f.posts.length, 1);
+});

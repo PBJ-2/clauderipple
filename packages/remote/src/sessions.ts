@@ -937,7 +937,7 @@ export class Sessions {
   private static readonly SEEN_INDEX_CAP = 200;
   /** Transcript size when a bridged record's title was last refreshed (a Mac rename appends). */
   private bridgeTitleSize = new Map<string, number>();
-  private bridgeDecisions = new Map<string, Promise<boolean>>();
+  private bridgeDecisions = new Map<string, { decision: string; answer: Promise<boolean> }>();
 
   constructor(opts: SessionsOptions) {
     this.opts = opts;
@@ -5722,7 +5722,7 @@ export class Sessions {
       if (pending.toolUseId !== toolUseId) continue;
       // The phone's own answer is on its way (the Mac may run a fast command before the POST returns): that answer closes
       // the card as decided. Only if it fails does the ended call close it.
-      const sending = this.bridgeDecisions.get(pending.id);
+      const sending = this.bridgeDecisions.get(pending.id)?.answer;
       if (sending) {
         void sending.catch(() => false).then(() => { if (connection.permissions.get(requestId) === pending) this.closeEndedCall(id, connection, requestId, pending); });
         continue;
@@ -5928,20 +5928,33 @@ export class Sessions {
     // new local permission id may repeat a write whose first outcome remains unknown.
     const localKey = `decide:${id}:${permId}`;
     if (this.receipts.status(localKey) === "completed") return reqId !== undefined;
-    const connection = this.bridges.get(id);
-    const request = connection && [...connection.permissions].find(([, value]) => value.id === permId);
-    const key = request ? JSON.stringify(["decide_bridge", id, connection!.bridgeId, request[0]]) : localKey;
+    const { key } = this.decisionKey(id, permId);
     if (this.receipts.status(key) === "completed") {
       this.opts.permissions.expire(permId, "cancelled");
       return reqId !== undefined;
     }
     if (this.receipts.status(key) === "pending") {
-      const pending = this.bridgeDecisions.get(permId);
+      const pending = this.joinDecision(permId, decision);
       if (pending) return pending;
       throw new OutcomeUnknownError();
     }
     const result = this.decideOnce(id, permId, decision, message, answers, key);
     return result;
+  }
+
+  /** The outcome of an answer on its way, for another one to the same request: the same decision shares it; a different
+   * one did not happen (false, "already handled") once that lands, and fails as it fails. */
+  private joinDecision(permId: string, decision: string): Promise<boolean> | undefined {
+    const sending = this.bridgeDecisions.get(permId);
+    if (!sending) return undefined;
+    return sending.decision === decision ? sending.answer : sending.answer.then(() => false);
+  }
+
+  /** The receipt one answer is kept under: a Remote Control request's own id, or the local record's. */
+  private decisionKey(id: string, permId: string): { key: string; bridged: boolean } {
+    const connection = this.bridges.get(id);
+    const request = connection && [...connection.permissions].find(([, value]) => value.id === permId);
+    return request ? { key: JSON.stringify(["decide_bridge", id, connection!.bridgeId, request[0]]), bridged: true } : { key: `decide:${id}:${permId}`, bridged: false };
   }
 
   private decideOnce(id: string, permId: string, decision: "allow" | "allow_always" | "deny", message: string | undefined, answers: Record<string, string> | undefined, key: string): boolean | Promise<boolean> {
@@ -5953,7 +5966,7 @@ export class Sessions {
     const connection = this.bridges.get(id);
     const pending = connection && [...connection.permissions].find(([, value]) => value.id === permId);
     if (connection && pending) {
-      const sending = this.bridgeDecisions.get(permId);
+      const sending = this.joinDecision(permId, decision);
       if (sending) return sending;
       const answer = this.decideBridge(id, permId, decision, pending[0], pending[1], key, message, answers)
         .then(ok => {
@@ -5962,7 +5975,7 @@ export class Sessions {
           return ok;
         })
         .finally(() => this.bridgeDecisions.delete(permId));
-      this.bridgeDecisions.set(permId, answer);
+      this.bridgeDecisions.set(permId, { decision, answer });
       return answer;
     }
     const p = this.opts.permissions.get(permId);
