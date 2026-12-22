@@ -146,6 +146,8 @@ export class ModInbox {
   keepWaiting: (offer: ModOffer) => boolean = () => false;
   /** The mod's result for a claimed prompt whose window had already run out (`lapsed`). Set by the owner. */
   late: (offer: ModOffer, outcome: ModOutcome, reason?: ModReason) => void = () => {};
+  /** A session's mod reported another permission mode than before (or its first). Set by the owner. */
+  modeChanged: (sessionId: string) => void = () => {};
   private modeWaiters = new Set<(sessionId: string) => void>();
   /** Items whose last offer expired unclaimed: their next offers are not logged again until something happens to them. */
   private quiet = new Set<string>();
@@ -225,8 +227,10 @@ export class ModInbox {
     // A read without a mode (its engine served none this once, or an older mod took over) leaves the last report: a mod
     // that reported one within MOD_MODE_RECENT_MS still has a change checked by a read that names it (reportsMode).
     if (mode !== undefined && MOD_MODE.test(mode)) {
+      const changed = this.modes.get(sessionId)?.mode !== mode;
       this.modes.set(sessionId, { mode, seq: ++this.modeSeq, at: now });
       for (const heard of [...this.modeWaiters]) heard(sessionId);
+      if (changed) this.modeChanged(sessionId);
     }
     if (holding === undefined) this.holding.delete(sessionId);
     else this.holding.set(sessionId, new Set(holding));
@@ -294,6 +298,12 @@ export class ModInbox {
   /** The permission mode the session's mod last reported, whenever that was. */
   lastMode(sessionId: string): string | undefined {
     return this.modes.get(sessionId)?.mode;
+  }
+
+  /** The session's last mode report and when it came, to be weighed against what else says the mode (Sessions.modeInForce). */
+  modeReport(sessionId: string): { mode: string; at: number } | undefined {
+    const report = this.modes.get(sessionId);
+    return report && { mode: report.mode, at: report.at };
   }
 
   /** Where mode reports stand now: a report numbered past this one came after this moment. */

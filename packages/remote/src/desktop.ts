@@ -43,7 +43,7 @@ const NAMED_YOUNG_MS = 60_000;
 const NAMED_RESCAN_MS = 2_000;
 type RecordValue = Record<string, unknown>;
 type Summarize = (tool: string, input: RecordValue, cwd: string) => string;
-interface Source { file: string; size: number; mtime: number; unfinished: boolean; summary: SessionSummary }
+interface Source { file: string; size: number; mtime: number; unfinished: boolean; summary: SessionSummary; /** when the prompt that names `summary.permissionMode` was written */ modeAt?: number }
 /** Where a snapshot import stopped in its transcript, and the conversion state needed to go on from there. */
 interface ImportCursor {
   offset: number;
@@ -1664,6 +1664,9 @@ export class DesktopSessions {
   /** The mode the Claude app last ran this session in, from the transcript's newest user prompt. */
   permissionMode(id: string): PermissionMode | undefined { return this.sources.get(id)?.summary.permissionMode; }
 
+  /** When that prompt was written (its line's own timestamp); undefined for a line that carries none. */
+  permissionModeAt(id: string): number | undefined { return this.sources.get(id)?.modeAt; }
+
   /** The transcript's current title (a Mac rename lands as a custom-title line), without liveness checks. Read-only. */
   metadataOf(id: string): Pick<SessionSummary, "title" | "model"> | null {
     const source = this.sources.get(id);
@@ -2030,7 +2033,7 @@ export class DesktopSessions {
     try { fd = this.open(file); } catch (error) { if (missing(error)) return null; throw error; }
     try {
       let cwd = "", model = "", ownTitle = "", firstPrompt = "";
-      let mode: PermissionMode | null = null;
+      let mode: PermissionMode | null = null, modeAt: number | undefined;
       let createdAt = stat.birthtimeMs;
       const tail = windowLines(fd, stat.size, true);
       for (const line of [...windowLines(fd, stat.size, false), ...tail]) {
@@ -2040,16 +2043,22 @@ export class DesktopSessions {
         if (!firstPrompt) firstPrompt = title(prompt(r));
         // Only a person's prompt carries the top-level mode; later user lines without one (tool
         // results) keep the last seen mode, so the newest prompt's mode wins.
-        if (r.type === "user") { const named = permissionMode(r.permissionMode); if (named) mode = named; }
         if (r.type === "custom-title" && typeof r.customTitle === "string") ownTitle = title(r.customTitle);
         if (r.type === "summary" && typeof r.summary === "string" && !ownTitle) ownTitle = title(r.summary);
         const m = object(r.message);
         if (r.type === "assistant" && typeof m?.model === "string") model = m.model;
         const at = typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN;
+        // By its own time, not its place: a reconnect appends older prompts again. An undated one never replaces a dated one.
+        const named = r.type === "user" ? permissionMode(r.permissionMode) : null;
+        if (named && (Number.isFinite(at) ? modeAt === undefined || at >= modeAt : modeAt === undefined)) { mode = named; modeAt = Number.isFinite(at) ? at : undefined; }
         if (Number.isFinite(at)) createdAt = Math.min(createdAt, at);
       }
       if (!cwd) return null;
-      return { file, size: stat.size, mtime: stat.mtimeMs, unfinished: unfinishedTurn(tail), summary: { id, title: ownTitle || firstPrompt || id, cwd, model, ...(mode ? { permissionMode: mode } : {}), effort: null, state: "stopped", pending: 0, createdAt, updatedAt: stat.mtimeMs, lastSeq: 0, epoch: "", origin: "desktop", readOnly: false } };
+      // A transcript that only grew: the prompt that named the known mode may have slid out of both windows.
+      const known = this.sources.get(id);
+      if (known?.file === file && stat.size >= known.size && known.summary.permissionMode &&
+          (!mode || known.modeAt !== undefined && !(modeAt !== undefined && modeAt >= known.modeAt))) { mode = known.summary.permissionMode; modeAt = known.modeAt; }
+      return { file, size: stat.size, mtime: stat.mtimeMs, ...(modeAt !== undefined ? { modeAt } : {}), unfinished: unfinishedTurn(tail), summary: { id, title: ownTitle || firstPrompt || id, cwd, model, ...(mode ? { permissionMode: mode } : {}), effort: null, state: "stopped", pending: 0, createdAt, updatedAt: stat.mtimeMs, lastSeq: 0, epoch: "", origin: "desktop", readOnly: false } };
     } finally { fs.closeSync(fd); }
   }
 

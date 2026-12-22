@@ -90,6 +90,8 @@ interface SessionRecord {
   bypassAllowed?: boolean;
   /** Confirmed next-turn settings outrank historical assistant/user transcript metadata. */
   confirmedSettings?: Omit<SettingsResult, "status" | "errors" | "pending">;
+  /** When `confirmedSettings.permissionMode` was confirmed: a mode said later than this stands over it (modeInForce). */
+  modeConfirmedAt?: number;
   title: string;
   createdAt: number;
   updatedAt: number;
@@ -979,6 +981,8 @@ export class Sessions {
     // its own. An older mod, or a router that predates the report: while the turn it waits behind runs, as before.
     this.modInbox.keepWaiting = offer => !this.shuttingDown && this.modInbox.present(offer.sessionId, this.now()) && (this.modInbox.holds(offer.sessionId, offer.itemId) ?? this.appBusy(offer.sessionId));
     this.modInbox.late = (offer, outcome, reason) => this.lateMod(offer, outcome, reason);
+    // A mode changed on the computer reaches the phones' lists at once, not with the next thing that happens.
+    this.modInbox.modeChanged = () => { if (!this.shuttingDown) this.opts.onSessions(); };
     this.launchOffers = new LaunchOffers(offer => this.claimLaunch(offer), line => (this.opts.log ?? console.error)(line));
     this.approvals = new Approvals(() => this.now());
     this.sendQueue.retryFailures("Claude 앱에서 열려 있는 세션에 지금은 보낼 수 없습니다.", "desktop_waiting");
@@ -986,7 +990,11 @@ export class Sessions {
     // Waits written by an older host sat in `error`; they are waits, so they move to `wait`.
     this.sendQueue.moveWaits(DESKTOP_BUSY, "desktop_busy");
     this.sendQueue.moveWaits(DESKTOP_WAITING, "desktop_waiting");
-    for (const r of readJson<SessionRecord[]>(this.file) ?? []) { this.records.set(r.id, r); this.persistedOffsets.set(r.id, r.transcriptOffset); }
+    for (const r of readJson<SessionRecord[]>(this.file) ?? []) {
+      // A mode confirmed before its time was kept: taken as confirmed now, so only what is said from here on stands over it.
+      if (r.confirmedSettings?.permissionMode) r.modeConfirmedAt ??= this.now();
+      this.records.set(r.id, r); this.persistedOffsets.set(r.id, r.transcriptOffset);
+    }
     this.cursorsFile = path.join(opts.dir, "cursors.json");
     const listState = readJson<ListState>(this.listFile);
     for (const [id, attention] of Object.entries(listState?.attention ?? {})) if (attention?.reason) {
@@ -1245,7 +1253,8 @@ export class Sessions {
       const process = this.desktop?.liveProcess(s.id);
       const status = this.statusLine(s.id);
       const appSessionId = this.desktopSettings?.appSessionIdFor(s.id);
-      return waiting({ ...s, ...(appSessionId ? { appSessionId } : {}), ...this.desktopModels.get(s.id), controls: this.sessionControls(s.id), ...(process?.bridgeSessionId ? { state: this.bridgeState(process), desktopBridge: true, background: this.background(process) } : {}), ...(this.archived.has(s.id) ? { archived: true } : {}), attention: this.attention.get(s.id) ?? null, ...(status ? { status } : {}), ...this.queueSummary(s.id) });
+      const mode = this.modeInForce(s.id);
+      return waiting({ ...s, ...(mode ? { permissionMode: mode } : {}), ...(appSessionId ? { appSessionId } : {}), ...this.desktopModels.get(s.id), controls: this.sessionControls(s.id), ...(process?.bridgeSessionId ? { state: this.bridgeState(process), desktopBridge: true, background: this.background(process) } : {}), ...(this.archived.has(s.id) ? { archived: true } : {}), attention: this.attention.get(s.id) ?? null, ...(status ? { status } : {}), ...this.queueSummary(s.id) });
     })];
     const movedFrom = new Map([...this.moved].map(([from, to]) => [to, from]));
     // Each session as it was before the app's files were joined in: an app view takes its title and the host's own
@@ -2578,6 +2587,22 @@ export class Sessions {
       pendingSettings: { model: r.model, effort: r.effort } };
   }
 
+  /**
+   * The permission mode a Claude app session is in: whichever was said last of the mode confirmed for the phone, the one
+   * its newest prompt names in the transcript, and the one its mod reads from the engine. The confirmation alone used to
+   * stand for good, so a mode changed on the computer after it never showed. A prompt line with no time of its own proves
+   * nothing against a confirmation.
+   */
+  private modeInForce(desktopId: string, r?: SessionRecord): PermissionMode | undefined {
+    let mode = r?.confirmedSettings?.permissionMode;
+    let at = mode ? r?.modeConfirmedAt ?? 0 : -Infinity;
+    const named = this.desktop?.permissionMode(desktopId), namedAt = this.desktop?.permissionModeAt(desktopId);
+    if (named && (!mode || namedAt !== undefined && namedAt > at)) { mode = named; at = namedAt ?? -Infinity; }
+    const report = this.modInbox.modeReport(desktopId);
+    const read = report && report.at > at ? PERMISSION_MODES.find(known => known === report.mode) : undefined;
+    return read ?? mode;
+  }
+
   private summary(r: SessionRecord): SessionSummary {
     const log = this.log(r.id);
     const process = r.desktopBridge ? this.desktop?.liveProcess(r.sdkSessionId ?? r.id) : undefined;
@@ -2607,7 +2632,7 @@ export class Sessions {
     // still names the phone's mode, not the app's, so the mod's report of its engine's mode comes first when there is one.
     const reported = r.appModeToApply && r.desktopBridge && this.modInbox.reportsMode(r.sdkSessionId ?? r.id, this.now()) ? PERMISSION_MODES.find(m => m === this.modInbox.lastMode(r.sdkSessionId ?? r.id)) : undefined;
     const mode = reported ? reported
-      : r.desktopBridge ? r.confirmedSettings?.permissionMode ?? this.desktop?.permissionMode(r.sdkSessionId ?? r.id)
+      : r.desktopBridge ? this.modeInForce(r.sdkSessionId ?? r.id, r)
       : hostMode ? r.confirmedSettings?.permissionMode ?? r.permissionMode ?? "auto" : undefined;
     const status = r.desktopBridge ? this.statusLine(r.id) : null;
     return { plan, tasks: taskList.length, taskList, taskHistory, backgroundKnown: activity?.known ?? false, activityAt: activity?.at ?? null, ...(r.desktopBridge ? { desktopBridge: true, turnStartedAt, ...(process ? { background: this.background(process) } : {}) } : {}), origin: "host", readOnly: false, controls: this.sessionControls(r.id), id: r.id, title: r.title, cwd: r.cwd, ...this.effectiveSettings(r), ...(mode ? { permissionMode: mode } : {}), ...(status ? { status } : {}), state, ...(r.desktopLaunch ? { desktopCreate: launchSummary(r.desktopLaunch) } : {}), pending: this.opts.permissions.pending(r.id).length, ...this.queueSummary(r.id), ...(this.archived.has(r.id) ? { archived: true } : {}), attention: this.attention.get(r.id) ?? null, createdAt: r.createdAt, updatedAt: r.updatedAt, lastSeq: log.lastSeq, epoch: log.epoch,
@@ -4753,6 +4778,7 @@ export class Sessions {
     if (body.permissionMode !== undefined && (PERMISSION_MODES as readonly string[]).includes(body.permissionMode)) {
       const mode = body.permissionMode as PermissionMode;
       if (mode !== requested.permissionMode) differs = true;
+      r.modeConfirmedAt = this.now();
       r.confirmedSettings = { ...r.confirmedSettings, permissionMode: mode };
     }
     if (differs && !launch.reason) {
@@ -5322,6 +5348,7 @@ export class Sessions {
     r.desktopBridge = true;
     // A control acknowledged by the SDK cannot confirm the replacement desktop worker's mode.
     if (r.confirmedSettings) delete r.confirmedSettings.permissionMode;
+    delete r.modeConfirmedAt;
     r.contextWindow = null;
     r.transcriptOffset = this.desktop.transcriptSize(r.sdkSessionId ?? r.id);
     this.save();
@@ -6302,6 +6329,7 @@ export class Sessions {
     r.bypassAllowed ??= r.permissionMode === "bypassPermissions";
     r.permissionMode = mode;
     r.confirmedSettings = { ...r.confirmedSettings, permissionMode: mode };
+    r.modeConfirmedAt = this.now();
     this.save();
     this.append(r.id, { kind: "mode", mode });
     this.opts.onSessions();
