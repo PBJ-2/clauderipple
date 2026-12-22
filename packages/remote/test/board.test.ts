@@ -103,6 +103,14 @@ test("a closing box with 0, 1 and 2 replies; an answer only without one; an erro
   assert.equal(boardResult(undefined, false), undefined);
 });
 
+test("the first words of an answer leave out Markdown's marks and nothing of a name", () => {
+  const words = (answer: string) => boardEnd({ wrap: null, answer, error: "" }).answer;
+  assert.equal(words("**Fixed** `src/my_file.ts` and _ran_ `npm run test_unit` in *CI*, ~~twice~~."), "Fixed src/my_file.ts and ran npm run test_unit in CI, twice.");
+  assert.equal(words("src/my_file.ts, a_b_c and 2*3*4"), "src/my_file.ts, a_b_c and 2*3*4", "a mark inside a word is a letter of it");
+  assert.equal(words("**굵게**는 되고\n- `my_file`을 [고침_완료](https://example.com/a_b)\n\n```ts\nconst a_b = 1;\n```"), "굵게는 되고 my_file을 고침_완료 const a_b = 1;");
+  assert.equal(words("**bold\nover two lines** and `open"), "bold over two lines and open");
+});
+
 test("what is kept of an end is already cut: plain first words and one line of error", () => {
   const end = boardEnd({ wrap: null, answer: `## Title\n**bold** ${"w".repeat(400)}`, error: `line one\nline ${"e".repeat(400)}` });
   assert.ok(end.answer.startsWith("Title bold w") && end.answer.endsWith("…"));

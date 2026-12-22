@@ -6,13 +6,24 @@ import { cutAtWord, redactSecrets, toolObject, toolVerb } from "./tool-labels.ts
 export interface PushContext { title?: string; cwd?: string; text?: string; tool?: string; summary?: string; error?: string; /** the request is a start_session offer (sessions.ts isSessionOffer): the person picks on the Claude app's card */ offer?: boolean }
 export interface PushContent { v: 1; title: string; body: string }
 
-/** Plain notification copy: preserve link labels and code text, not Markdown layout. */
+/** Plain words of an answer: link labels and code as they are written, without the Markdown around them. */
 export function pushLine(text: string, max: number): string {
-  const plain = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+  // Code is set aside first: a mark inside it is part of a name or a command (my_file.ts, *.log).
+  const code: string[] = [];
+  const hold = (value: string): string => `\uE000${code.push(value) - 1}\uE001`;
+  // Its first words are all that is shown: a long answer is not read to its end for them.
+  const plain = text.slice(0, max * 50).replace(/[\uE000\uE001]/g, "")
+    .replace(/```[^\n]*\n([\s\S]*?)(?:```|$)/g, (_, block: string) => ` ${hold(block)} `)
+    .replace(/`([^`\n]+)`/g, (_, span: string) => hold(span)).replace(/`/g, "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/```[^\n]*\n/g, " ").replace(/```/g, " ")
     .replace(/<[^>]*>/g, " ").replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/gm, "")
-    .replace(/[*_`~]/g, "").replace(/[\s\u0000-\u001f\u007f]+/g, " ").trim();
+    // Only marks that stand as a pair around words, as Markdown takes them: one inside a word is a letter of it.
+    .replace(/(\*\*|~~)(?=\S)((?:(?!\n\s*\n)[\s\S])*?\S)\1/g, "$2")
+    .replace(/(?<![\p{L}\p{N}*])\*(?=[^\s*])([^*\n]*[^\s*])\*(?![\p{N}*])/gu, "$1")
+    .replace(/(?<![\p{L}\p{N}_])(__?)(?=[^\s_])([^\n]*?[^\s_])\1(?![\p{L}\p{N}_])/gu, "$2")
+    .replace(/\uE000(\d+)\uE001/g, (_, i: string) => code[Number(i)]!)
+    .replace(/[\s\u0000-\u001f\u007f]+/g, " ").trim();
   const chars = Array.from(plain);
   return chars.length > max ? chars.slice(0, max - 1).join("") + "…" : plain;
 }
