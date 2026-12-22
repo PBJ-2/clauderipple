@@ -2564,8 +2564,7 @@ test("a turn that does not settle within the bound after a cancel has its agy ki
     const stuck = await serve(adapter, request(cwd, [user("stuck")], { stream: true }), { abortAfterMs: 300 });
     assert.equal(stuck.outcome.status, 0);
     const pid = agyLog().find((e) => e.event === "start")!.pid;
-    await new Promise((r) => setTimeout(r, 300));
-    assert.throws(() => process.kill(pid, 0), "the stuck agy is gone");
+    await gone(pid, "the stuck agy is gone");
   } finally {
     await pool.close();
   }
@@ -2583,16 +2582,14 @@ test("a stalled session/new is bounded: agy is stopped and the turn fails unwrit
     assert.equal(stalled.outcome.unwritten?.status, 504, "nothing was sent, so a fallback may take it");
     assert.match(stalled.text, /did not answer session\/new/);
     const first = agyLog().find((e) => e.event === "start")!.pid;
-    await new Promise((r) => setTimeout(r, 100));
-    assert.throws(() => process.kill(first, 0), "the stalled agy was stopped");
+    await gone(first, "the stalled agy was stopped");
     // The client leaves while session/new hangs (setup bound far away): the request ends at once.
     const slow = rig({ setupMs: 60_000 });
     try {
       const left = await serve(slow.adapter, request(cwd, [user("hello")]), { who: { session: "s-2" }, abortAfterMs: 200 });
       assert.equal(left.outcome.status, 0);
       const second = agyLog().filter((e) => e.event === "start").at(-1)!.pid;
-      await new Promise((r) => setTimeout(r, 100));
-      assert.throws(() => process.kill(second, 0), "agy is stopped when the client leaves during setup");
+      await gone(second, "agy is stopped when the client leaves during setup");
     } finally {
       await slow.pool.close();
     }
@@ -2626,8 +2623,7 @@ test("a stalled session/resume stops agy and fails unwritten, never trying sessi
     assert.ok(calls.some((e) => e.method === "session/resume"));
     assert.deepEqual(calls.filter((e) => e.method === "session/load" || e.method === "session/new" || e.prompt !== undefined), [], "nothing more was asked of that process");
     const pid = calls.find((e) => e.event === "start")!.pid;
-    await new Promise((r) => setTimeout(r, 100));
-    assert.throws(() => process.kill(pid, 0), "the stalled agy was stopped");
+    await gone(pid, "the stalled agy was stopped");
     // Nothing was prompted, so the digest was never cleared: the same history continues the bound session.
     assert.equal(typeof new BindingStore(bindingsFile(home)).get(conversationKey("agy", "main\0s-1"))?.historyDigest, "string", "setup never clears the digest");
     fs.rmSync(path.join(state, "stall-resume"));
@@ -5906,6 +5902,11 @@ async function until(done: () => boolean, ms = 3_000): Promise<boolean> {
   const deadline = Date.now() + ms;
   while (!done() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
   return done();
+}
+
+/** A stopped agy is gone soon, not at once: on a slow Windows runner the kill alone takes longer than a fixed pause. */
+async function gone(pid: number, what: string): Promise<void> {
+  assert.ok(await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }), what);
 }
 
 test("the app's task list never goes out ahead of agy's question: the question card first, the list after it", async () => {
