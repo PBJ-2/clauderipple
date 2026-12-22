@@ -458,11 +458,13 @@ function effortSuffix(provider: Provider, modelId: string): string {
  * Claude models, and rebuilt from the transcript it shows the description as the parent wrote it,
  * so the agent-title hook's live correction is lost (app web bundle, 2026-09-30); a prefix the
  * parent writes itself survives. Same form as the hook's: the display name's last word, `·level`.
+ *
+ * Every session reads each worker's description from its first request on, and again after each
+ * compaction, so the text holds only what the parent needs to act: no reasons (2026-12-23).
  */
-function titlePrefix(title: string, suffix: string): string {
-  return suffix
-    ? `Start the Agent description with "${title}·<level> · " (the marker's level, else ${suffix.slice(1)}) so the app's task list shows the model.`
-    : `Start the Agent description with "${title} · " so the app's task list shows the model.`;
+function usage(name: string, title: string, suffix: string): string {
+  return `Prompt line 1: [[ripple: ${name}@<level>]]${suffix ? ` (default ${suffix.slice(1)})` : ""}. ` +
+    `Start the Agent description with "${title}${suffix ? "·<level>" : ""} · ".`;
 }
 
 /**
@@ -499,10 +501,8 @@ function fileContent(name: string, modelId: string, title: string, provider: str
       // "via <provider>." stays the first sentence: the mod reads the provider from it (workers.ts
       // agentProvider), and without it a pinned worker was never a candidate, so naming one ran the
       // ladder's pick instead (0.12.31).
-      ? `${pinned.model} via ${provider}. Runs on ${pinned.account} (account ${pinned.pin}). Set effort with [[ripple: ${name}@<level>]] on the first line. ` +
-        titlePrefix(title, suffix)
-      : `${modelId} via ${provider}. Set effort with [[ripple: ${name}@<level>]] on the first line. ` +
-        titlePrefix(title, suffix);
+      ? `${pinned.model} via ${provider}. Runs on ${pinned.account} (account ${pinned.pin}). ${usage(name, title, suffix)}`
+      : `${modelId} via ${provider}. ${usage(name, title, suffix)}`;
   const tools = limitTools ? `tools: ${TOOLS.join(", ")}\n` : "";
   const body = imagePort === null ? BODY : `${BODY}\n${imageLine(imagePort)}`;
   return `---\n${GENERATED_MARK}\nname: ${name}\ndescription: ${description}\nmodel: ${modelId}${suffix}\n${tools}---\n${body}\n`;

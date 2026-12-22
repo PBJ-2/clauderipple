@@ -50,7 +50,7 @@ test("(a2) a generated file carries the exact body, its own name, and @high when
   assert.match(file, /조사·감사·대조 작업이라도 그 경로에는 반드시 만든다/);
   assert.doesNotMatch(file, /\ntools:/, "by default a worker inherits the session's tools");
   assert.doesNotMatch(file, /\/api\/image/, "no ChatGPT provider, no image instruction");
-  assert.match(file, /Start the Agent description with "deepseek-v4\.1-flash·<level> · " \(the marker's level, else high\)/, "no display name: the id");
+  assert.match(file, /Prompt line 1: \[\[ripple: deepseek-v4-1-flash@<level>\]\] \(default high\)\. Start the Agent description with "deepseek-v4\.1-flash·<level> · "\.$/m, "no display name: the id");
 });
 
 test("(a5) the parent is asked for the title prefix the agent-title hook writes", () => {
@@ -58,7 +58,7 @@ test("(a5) the parent is asked for the title prefix the agent-title hook writes"
   const named: Provider = { type: "chatgpt", models: [{ id: "gpt-6.1-sol", name: "GPT-6.1 Sol", effortLevels: ["low", "medium"] }, { id: "plain", effortLevels: [] }] };
   syncAgentFiles(cfgWith({ gpt: named }), dir, undefined, { manifestPath: path.join(dir, "m.json") });
   assert.match(fs.readFileSync(path.join(dir, "gpt-6-1-sol.md"), "utf8"), /Start the Agent description with "Sol·<level> · "/);
-  assert.match(fs.readFileSync(path.join(dir, "plain.md"), "utf8"), /Start the Agent description with "plain · " so/, "no effort offered, no level");
+  assert.match(fs.readFileSync(path.join(dir, "plain.md"), "utf8"), /Prompt line 1: \[\[ripple: plain@<level>\]\]\. Start the Agent description with "plain · "\.$/m, "no effort offered, no level");
 });
 
 test("(a4) with a ChatGPT provider configured, a worker is told how to make an image on this router's admin port", () => {
