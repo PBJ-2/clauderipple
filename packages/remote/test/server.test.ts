@@ -1346,6 +1346,33 @@ test("seen requires fresh visible presence and an attached session, including re
   assert.equal(reason(), undefined);
 });
 
+test("a reply sent from the list does not count as looking at the session: it is not attached and its end still notifies", async t => {
+  const f = await fixture(t);
+  const id = await f.create();
+  // A session of the Claude app, as the list has it.
+  const list = f.sessions.list.bind(f.sessions);
+  f.sessions.list = () => list().map(s => ({ ...s, origin: "desktop" as const }));
+  const peer = await f.auth();
+  peer.send({ t: "presence", visible: true });
+  peer.send({ t: "send", session: id, clientMsgId: "from-the-board", text: "commit it" });
+  assert.equal((await peer.take("ack")).msg.session, id);
+  await waitFor(() => f.fake.users.length === 2 && list().find(s => s.id === id)?.state === "idle");
+  peer.send({ t: "presence", visible: true });
+  await peer.barrier();
+  assert.ok(!peer.received.some(frame => frame.msg.t === "events"), "the conversation is not sent to a phone that did not open it");
+  assert.equal(f.server.sessionSeenRecently(id), false);
+  // The phone that has it open goes on reading it.
+  const reader = await f.auth();
+  reader.send({ t: "attach", session: id });
+  await reader.take("events");
+  const before = reader.received.filter(frame => frame.msg.t === "events").length;
+  reader.send({ t: "send", session: id, clientMsgId: "from-the-conversation", text: "and push" });
+  await reader.take("ack");
+  await waitFor(() => f.fake.users.length === 3 && list().find(s => s.id === id)?.state === "idle");
+  await reader.barrier();
+  assert.ok(reader.received.filter(frame => frame.msg.t === "events").length > before);
+});
+
 test("an explicit seen marks a listed session read without opening it, for a boardV1 client only, and answers nothing", async t => {
   const f = await fixture(t);
   const id = await f.create();

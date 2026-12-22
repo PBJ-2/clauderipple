@@ -908,7 +908,10 @@ export class HostServer {
           if (c.batches.has(id)) this.pumpNow(c, id);
           const queued = s.takeQueued(id, msg.clientMsgId);
           this.send(c, { t: "ack", clientMsgId: msg.clientMsgId, session: id, ...(queued ? { queued: true as const } : {}) });
-          if (desktop && id === msg.session) this.attach(c, id, undefined, undefined);
+          // A phone that has the conversation open reads it again from the source the message went to. One that sent from
+          // its list (a reply on the first screen) looks at no conversation: attached to it, every sign that the app is in
+          // front would count as a look at this session, and its end would push nothing (SEEN_MS).
+          if (desktop && id === msg.session && c.attached.has(id)) this.attach(c, id, undefined, undefined);
         } catch (e) {
           if (e instanceof WithdrawnError) {
             // Taken back out of the queue by another phone, then resent by one that lost the answer. An ack, because an
