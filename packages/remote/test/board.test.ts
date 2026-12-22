@@ -18,7 +18,7 @@ import { BridgeClient } from "../src/bridge-client.ts";
 import { AppSessionDirectory } from "../src/app-session-directory.ts";
 import type { AppDirectoryRow } from "../src/protocol.ts";
 import { claudeAppData } from "./app-data.ts";
-import { approval, bridgeFixture, bridgeId, line, tick } from "./bridge-fixture.ts";
+import { approval, bridgeFixture, bridgeId, environmentSession, line, tick } from "./bridge-fixture.ts";
 
 // ---- the shaping --------------------------------------------------------------------------------
 
@@ -99,6 +99,7 @@ test("a closing box with 0, 1 and 2 replies; an answer only without one; an erro
   assert.deepEqual(boardResult({ wrap: null, answer: "words", error: "Overloaded" }, true), { error: "Overloaded" });
   assert.deepEqual(boardResult({ wrap: null, answer: "words", error: "Overloaded" }, false), { answer: "words" });
   assert.deepEqual(boardResult({ wrap: null, answer: "words", error: "" }, true), { answer: "words" });
+  assert.deepEqual(boardResult({ wrap: null, answer: "API Error: 500", error: "API Error: 500", failed: true }, false), { error: "API Error: 500" }, "its own record says that it failed");
   assert.equal(boardResult({ wrap: null, answer: "", error: "" }, true), undefined);
   assert.equal(boardResult(undefined, false), undefined);
 });
@@ -258,6 +259,18 @@ test("a message the person sends ends the board at once, and an unchanged transc
   assert.equal(boardOf(f.sessions), undefined);
 });
 
+test("a message the bridge refused has answered nothing: the question and its replies stay", async t => {
+  const f = bridgeFixture(t, { failSend: true });
+  f.sessions.log(bridgeId);
+  environmentSession(f);
+  fs.appendFileSync(f.file, line(human("Go", "u2")) + line(closing({ recap: "Fixed.", ask: "Next?", actions: [{ label: "Go on" }] })));
+  f.sessions.markUnread(bridgeId);
+  f.advance(); await f.sessions.pollDesktop(); await settle();
+  assert.equal(boardOf(f.sessions)?.wrap?.replies.length, 1);
+  await assert.rejects(async () => f.sessions.send(bridgeId, "reply", "Go on"));
+  assert.equal(boardOf(f.sessions)?.wrap?.replies.length, 1);
+});
+
 /** A phone's own session, driven by a script: each turn yields what `turn` gives for its number. */
 function hosted(t: TestContext, turn: (n: number, ask: CanUseTool, signal: AbortSignal) => AsyncIterable<Record<string, unknown>>) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-host-"));
@@ -355,6 +368,13 @@ test("the app-state view carries the board too, and only a client that asked get
   assert.equal(phone("appStateV1", "boardV1").board, undefined);
   report("idle");
   assert.equal(phone("appStateV1", "boardV1").board, undefined, "read at the computer");
+  // The app already lists the turn's end while the engine's file still says that it runs.
+  f.write(said("Second answer", "a2"));
+  f.status("busy");
+  report("unread");
+  await f.poll();
+  assert.equal(phone("appStateV1", "boardV1").state, "idle");
+  assert.deepEqual(phone("appStateV1", "boardV1").board, { answer: "Second answer" });
 });
 
 test("a routine's passive end carries no board, one that waits does", () => {
@@ -387,6 +407,43 @@ test("earlier turns a reconnect appended again do not take the newest end's plac
   f.write(dated(human("More", "u3"), 7), dated(said("More done.", "a3"), 8));
   await f.poll();
   assert.deepEqual(f.row().board, { answer: "More done." });
+});
+
+test("what a reconnect appended again before this computer first read the session is not its newest end", async t => {
+  const old = [dated(human("Publish?", "u1b"), 1), dated(closing({ recap: "Old.", ask: "Publish now?", actions: [{ label: "Publish", message: "Publish it" }] }), 3), dated(apiError, 4)];
+  const f = listed(t, [...old, dated(human("Yes", "u2"), 5), dated(said("Shipped.", "a2"), 6), ...old.map(value => ({ ...value, slug: "moved" }))]);
+  await f.end();
+  assert.deepEqual(f.row().board, { answer: "Shipped." });
+});
+
+test("a copied turn whose prompt was first written above what is read back takes nothing from the answer", async t => {
+  const long = Array.from({ length: 200 }, (_, i) => ({ type: "attachment", uuid: `long-${i}`, timestamp: at(10), attachment: { type: "file", text: "x".repeat(2000) } }));
+  const asked = dated(human("Do it all", "u2"), 5), answered = dated(said("All done.", "a2"), 12);
+  const f = listed(t, [asked, ...long, answered, { type: "bridge-session" }, asked, answered]);
+  await f.end();
+  assert.deepEqual(f.row().board, { answer: "All done." });
+  // One typed as long ago, but new: a turn follows it.
+  f.write(dated(human("Typed long ago", "u3"), 6), dated(said("And that.", "a3"), 14));
+  await f.poll();
+  assert.deepEqual(f.row().board, { answer: "And that." });
+});
+
+test("a turn the API failed says so on the board, whatever the list calls its end", async t => {
+  const f = listed(t, [said("Working on it.", "a1"), apiError]);
+  await f.end();
+  assert.equal(f.row().attention?.reason, "finished");
+  assert.deepEqual(f.row().board, { error: "API Error: 500" });
+});
+
+test("a worker's report does not take away an answer nobody has read", async t => {
+  const f = listed(t, [said("The plan is ready.", "a1")]);
+  await f.end();
+  f.write(human("<task-notification><task-id>w</task-id><status>completed</status></task-notification>", "n1"));
+  await f.poll();
+  assert.deepEqual(f.row().board, { answer: "The plan is ready." });
+  f.write(said("The worker is done too.", "a2"));
+  await f.poll();
+  assert.deepEqual(f.row().board, { answer: "The worker is done too." });
 });
 
 test("a message delivered long after it was typed still ends the question before it", async t => {
@@ -438,6 +495,26 @@ test("an acknowledgement that comes after the answer is written does not hide th
   assert.deepEqual(f.row().board, { answer: "Short." });
   await f.poll();
   assert.deepEqual(f.row().board, { answer: "Short." });
+});
+
+test("word that a message arrived, later than its answer and the poll that read it, leaves the answer", async t => {
+  const f = listed(t, [dated(said("First.", "a1"), 2)]);
+  await f.end();
+  f.write(dated(human("Again", "u2"), 5), dated(said("Short.", "a2"), 6));
+  await f.poll();
+  const arrived = (sentAt: number) => (f.sessions as unknown as { personMessage(id: string, sentAt: number): void }).personMessage(MAC, sentAt);
+  arrived(Date.parse(at(4)));
+  assert.deepEqual(f.row().board, { answer: "Short." });
+  arrived(Date.parse(at(7)));
+  assert.equal(f.row().board, undefined, "one sent after it answers it");
+  // A question it ended on is as new: it goes on waiting for the person.
+  f.status("busy");
+  f.write(dated(human("Go on", "u3"), 8), dated(closing({ recap: "Done.", ask: "Ship it?", blocked: true }), 9));
+  await f.end();
+  assert.equal(f.row().attention?.reason, "question");
+  arrived(Date.parse(at(8)));
+  assert.equal(f.row().attention?.reason, "question");
+  assert.equal(f.row().board?.wrap?.ask, "Ship it?");
 });
 
 test("an acknowledgement with no end held marks nothing", async t => {

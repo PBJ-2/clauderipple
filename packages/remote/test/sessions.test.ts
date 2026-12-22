@@ -2043,7 +2043,10 @@ for (const applied of [false, true]) test(`environment plan mode ${applied ? "co
   assert.equal(sends, applied ? 1 : 0);
   const queued = f.sessions.summaryOf(id)?.queue ?? [];
   if (applied) assert.equal(queued.length, 0);
-  else assert.match(queued[0]?.error ?? "", /권한 모드를 Claude 앱에 적용하지 못해/);
+  else {
+    assert.match(queued[0]?.error ?? "", /권한 모드를 Claude 앱에 적용하지 못해/);
+    assert.match(f.sessions.list().find(s => s.id === id)?.board?.error ?? "", /권한 모드를 Claude 앱에 적용하지 못해/, "and the first screen says why, though the app has no transcript of it");
+  }
 });
 
 test("a withheld first message is held to its mode on every retry, and a refused Send Now leaves the rest of the queue held", async t => {

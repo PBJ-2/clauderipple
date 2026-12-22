@@ -1421,9 +1421,12 @@ export class Sessions {
   /** Where a session's latest turn is written: a Claude app session's transcript, or the host's own log of one it runs. */
   private endSource(id: string): { source: string; log?: EventLog } | undefined {
     const r = this.records.get(id);
-    if (r && !r.desktopBridge) { const log = this.log(id); return { source: log.epoch, log }; }
     const desktopId = r?.sdkSessionId ?? id;
-    return this.desktop?.has(desktopId) ? { source: desktopId } : undefined;
+    if ((!r || r.desktopBridge) && this.desktop?.has(desktopId)) return { source: desktopId };
+    if (!r) return undefined;
+    // Also for one the Claude app was asked to run that has no transcript: why it did not start is only here.
+    const log = this.log(id);
+    return { source: log.epoch, log };
   }
 
   /** Reads how the session's latest turn ended, unless what was read (or moved past) already covers it. Whether that changed. */
@@ -1452,7 +1455,8 @@ export class Sessions {
         const said = this.desktop!.lastWords(from.source);
         time = wrap?.at !== undefined && said.at !== undefined ? Math.max(wrap.at, said.at) : wrap?.at ?? said.at;
         // A turn the API failed ends on the CLI's own line with the error as its text (DesktopSessions.turnOutcome).
-        end = { wrap, answer: said.text, error: said.error || (this.desktop!.turnOutcome(from.source) === false ? said.text : "") };
+        const failed = this.desktop!.turnOutcome(from.source) === false;
+        end = { wrap, answer: said.text, error: said.error || (failed ? said.text : ""), ...(failed ? { failed } : {}) };
       }
       // A Remote Control reconnect appends earlier turns again under their old times (LineCopies): an end written before
       // the one held is not the newest, and one no newer than an answered end is that end again.
@@ -1496,8 +1500,9 @@ export class Sessions {
     const listed = new Set<string>();
     for (const s of sessions) {
       listed.add(s.id);
-      if (BUSY.has(s.state)) { this.endStarted(s.id); continue; }
       const view = s[APP_VIEW];
+      // The phone's list has the app's word for the state where there is one; the engine's may trail it.
+      if (BUSY.has((view ?? s).state)) { this.endStarted(s.id); continue; }
       if (s.archived || !(s.attention || s.unread || view?.attention || view?.unread || this.attention.has(s.id))) continue;
       if (this.readEnd(s.id)) changed = true;
     }
@@ -2102,8 +2107,13 @@ export class Sessions {
 
   /** The person sent this session a message: the previous turn's status line is over, and a question
    * that turn left is answered by whatever they typed. The size stays, so the still-unchanged
-   * transcript is not read again for a recap the person has already moved past. */
-  private personMessage(id: string): void {
+   * transcript is not read again for a recap the person has already moved past. `sentAt`: when it went to the session,
+   * where the word that it arrived can come late: the turn it started may have ended by then, and what that left is new. */
+  private personMessage(id: string, sentAt?: number): void {
+    if (sentAt !== undefined && this.ends.get(id)?.end) {
+      this.readEnd(id, true);
+      if ((this.ends.get(id)?.time ?? -Infinity) > sentAt) return;
+    }
     this.askedWrapUps.delete(id);
     this.blockedQuestions.delete(id);
     let changed = this.endAnswered(id);
@@ -4272,7 +4282,7 @@ export class Sessions {
       const key = `send:${id}:${offer.itemId}`;
       // The fingerprint a resend of this id is compared with is the message as the phone sent it (a photo's blob ids are 36 long).
       if (this.receipts.status(key) === null) this.receipts.begin(key, id, sendFingerprint(queued?.text ?? offer.text, (queued?.attachments ?? []).map(a => ({ blob: "x".repeat(36), name: a.name, mediaType: a.mediaType }))));
-      this.personMessage(id);
+      this.personMessage(id, offer.offeredAt);
       // A recordless session is a rebuilt transcript snapshot, not a host-owned event log.
       // Its user event must come from the app: appending here would duplicate it until rebuild.
       if (this.records.has(id) && !this.seen(id, offer.itemId)) {
@@ -5459,7 +5469,7 @@ export class Sessions {
     }
     if (!r.desktopBridge) this.rebaseDesktop(r);
     if (this.seen(id, clientMsgId)) return id;
-    this.personMessage(id);
+    const sentAt = this.now();
     // Re-store in the current epoch; the local event must never point at deleted upload blobs.
     if (Array.isArray(converted.content)) {
       let index = 0;
@@ -5484,6 +5494,8 @@ export class Sessions {
       throw error;
     }
     this.noteBridge(bridgeId, null);
+    // Not before the bridge took it: a refused message has answered nothing.
+    this.personMessage(id, sentAt);
     this.bridgeRunning.set(bridgeId, this.now());
     // The durable user event also deduplicates the desktop transcript's echo by uuid. `src` records
     // that the uuid itself was shown, so a reconnect that later re-appends the echo line cannot put

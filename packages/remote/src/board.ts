@@ -10,8 +10,8 @@ export const BOARD_LIMITS = { title: 200, detail: 600, detailLines: 12, answer: 
 
 /** An open request `decide` would take from the phone. `atComputer`: one only the Claude app can answer (a session offer). */
 export interface BoardRequest { id: string; tool: string; summary: string; input: unknown; atComputer?: boolean }
-/** How the latest turn ended: its closing box, otherwise its last answer, and why it failed. */
-export interface TurnEnd { wrap: WrapUpFields | null; answer: string; error: string }
+/** How the latest turn ended: its closing box, otherwise its last answer, and why it failed. `failed`: its own record says that it did, whatever the list has it as. */
+export interface TurnEnd { wrap: WrapUpFields | null; answer: string; error: string; failed?: true }
 
 type Approval = NonNullable<SessionBoard["approval"]>;
 
@@ -83,14 +83,14 @@ export function boardWrap(wrap: WrapUpFields | null): SessionBoard["wrap"] {
 
 /** The end of a turn cut to what a board shows of it, so the cache never holds a whole answer. */
 export function boardEnd(end: TurnEnd): TurnEnd {
-  return { wrap: boardWrap(end.wrap) ? end.wrap : null, answer: pushLine(end.answer, BOARD_LIMITS.answer), error: cut(end.error.replace(/\s+/g, " ").trim(), BOARD_LIMITS.error) };
+  return { wrap: boardWrap(end.wrap) ? end.wrap : null, answer: pushLine(end.answer, BOARD_LIMITS.answer), error: cut(end.error.replace(/\s+/g, " ").trim(), BOARD_LIMITS.error), ...(end.failed ? { failed: true } : {}) };
 }
 
 /** The board of an ended turn nobody has read; undefined when nothing is known of its end. */
 export function boardResult(end: TurnEnd | null | undefined, failed: boolean): SessionBoard | undefined {
   if (!end) return undefined;
   const wrap = boardWrap(end.wrap);
-  const error = failed ? end.error : "";
+  const error = failed || end.failed ? end.error : "";
   // A failed turn's last words are what it was doing, or the error itself again: the reason says it alone.
   const answer = wrap || error ? "" : end.answer;
   if (!wrap && !error && !answer) return undefined;

@@ -510,8 +510,8 @@ function lineFingerprint(r: RecordValue): number {
  */
 class LineCopies {
   private versions = new Map<string, Set<number>>();
-  copy(line: string): boolean {
-    const r = record(line);
+  copy(line: string): boolean { return this.copyOf(record(line)); }
+  copyOf(r: RecordValue | null): boolean {
     const src = str(r?.uuid);
     if (!r || src === "") return false;
     const hash = lineFingerprint(r);
@@ -1582,6 +1582,30 @@ export class DesktopSessions {
     try { return fs.fstatSync(fd).size; } finally { fs.closeSync(fd); }
   }
 
+  /** The main conversation in the tail window, as it was first written. A Remote Control reconnect appends a block of it
+   * once more under its old uuids and times (LineCopies), and what that says must not pass for the newest words. A line is
+   * such a copy when the window holds its first writing, or when it is older than the window: that stands above it. Only a
+   * prompt can be both older and new, typed long before its turn came; then nothing old follows it. */
+  private *recentLines(fd: number): Generator<RecordValue> {
+    const copies = new LineCopies();
+    const time = (r: RecordValue): number => typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN;
+    const lines = windowLines(fd, fs.fstatSync(fd).size, true).map(record).filter(r => r !== null && r.isSidechain !== true && r.isMeta !== true) as RecordValue[];
+    const from = lines.map(time).find(Number.isFinite) ?? -Infinity;
+    let typed: RecordValue | null = null;
+    for (const r of lines) {
+      const at = time(r);
+      const copy = copies.copyOf(r);
+      const old = copy || at < from;
+      if (typed && (old || Number.isFinite(at))) {
+        if (!old) yield typed;
+        typed = null;
+      }
+      if (!old) yield r;
+      else if (!copy && humanPrompt(r)) typed = r;
+    }
+    if (typed) yield typed;
+  }
+
   /** Whether the transcript's newest turn ended ok, from the tail window; null when nothing in it
    * says. A Mac session the host is not tailing offers no other word on how its turn ended, so this
    * is what turns an alert's "finished" into "failed"; anything unreadable stays null and the caller
@@ -1596,9 +1620,7 @@ export class DesktopSessions {
     try {
       let outcome: boolean | null = null;
       let apiError = false;
-      for (const line of windowLines(fd, fs.fstatSync(fd).size, true)) {
-        const r = record(line);
-        if (!r || r.isSidechain === true || r.isMeta === true) continue;
+      for (const r of this.recentLines(fd)) {
         if (r.type === "result") { outcome = r.subtype === "success" && r.is_error !== true; apiError = false; }
         else if (r.type === "system" && r.subtype === "turn_duration") { outcome = true; apiError = false; }
         else if (r.type === "assistant") apiError = r.isApiErrorMessage === true;
@@ -1618,9 +1640,7 @@ export class DesktopSessions {
     try { fd = this.open(source.file); } catch (error) { if (missing(error)) return null; throw error; }
     try {
       let found: TurnWrapUp | null = null;
-      for (const line of windowLines(fd, fs.fstatSync(fd).size, true)) {
-        const r = record(line);
-        if (!r || r.isSidechain === true || r.isMeta === true) continue;
+      for (const r of this.recentLines(fd)) {
         if (humanPrompt(r)) { found = null; continue; }
         const content = object(r.message)?.content;
         const blocks = Array.isArray(content) ? content : [];
@@ -1649,10 +1669,10 @@ export class DesktopSessions {
     const fd = this.open(source.file);
     try {
       let answer = "", error = "", at = NaN;
-      for (const line of windowLines(fd, fs.fstatSync(fd).size, true)) {
-        const r = record(line);
-        if (!r || r.isSidechain === true || r.isMeta === true) continue;
-        if (prompt(r)) { answer = ""; error = ""; at = NaN; }
+      for (const r of this.recentLines(fd)) {
+        if (prompt(r)) error = "";
+        // A worker's report starts a turn too, but the person has not moved past the words before it.
+        if (humanPrompt(r)) { answer = ""; at = NaN; }
         if (r.type === "assistant") {
           const content = object(r.message)?.content;
           const value = Array.isArray(content) ? content.flatMap(b => {
