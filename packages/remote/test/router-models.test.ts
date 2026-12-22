@@ -20,3 +20,9 @@ test("a declared anthropic provider's own models are used instead", () => {
   const groups = groupModels({ models: [{ model: "claude-opus-5-5", provider: "anthropic", name: "Opus 5.5", judgeOnly: false }], providers: [{ name: "anthropic", type: "anthropic", usable: true }] }, levels);
   assert.deepEqual(groups.map(g => g.models.map(m => m.model)), [["claude-opus-5-5"]]);
 });
+
+test("providers people know by another spelling get it, and one without a label keeps its key", () => {
+  const names = ["minimax", "antigravity", "my-provider"];
+  const groups = groupModels({ models: names.map(provider => ({ model: `${provider}-m`, provider, name: "M", judgeOnly: false })), providers: names.map(name => ({ name, type: "openai-compatible", usable: true })) }, levels);
+  assert.deepEqual(groups.map(g => g.label), ["Claude", "MiniMax", "Antigravity", "my-provider"]);
+});

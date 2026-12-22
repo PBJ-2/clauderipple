@@ -7,6 +7,7 @@ const EFFORTS: readonly Effort[] = ["none", "minimal", "low", "medium", "high", 
 const LABELS: Record<string, string> = {
   chatgpt: "ChatGPT", anthropic: "Claude", openrouter: "OpenRouter", deepseek: "DeepSeek",
   "opencode-go": "OpenCode Go", "opencode-zen": "OpenCode Zen", "google-gemini": "Google Gemini",
+  minimax: "MiniMax", antigravity: "Antigravity",
 };
 
 interface ModOptions {
