@@ -15,8 +15,8 @@
 사용자에게 Node 24가 필요하지만, 설치 스크립트가 없으면 대신 깔아 줍니다.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.90/scripts/install.sh | sh   # macOS
-irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.90/scripts/install.ps1 | iex        # Windows
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.91/scripts/install.sh | sh   # macOS
+irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.91/scripts/install.ps1 | iex        # Windows
 ```
 
 `scripts/install.sh`와 `scripts/install.ps1`은 GitHub raw로 그대로 제공되므로 별도 호스팅이 없습니다.

@@ -276,19 +276,19 @@ Claudeアプリのセッション連携はmacOSとWindowsで利用でき、コ�
 **macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.90/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.91/scripts/install.sh | sh
 ```
 
 **Windows**（PowerShell）
 
 ```powershell
-irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.90/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.91/scripts/install.ps1 | iex
 ```
 
 **Linux**（systemdのあるデスクトップセッション）
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.90/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.91/scripts/install.sh | sh
 ```
 
 ルーターはユーザー単位のsystemdサービスとして動きます。状態は`systemctl --user status clauderipple`で、出力内容は`journalctl --user -u clauderipple`で確認できます。ピッカーモードでは、Chromiumが読むNSSデータベース（`~/.pki/nssdb`。自分のユーザーのみ、sudo不要）でローカルCAを信頼させるため、`certutil`が必要です。`clauderipple picker on`の前に`sudo apt install libnss3-tools`（Fedoraでは`sudo dnf install nss-tools`）を実行してください。

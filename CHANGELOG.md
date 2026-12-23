@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.91 — 2026-12-23
+
+### Fixed
+
+- **Automatic effort works on Opus 5.6 and Sonnet 5.6.** The mod showed "Paused" on both, because its
+  list of models that keep the prompt cache across an effort change stopped at 5.5. Both were measured
+  to keep it. A later 5.x release of these families no longer pauses Auto.
+- **A last line with just the level, such as "추론 최대", sets the effort for that message** even when
+  the judge model does not answer.
+- **Opus 5.6 and Sonnet 5.6 have a cost.** They were missing from the price table and from the model
+  lists shown when Anthropic's own list cannot be read.
+- **The phone shows a time under a minute as "now" in English.**
+
 ## 0.12.90 — 2026-12-23
 
 The computer's side of Ripple Remote 1.0.24, coming to the App Store and Google Play, whose first
