@@ -95,8 +95,8 @@ export function explicitEffortRequest(text: string): Asked | undefined {
  * Any other request ("추론 엑하") is for its own turn.
  */
 export function wantsLastingEffort(text: string): boolean {
-  return text.split(/(?<=[?？.!。\n])\s*/).some(sentence => mightAskEffort(sentence) && !NEGATION.test(sentence) &&
-    /앞으로|이제부터|지금부터|이\s*세션|세션\s*(?:전체|내내)|항상|고정|유지|\balways\b|\bfrom now on\b|\b(?:whole|entire|this) session\b|\bkeep\b/i.test(sentence))
+  return text.split(/(?<=[?？.!。\n])\s*/).some(sentence => mightAskEffort(sentence) && !NEGATION.test(sentence) && !QUESTION.test(sentence) &&
+    /앞으로|이제부터|지금부터|이\s*세션|세션\s*(?:전체|내내)|항상|고정|유지|기본\s*(?:값|으로)|\balways\b|\bpermanently\b|\bby default\b|\bdefault (?:effort|reasoning|thinking)\b|\bfrom now on\b|\b(?:whole|entire|this) session\b|\bkeep\b/i.test(sentence))
 }
 
 /** A terse continuation usually carries no new scope; answers to questions are handled separately. */

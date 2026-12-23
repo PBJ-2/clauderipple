@@ -2285,6 +2285,10 @@ test('a level asked for in chat is for its own turn: Claude setting its session 
   expect(sent.map(s => s.effort)).toEqual(['xhigh', 'xhigh'])
   expect(reached).toEqual([])
   expect(b.router().settings.effortAuto).not.toBe(false)
+  // A turn that a background task's notice starts is not the one that asked.
+  await $.turn.complete({ turnId: 'turn-1', answer: 'Done.', reason: 'answer', durationMs: 1000, isAborted: false })
+  await step($)
+  expect(sent.at(-1)?.effort).toBe('high')
   // Another session's level, and a level the person asked to keep, are the app's to set.
   await call('local_other')
   await submit($, '앞으로 추론 엑하로 고정해 줘')
@@ -2304,6 +2308,11 @@ test('with Auto off a level asked for in chat still lasts one turn, then the app
   await step($)
   expect(sent.map(s => s.effort)).toEqual(['xhigh', 'medium'])
   expect(judges.length).toBe(0)
+  // The app's own picker wins over the level asked for in chat.
+  await submit($, '추론 엑하')
+  await step($, 'claude-opus-5-5', 'low')
+  await step($, 'claude-opus-5-5', 'low')
+  expect(sent.slice(2).map(s => s.effort)).toEqual(['low', 'low'])
 })
 
 test('a judge that answered "none" is not overridden by the text check, so a question about the level changes nothing', async ($, on) => {

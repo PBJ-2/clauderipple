@@ -222,8 +222,8 @@ test('the deterministic check reads unambiguous requests only, and the last inst
 })
 
 test('a level is for its own turn unless the sentence that names it asks for it to stay', () => {
-  for (const text of ['추론 엑하', '계속 진행해\n추론 엑하', '앞으로 이렇게 해 줘.\n추론 최대', '이 세션 기록을 봐 줘\n추론 엑하', 'keep going\nuse max effort']) assert.equal(wantsLastingEffort(text), false, text)
-  for (const text of ['앞으로 추론 엑하로 해', '이 세션은 추론 강도 최대로', '추론 엑하로 고정', 'from now on use max effort']) assert.equal(wantsLastingEffort(text), true, text)
+  for (const text of ['추론 엑하', '계속 진행해\n추론 엑하', '앞으로 이렇게 해 줘.\n추론 최대', '이 세션 기록을 봐 줘\n추론 엑하', 'keep going\nuse max effort', 'Why is effort always high? Use max effort for this review']) assert.equal(wantsLastingEffort(text), false, text)
+  for (const text of ['앞으로 추론 엑하로 해', '이 세션은 추론 강도 최대로', '추론 엑하로 고정', 'from now on use max effort', 'make high the default reasoning effort']) assert.equal(wantsLastingEffort(text), true, text)
 })
 
 test('a judge that answered decides: "none" is not overridden by the text check, which only covers a judge without an answer', () => {

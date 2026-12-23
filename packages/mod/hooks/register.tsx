@@ -565,7 +565,10 @@ async function saveSettings($: EngineInterface, s: Settings, baseline?: Settings
     return true
   } catch (error) { await routerSettingsDown($, error); return false }
 }
+/** The turn whose message asked for a level is over: a turn that no message of the person's starts (a background task's notice) does not take it. */
+let askedSpent = false
 async function installPick($: EngineInterface, value: Pick): Promise<void> {
+  askedSpent = false
   carriedPick = false
   await update($, pick, () => value)
   // The shared store carries the last pick into a brand-new chat as a starting effort; a level the
@@ -3688,6 +3691,7 @@ async function prepareStep($: EngineInterface, e: TurnStepInput): Promise<TurnSt
   }
   if (!changedModel && oldEffort !== null && e.effort !== undefined && oldEffort !== e.effort) {
     await update($, appEffort, () => e.effort ?? null)
+    await update($, turnEffort, () => null)
     await saveSettings($, { ...s, effortAuto: false })
     const level = effortOf(e.effort)
     if (level) await installPick($, { effort: level, by: 'manual', why: t(language, 'toasts.appEffortChanged'), at: await $.clock.now() })
@@ -3703,7 +3707,7 @@ async function prepareStep($: EngineInterface, e: TurnStepInput): Promise<TurnSt
   if (!safe || !p || (!s.effortAuto && p.by !== 'manual')) return e
   const saving = s.effortAuto && (await read($, saveUntil) ?? 0) > await $.clock.now()
   // A requested level is applied as asked: a save-mode cap on it lifts when save mode ends.
-  const level = p.asked && p.asked !== 'auto' ? p.asked : p.effort
+  const level = p.asked && p.asked !== 'auto' ? askedSpent && s.effortAuto ? bounded(p.asked, s.floor, s.ceiling) : p.asked : p.effort
   return { ...e, effort: saving && EFFORTS.indexOf(level) > EFFORTS.indexOf('medium') ? 'medium' : level }
 }
 
@@ -4360,6 +4364,7 @@ export const register: Register = on => {
       } else if (!forking) {
         if (await read($, busy)) await update($, busy, () => false)
         if (await read($, turnEffort)) await update($, turnEffort, () => null)
+        askedSpent = true
         const held = await read($, heldPick)
         if (held && (await currentSettings($)).effortAuto) await installPick($, held)
         await update($, heldPick, () => null)
