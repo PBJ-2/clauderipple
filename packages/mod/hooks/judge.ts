@@ -50,13 +50,19 @@ const KOREAN_ORDER = '해|바꿔|바꾸|올려|내려|맞춰|맞추|설정|변�
 /**
  * Fallback for a judge that failed, timed out or does not report `asked`; whenever the judge answered,
  * its answer decides (choosePick). A level counts only as an instruction about the agent's own effort:
- * a bare `<level>으로 (해줘)` as the whole message, or an effort word with a level in an imperative or
+ * a bare `<level>으로 (해줘)` as the whole message, a last line of just an effort word and a level
+ * (`추론 최대`), or an effort word with a level in an imperative or
  * target form (`추론 강도 매우 높음으로`, `set effort to high`, `use max effort`). Questions, other
  * uses of a level word (code, config, sorting) and descriptions (`중간으로 갔지`) never count.
  * The last instruction in the message wins.
  */
 export function explicitEffortRequest(text: string): Asked | undefined {
   const body = text.trim()
+  // A last line that is only an effort word and a level ("추론 최대") is an order whatever the task above it says.
+  const last = body.split('\n').at(-1)!.trim()
+  for (const [level, source] of LEVEL_PATTERNS) {
+    if (new RegExp(`^(?:추론|생각|사고)\\s*(?:강도|수준|레벨)?\\s*(?:은|는|을|를)?\\s*(?:${source})(?:으로|로)?[\\s.!]*$`, 'i').test(last)) return level
+  }
   if (!body || OTHER_USE.test(body)) return undefined
   if (/^x-?high[\s.!]*$/i.test(body)) return 'xhigh'
   for (const [level, source] of LEVEL_PATTERNS) {
@@ -341,11 +347,6 @@ export function choosePick(input: { verdict?: Verdict; text: string; current?: P
 }
 
 /**
- * Models whose prompt cache survives an effort change. Fable 5.2 was measured on 2026-11-12 with
- * Claude Code 2.1.321 -p: low→max and high→medium on a resumed session wrote 14 and 17 tokens of
- * cache against ~60k read (a plain resume without an effort change rewrites ~22k by itself).
- */
-/**
  * An Antigravity agent model (`agy-…`, maybe `@effort`, `[1m]`). The agent keeps its own conversation
  * and context; Claude Code's cache keep-warm and its idle compaction have nothing to serve there.
  */
@@ -369,6 +370,16 @@ export function modeReportDue(model: string | null | undefined, now: ModeReport,
   return !last || last.session !== now.session || last.mode !== now.mode || last.turnId !== now.turnId || now.at - last.at >= 5 * 60_000
 }
 
+/**
+ * Models whose prompt cache survives an effort change. Fable 5.2 was measured on 2026-11-12 with
+ * Claude Code 2.1.321 -p: low→max and high→medium on a resumed session wrote 14 and 17 tokens of
+ * cache against ~60k read (a plain resume without an effort change rewrites ~22k by itself).
+ * Opus 5.6 and Sonnet 5.6 were measured on 2026-12-23 with Claude Code 2.1.354: high→max→medium→high
+ * wrote 14 to 31 tokens against ~88k read. The API documents per-message effort, which keeps the
+ * cached prefix, for every one of these. A list of exact versions paused Auto on each new release
+ * (Fable 5.2, then Opus 5.6 two days after it came out), so a later 5.x of a measured family is
+ * taken to keep it too; another major version waits for a measurement.
+ */
 export function isCacheSafeModel(modelId: string): boolean {
-  return /(?:(?:opus|sonnet|haiku)-5-5|fable-5-2)(?:$|[^\d])/.test(modelId)
+  return /(?:(?:opus|sonnet|haiku)-5-[5-9]|fable-5-[2-9])(?:$|[^\d])/.test(modelId)
 }

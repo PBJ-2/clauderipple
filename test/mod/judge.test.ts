@@ -167,9 +167,10 @@ test('floor wins inverted ceiling, save wins floor, and reasons explain final ch
   assert.deepEqual(finalEffort(verdict, { ...DEFAULTS, floor: 'max', ceiling: 'low' }, true), { effort: 'medium', why: 'save mode' })
 })
 
-test('only the measured models (5.5 Claude families, Fable 5.2) are cache-safe', () => {
-  for (const id of ['claude-opus-5-5', 'claude-sonnet-5-5-20261001', 'haiku-5-5', 'claude-fable-5-2', 'claude-fable-5-2[1m]']) assert.equal(isCacheSafeModel(id), true)
-  for (const id of ['claude-fable-5-1', 'claude-fable-5-20', 'claude-mythos-5-1', 'claude-opus-4-6', 'gpt-6-1-sol', 'claude-sonnet-5-50', 'sonnet']) assert.equal(isCacheSafeModel(id), false)
+test('the measured Claude families are cache-safe from the version measured, later 5.x releases included', () => {
+  for (const id of ['claude-opus-5-5', 'claude-sonnet-5-5-20261001', 'haiku-5-5', 'claude-fable-5-2', 'claude-fable-5-2[1m]',
+    'claude-opus-5-6', 'claude-opus-5-6[1m]', 'claude-sonnet-5-6', 'anthropic#f952fac6:claude-opus-5-6', 'claude-opus-5-7', 'claude-fable-5-3']) assert.equal(isCacheSafeModel(id), true)
+  for (const id of ['claude-fable-5-1', 'claude-fable-5-20', 'claude-mythos-5-1', 'claude-opus-4-6', 'gpt-6-1-sol', 'claude-sonnet-5-50', 'claude-opus-5', 'claude-opus-5-20261221', 'claude-opus-6-5', 'sonnet']) assert.equal(isCacheSafeModel(id), false)
 })
 
 test('an Antigravity agent model is the agy- prefix, with or without an effort', () => {
@@ -206,11 +207,14 @@ test('the deterministic check reads unambiguous requests only, and the last inst
     ['추론 강도 낮음으로', 'low'], ['매우높음으로', 'xhigh'], ['높음으로 해줘', 'high'], ['xhigh', 'xhigh'], ['effort xhigh', 'xhigh'],
     ['set the reasoning effort to extra high', 'xhigh'], ['use max effort please', 'max'],
     ['추론 강도 자동으로 돌려줘', 'auto'], ['effort to auto', 'auto'],
+    // The owner's own form (2026-12-23): the task, then a last line of just the level.
+    ['추론 최대', 'max'], ['판매량이 안 나와서 대책 좀 생각해봐\n\n추론 최대', 'max'], ['이 코드 파일 고쳐줘\n추론강도 매우 높음', 'xhigh'],
   ] as const) assert.equal(explicitEffortRequest(text), level, text)
   // A question, a complaint, or a level word in another sense is not an instruction.
   for (const text of ['추론강도가 왜 중간으로갔지', '추론 강도가 지금 얼마야?', '우선순위 높음으로 표시된 이슈를 고쳐줘', '이 값이 높음이면 어떻게 돼?', 'the priority is high', 'a high level overview of max_tokens',
     '더 깊이 생각해 줘', 'think harder', '최대한 빨리 해줘', '최대로', 'high',
     'Why did you use max effort?', 'Why did you use max effort', 'Set effort to high in the config file', '추론 강도 높음으로 정렬', '높음으로 정렬해줘',
+    '추론 최대\n이게 왜 안 되지?', '추론 최대라고 적었는데도 안 되네', '추론 최대?', '추론 최대 토큰 수를 늘려줘',
     '설정 파일에서 effort를 high로 바꿔', 'sort by effort high', '코드에서 effort max로 해줘',
     // Ruled out or described, not asked for.
     'Do not use max effort', "don't use max effort", '추론 강도 최대로 하지 마', '추론 강도 최대로 말고 높음 정도면 돼', 'The log says effort: max',
