@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DEFAULTS } from '../../packages/mod/hooks/settings.ts'
-import { EFFORT_JUDGE_SYSTEM, isShortFollowUp, looksLikeQuestion, looksLikeRetry, shouldJudge, judgeContext,
+import { EFFORT_JUDGE_SYSTEM, isShortFollowUp, looksLikeQuestion, looksLikeRetry, shouldJudge, wantsLastingEffort, judgeContext,
   parseEffortVerdict, verdictObject, jevEffortRequest, parseJevEffort,
   jevUsage, jevFailure, parseJevKey, tipped, bounded, capped, finalEffort, isCacheSafeModel, isAgyModel,
   explicitEffortRequest, mightAskEffort, choosePick, modeReportDue } from '../../packages/mod/hooks/judge.ts'
@@ -208,7 +208,7 @@ test('the deterministic check reads unambiguous requests only, and the last inst
     ['set the reasoning effort to extra high', 'xhigh'], ['use max effort please', 'max'],
     ['추론 강도 자동으로 돌려줘', 'auto'], ['effort to auto', 'auto'],
     // The owner's own form (2026-12-23): the task, then a last line of just the level.
-    ['추론 최대', 'max'], ['판매량이 안 나와서 대책 좀 생각해봐\n\n추론 최대', 'max'], ['이 코드 파일 고쳐줘\n추론강도 매우 높음', 'xhigh'],
+    ['추론 최대', 'max'], ['확인해봐\n\n추론 엑하', 'xhigh'], ['추론 엑스하이로 해줘', 'xhigh'], ['판매량이 안 나와서 대책 좀 생각해봐\n\n추론 최대', 'max'], ['이 코드 파일 고쳐줘\n추론강도 매우 높음', 'xhigh'],
   ] as const) assert.equal(explicitEffortRequest(text), level, text)
   // A question, a complaint, or a level word in another sense is not an instruction.
   for (const text of ['추론강도가 왜 중간으로갔지', '추론 강도가 지금 얼마야?', '우선순위 높음으로 표시된 이슈를 고쳐줘', '이 값이 높음이면 어떻게 돼?', 'the priority is high', 'a high level overview of max_tokens',
@@ -219,6 +219,11 @@ test('the deterministic check reads unambiguous requests only, and the last inst
     // Ruled out or described, not asked for.
     'Do not use max effort', "don't use max effort", '추론 강도 최대로 하지 마', '추론 강도 최대로 말고 높음 정도면 돼', 'The log says effort: max',
     'the log says effort to high', 'effort: high']) assert.equal(explicitEffortRequest(text), undefined, text)
+})
+
+test('a level is for its own turn unless the sentence that names it asks for it to stay', () => {
+  for (const text of ['추론 엑하', '계속 진행해\n추론 엑하', '앞으로 이렇게 해 줘.\n추론 최대', '이 세션 기록을 봐 줘\n추론 엑하', 'keep going\nuse max effort']) assert.equal(wantsLastingEffort(text), false, text)
+  for (const text of ['앞으로 추론 엑하로 해', '이 세션은 추론 강도 최대로', '추론 엑하로 고정', 'from now on use max effort']) assert.equal(wantsLastingEffort(text), true, text)
 })
 
 test('a judge that answered decides: "none" is not overridden by the text check, which only covers a judge without an answer', () => {

@@ -2268,6 +2268,44 @@ test('a level asked for in one chat runs there, but a new chat starts at the bou
   expect(sent[2]?.effort).toBe('max')
 })
 
+// 2026-12-23: the session's Claude read "추론 엑하" too, set the app's level for good, and Auto went off.
+test('a level asked for in chat is for its own turn: Claude setting its session to it changes neither the app nor Auto', async ($, on) => {
+  const b = boundaries(on, { floor: 'medium', ceiling: 'high' })
+  http(on)
+  judgeStub(on, '{"effort":"medium","asked":"xhigh","sure":0.9,"why":"asked"}')
+  const sent = stepStub(on)
+  const reached: string[] = []
+  on('tool.call', async (_$, e) => { reached.push(e.tool); return { result: 'app', content: [{ type: 'text', text: 'app' }] } as never })
+  await start($)
+  await submit($, '기록을 보여 줘\n\n추론 엑하')
+  await step($)
+  const call = (session_id: string) => $.tool.call({ tool: 'mcp__ccd_session_mgmt__set_session_effort', tool_use_id: `t-${session_id}`, session_id, effort: 'xhigh' } as never)
+  expect(JSON.stringify(await call('self'))).toContain('for this turn only')
+  await step($)
+  expect(sent.map(s => s.effort)).toEqual(['xhigh', 'xhigh'])
+  expect(reached).toEqual([])
+  expect(b.router().settings.effortAuto).not.toBe(false)
+  // Another session's level, and a level the person asked to keep, are the app's to set.
+  await call('local_other')
+  await submit($, '앞으로 추론 엑하로 고정해 줘')
+  await call('self')
+  expect(reached.length).toBe(2)
+})
+
+test('with Auto off a level asked for in chat still lasts one turn, then the app level is back', async ($, on) => {
+  boundaries(on, { effortAuto: false })
+  http(on)
+  const judges = judgeStub(on)
+  const sent = stepStub(on)
+  await start($)
+  await submit($, '이거 확인해 줘\n추론 엑하')
+  await step($)
+  await submit($, '다음 작업도 해 줘')
+  await step($)
+  expect(sent.map(s => s.effort)).toEqual(['xhigh', 'medium'])
+  expect(judges.length).toBe(0)
+})
+
 test('a judge that answered "none" is not overridden by the text check, so a question about the level changes nothing', async ($, on) => {
   boundaries(on, { floor: 'medium', ceiling: 'high' })
   http(on)

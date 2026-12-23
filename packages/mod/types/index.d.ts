@@ -623,6 +623,8 @@ declare module 'claude-code' {
       busy: boolean
       decidingSince: number | null
       heldPick: Pick | null
+      /** With Auto off: the level the person asked for in chat, for the running turn only. */
+      turnEffort: Effort | null
       appEffort: Effort | number | null
       modelIs: string | null
       lastRequest: { model: string; appEffort?: string | number; sentEffort?: string | number } | null

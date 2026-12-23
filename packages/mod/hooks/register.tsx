@@ -7,7 +7,7 @@ import { MOD_SETTINGS_SCHEMA_VERSION, RUNG_EFFORT, applySettingsChanges, normali
 import { rungOf, workerLadderLine } from './ladder'
 import { debugText, langFrom, langFromEnv, t } from './i18n'
 import type { Lang } from './i18n'
-import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, modeReportDue, parseEffortVerdict, parseJevEffort, parseJevKey, shouldJudge, type ModeReport } from './judge'
+import { EFFORT_JUDGE_SYSTEM, bounded, choosePick, isAgyModel, isCacheSafeModel, jevEffortRequest, jevFailure, jevUsage, judgeContext, modeReportDue, parseEffortVerdict, parseJevEffort, parseJevKey, explicitEffortRequest, shouldJudge, wantsLastingEffort, type ModeReport } from './judge'
 import { AUTO_DESCRIPTION, NATIVE_AGENTS, TIER_MARKERS, agentProvider, candidateUsable, chatgptUsable, claudeCandidates, ladderOptionsFrom, ladderFallbackModels, ladderPick, liveProviders, markerDomain, modelReason, readMarker, routerModelOptions, resolveClaudeModel, pinnedAccountName, pinnedAccountNames, ruleReason, spawnModel, spawnTitle, titleName, takesOver, tierOf, userSaid, withoutReason, withoutRouting, workerRule, zenJev } from './workers'
 import { BRIDGE_CAPS, DeliveryLedger, IdleAgentPoll, StopLedger, StopTail, bridgeSpawnModelArg, buildBridgePrompt, finishedBridgeOf, isNativeAgent, isWorkerNotice, markFinishedStopped, nativeTalk, noticeJobs, parseBridgeDelivery, parseBridgeNative, parseBridgePoll, parseBridgeQueued, refusalStopped, rememberFinishedBridge, resolveBridgeSubagentType, taskStopEnded, withNativeAgents, type BridgeJobOffer, type FinishedBridge } from './worker-bridge'
 import { MARKER, agentFilePaths, agentModel, ancestorFolders, definedModel, delegationPin as parseDelegationPin, fixSpawn, humanText, pinInstruction, pinSaid } from './worker'
@@ -71,6 +71,7 @@ const deciding = atom({ plugin: 'ripple', key: 'deciding' } as const, false)
 const decidingSince = atom({ plugin: 'ripple', key: 'decidingSince' } as const, null)
 const paused = atom({ plugin: 'ripple', key: 'paused' } as const, false)
 const heldPick = atom({ plugin: 'ripple', key: 'heldPick' } as const, null)
+const turnEffort = atom({ plugin: 'ripple', key: 'turnEffort' } as const, null)
 const appEffort = atom({ plugin: 'ripple', key: 'appEffort' } as const, null)
 const modelIs = atom({ plugin: 'ripple', key: 'modelIs' } as const, null)
 const lastRequest = atom({ plugin: 'ripple', key: 'lastRequest' } as const, null)
@@ -1296,6 +1297,7 @@ async function toggleSave($: EngineInterface): Promise<void> {
   await update($, saveUntil, () => until)
 }
 async function manualPick($: EngineInterface, effort: Effort): Promise<void> {
+  await update($, turnEffort, () => null)
   const language = await read($, lang)
   await saveSettings($, { ...await currentSettings($), effortAuto: false })
   await installPick($, { effort, by: 'manual', why: t(language, 'toasts.yourPick'), at: await $.clock.now() })
@@ -3454,11 +3456,12 @@ async function dashboard($: EngineInterface, working: boolean): Promise<Dashboar
   const agy = await onAgyModel($)
   const pinned = await read($, delegationPin)
   // A save-mode cap on a requested level lifts when save mode ends; prepareStep then sends the asked level, so show it.
-  const lifted = p?.asked && p.asked !== 'auto' && !saving && s.effortAuto && p.by !== 'manual' && p.asked !== p.effort ? p.asked : undefined
+  const once = s.effortAuto ? null : await read($, turnEffort)
+  const lifted = once ?? (p?.asked && p.asked !== 'auto' && !saving && s.effortAuto && p.by !== 'manual' && p.asked !== p.effort ? p.asked : undefined)
   return {
     effort: { level: lifted ?? p?.effort ?? effortOf(await read($, appEffort)) ?? null,
       mode: await read($, deciding) ? 'deciding' : await read($, paused) ? 'paused' : p?.by === 'manual' ? 'manual' : s.effortAuto ? 'auto' : 'off',
-      ...(p?.why ? { why: lifted ? t(await read($, lang), 'toasts.effortAsked') : p.why, by: p.by } : {}), ...(await read($, decidingSince) !== null ? { since: (await read($, decidingSince))! } : {}) },
+      ...(lifted || p?.why ? { why: lifted ? t(await read($, lang), 'toasts.effortAsked') : p!.why, by: p?.by ?? 'manual' } : {}), ...(await read($, decidingSince) !== null ? { since: (await read($, decidingSince))! } : {}) },
     model: await read($, modelIs) ? modelName((await read($, modelIs))!) : null,
     context: await read($, context), cache: await read($, cache), warm: { ...w, on: await keepWarmOn($, s), ...(await read($, warmHere) !== null ? { here: true } : {}) },
     ...(agy ? { agy: true } : {}),
@@ -3695,6 +3698,8 @@ async function prepareStep($: EngineInterface, e: TurnStepInput): Promise<TurnSt
   s = await currentSettings($)
   const p = await read($, pick)
   if (!await read($, busy)) await update($, busy, () => true)
+  const once = await read($, turnEffort)
+  if (safe && !s.effortAuto && once) return { ...e, effort: once }
   if (!safe || !p || (!s.effortAuto && p.by !== 'manual')) return e
   const saving = s.effortAuto && (await read($, saveUntil) ?? 0) > await $.clock.now()
   // A requested level is applied as asked: a save-mode cap on it lifts when save mode ends.
@@ -3912,6 +3917,26 @@ export const register: Register = on => {
     if (!await onAgyModel($)) return { deny: 'This tool is internal to ClaudeRipple and does nothing here.' } as ToolCallResult
     // Does nothing: Claude Code attaches the person's queued message to this result.
     return { result: 'ok', content: [{ type: 'text', text: 'ok' }] } as ToolCallResult
+  })
+  // "추론 엑하" in a message is for that turn, which the mod has already set. The session's Claude read it too and set the
+  // app's level for the whole session with this tool; that looked like the person's own change and turned Auto off
+  // (owner, 2026-12-23). For its own session the call is the turn's level, unless the person asked for it to stay.
+  on('tool.call', { tool: 'mcp__ccd_session_mgmt__set_session_effort' }, async ($, e, next) => {
+    try {
+      const input = e as unknown as { session_id?: unknown; effort?: unknown }
+      const level = effortOf(input.effort)
+      const words = (await read($, heardPrompts)).at(-1) ?? ''
+      if (!e.agentId && input.session_id === 'self' && level && isCacheSafeModel(await $.session.model()) && !wantsLastingEffort(words)) {
+        const s = await currentSettings($)
+        if (!s.effortAuto) await update($, turnEffort, () => level)
+        else if ((await read($, pick))?.asked !== level) {
+          await installPick($, { effort: level, asked: level, by: (await read($, pick))?.by ?? 'jev', why: t(await read($, lang), 'toasts.effortAsked'), at: await $.clock.now() })
+        }
+        const text = `This turn runs at ${level} effort, set by ClaudeRipple for this turn only. The session's own setting is unchanged, and nothing more needs to be done.`
+        return { result: text, content: [{ type: 'text', text }] } as ToolCallResult
+      }
+    } catch (error) { await report($, 'session effort', error) }
+    return next(e)
   })
   // A rewind can keep the same session id while dropping recent instructions. A clear, resume or branch starts
   // another conversation: told here as well as at classic SessionStart, which sec-default sends past this mod where
@@ -4172,6 +4197,12 @@ export const register: Register = on => {
         const eager = eagerNote(await currentSettings($), noted)
         if (eager.noted !== noted) await update($, modeNoted, () => eager.noted)
         note = eager.note
+        // With Auto off nothing judges the message: a level it asks for is applied to its own turn here. One that
+        // is to stay is left to the app's setting.
+        if (!s.effortAuto && own) {
+          const asked = isCacheSafeModel(model) && !wantsLastingEffort(own) ? explicitEffortRequest(own) : undefined
+          if (asked || !e.turnId) await update($, turnEffort, () => asked && asked !== 'auto' ? asked : null)
+        }
       }
       if (shouldJudge({ text: e.text, origin: e.origin.kind, auto: s.effortAuto, modelId: model, hostCommand, current, attachments: e.attachments, assistantTail: assistant })) {
         const now = await $.clock.now()
@@ -4328,6 +4359,7 @@ export const register: Register = on => {
         }
       } else if (!forking) {
         if (await read($, busy)) await update($, busy, () => false)
+        if (await read($, turnEffort)) await update($, turnEffort, () => null)
         const held = await read($, heldPick)
         if (held && (await currentSettings($)).effortAuto) await installPick($, held)
         await update($, heldPick, () => null)

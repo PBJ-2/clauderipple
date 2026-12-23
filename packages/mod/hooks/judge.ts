@@ -24,7 +24,7 @@ function askedAnswer(value: unknown): Asked | undefined {
 }
 
 const LEVEL_PATTERNS: readonly [Effort, string][] = [
-  ['xhigh', '매우\\s*높음|아주\\s*높음|엑스트라\\s*하이|x-?high|extra[\\s-]*high'],
+  ['xhigh', '매우\\s*높음|아주\\s*높음|엑스트라\\s*하이|엑스하이|엑하|x-?high|extra[\\s-]*high'],
   ['max', '최대|맥스|max(?:imum)?'],
   // Not the tail of "매우 높음" or "extra high", which are xhigh.
   ['high', '(?<!매우\\s*)(?<!아주\\s*)높음|(?<!x-?)(?<!extra[\\s-]*)high'],
@@ -88,6 +88,15 @@ export function explicitEffortRequest(text: string): Asked | undefined {
   }
   hits.sort((a, b) => a.at - b.at)
   return hits.at(-1)?.level
+}
+
+/**
+ * The person asks for the level to stay ("앞으로 추론 엑하로", "keep effort at max"), in the sentence that names it.
+ * Any other request ("추론 엑하") is for its own turn.
+ */
+export function wantsLastingEffort(text: string): boolean {
+  return text.split(/(?<=[?？.!。\n])\s*/).some(sentence => mightAskEffort(sentence) && !NEGATION.test(sentence) &&
+    /앞으로|이제부터|지금부터|이\s*세션|세션\s*(?:전체|내내)|항상|고정|유지|\balways\b|\bfrom now on\b|\b(?:whole|entire|this) session\b|\bkeep\b/i.test(sentence))
 }
 
 /** A terse continuation usually carries no new scope; answers to questions are handled separately. */
