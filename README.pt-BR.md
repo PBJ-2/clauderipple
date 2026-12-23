@@ -485,19 +485,19 @@ Ideias e votos são bem-vindos nas [issues](https://github.com/PBJ-2/clauderippl
 **macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.91/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.92/scripts/install.sh | sh
 ```
 
 **Windows** (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.91/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.92/scripts/install.ps1 | iex
 ```
 
 **Linux** (uma sessão desktop com systemd)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.91/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PBJ-2/clauderipple/v0.12.92/scripts/install.sh | sh
 ```
 
 O roteador roda como um serviço systemd por usuário: `systemctl --user status clauderipple`,

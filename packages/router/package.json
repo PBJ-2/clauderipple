@@ -1,6 +1,6 @@
 {
   "name": "@clauderipple/router",
-  "version": "0.12.91",
+  "version": "0.12.92",
   "private": true,
   "type": "module",
   "description": "Local proxy that routes selected Claude Code model names to other providers and passes everything else to api.anthropic.com untouched.",
