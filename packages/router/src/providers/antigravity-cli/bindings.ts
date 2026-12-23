@@ -49,6 +49,19 @@ export type Binding = {
    * keeps it, stamped anew with what it started added.
    */
   resend?: { hash: string; at: number; why: string; started: string[] };
+  /**
+   * Google refused a file this session's conversation holds ("the file or media data is empty, corrupted, or
+   * malformed": a password-protected PDF agy opened). agy sends the file again with every later prompt, so the
+   * session answers nothing any more (2026-12-23: ten turns in a row, "뭐야" too; agy's own app dies the same
+   * way). The next turn goes on in a fork of it taken at `good`, before the file, or, without one, replays into
+   * a fresh session. `files`: what agy had opened, by its own titles; `ran`: the changes the lost turn started.
+   */
+  mediaRefused?: { files: string[]; ran: string[] };
+  /**
+   * Where the last turn that ended normally ended: agy's step (the `messageId` of its last words), and the
+   * conversation it held there (`notes`: the notifications it had been told). Not kept across agy's own compaction.
+   */
+  good?: { step: string; history: string; chain: string[]; normaliser: number; notes?: string[] };
   /** agy's own title for the main session's conversation, which answers Claude Code's title request. */
   title?: string;
   /**

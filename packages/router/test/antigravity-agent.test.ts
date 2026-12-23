@@ -3843,6 +3843,73 @@ test("agy's give-up notice as the last words after it acted is a final failure, 
   }
 });
 
+// 2026-12-23: a password-protected PDF agy opened stayed in its conversation, and every later message, "뭐야" too, was refused with it.
+test("a file Google refuses ends agy's session, not the conversation: the next turn goes on in a fork from before the file, told not to open it again", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    const first = [user("info")];
+    const hello = await serve(adapter, request(cwd, first));
+    const old = binding(store, "main\0s-1")!.agySessionId;
+    const history = [...first, assistant(answer(hello.text))];
+    const failed = await serve(adapter, request(cwd, [...history, user("open a locked pdf")]));
+    assert.equal(failed.status, 502);
+    assert.match(failed.text, /password-protected PDF.*goes on from before that file/);
+    assert.notEqual(failed.headers["x-should-retry"], "false", "Claude Code's own retry goes on in the fork");
+    assert.deepEqual(binding(store, "main\0s-1")!.mediaRefused, { files: ["File docs/locked.pdf"], ran: [] });
+    const next = await serve(adapter, request(cwd, [...history, user("open a locked pdf"), user("info")]));
+    assert.equal(next.status, 200);
+    const now = binding(store, "main\0s-1")!;
+    assert.equal(now.agySessionId, `${old}-fork`);
+    assert.equal((JSON.parse(answer(next.text)) as { turns: number }).turns, 2, "agy still holds the turn before, not the refused one");
+    assert.equal(now.mediaRefused, undefined);
+    assert.equal(new Set(agyLog().filter((e) => e.prompt !== undefined).map((e) => e.pid)).size, 1, "the same process: what agy left running there lives on");
+    const told = prompts().at(-1)!.prompt!;
+    assert.doesNotMatch(told, /^Earlier in this conversation/);
+    assert.match(told, /Google refused a file.*File docs\/locked\.pdf.*Do not open that file/s);
+    // Healthy again: the turn after continues the fork and hears no note.
+    const after = await serve(adapter, request(cwd, [...history, user("open a locked pdf"), user("info"), assistant(answer(next.text)), user("info")]));
+    assert.equal(after.status, 200);
+    assert.equal(binding(store, "main\0s-1")!.agySessionId, now.agySessionId);
+    assert.doesNotMatch(prompts().at(-1)!.prompt!, /Google refused/);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a file refused again is final, so nothing retries it in a loop; other give-ups keep the session", async () => {
+  const { adapter, store, pool } = rig();
+  const cwd = workdir();
+  try {
+    const messages = [user("open a locked pdf")];
+    await serve(adapter, request(cwd, messages));
+    const again = await serve(adapter, request(cwd, messages));
+    assert.equal(again.status, 502);
+    assert.equal(again.headers["x-should-retry"], "false");
+    assert.deepEqual(binding(store, "main\0s-1")!.mediaRefused, { files: ["File docs/locked.pdf"], ran: [] }, "the next message still starts fresh");
+    await serve(adapter, request(cwd, [user("tool then gave up")]), { who: { session: "s-2" } });
+    assert.equal(binding(store, "main\0s-2")!.mediaRefused, undefined);
+    // The person rewinds past the refused message in Claude Code (2026-12-23: still refused): it goes on too.
+    const rewound = { session: "s-4" };
+    const one = await serve(adapter, request(cwd, [user("info")]), { who: rewound });
+    const kept = [user("info"), assistant(answer(one.text))];
+    await serve(adapter, request(cwd, [...kept, user("open a locked pdf")]), { who: rewound });
+    assert.equal((await serve(adapter, request(cwd, [...kept, user("info")]), { who: rewound })).status, 200);
+    assert.equal(binding(store, "main\0s-4")!.agySessionId.endsWith("-fork"), true);
+    // An agy that cannot fork replays the conversation into a fresh session.
+    const who = { session: "s-3" };
+    const hello = await serve(adapter, request(cwd, [user("info")]), { who });
+    const history = [user("info"), assistant(answer(hello.text)), user("open a locked pdf")];
+    await serve(adapter, request(cwd, history), { who });
+    fs.writeFileSync(path.join(state, "fork-unavailable"), "");
+    const replayed = await serve(adapter, request(cwd, [...history, user("info")]), { who });
+    assert.equal(replayed.status, 200);
+    assert.match(prompts().at(-1)!.prompt!, /^Earlier in this conversation.*Google refused a file/s);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("a held warning line followed by agy's give-up notice shows the warning and still fails the turn", async () => {
   const { adapter, pool } = rig();
   const cwd = workdir();

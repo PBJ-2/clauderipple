@@ -355,7 +355,7 @@ async function plainAgent() {
   ];
   const modes = () => ({ currentModeId: current.mode, availableModes: ["default", "accept-edits", "auto", "plan"].map((id) => ({ id, name: id })) });
   const update = (body) => send({ method: "session/update", params: { sessionId: current.id, update: body } });
-  const chunk = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  const chunk = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId: `step-${current.prompts.length * 2 - 1}` });
   const thought = (text) => update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } });
   const fresh = (id, cwd, opened, prompts = [], mcpServers = []) => {
     current = { id, cwd, model: process.env.RIPPLE_TEST_AGY_DEFAULT_MODEL ?? "gemini-4-neon", effort: "high", mode: "default", prompts, opened, mcpServers };
@@ -376,7 +376,7 @@ async function plainAgent() {
       continue;
     }
     if (method !== "session/update") log({ method, ...(params?.sessionId ? { sessionId: params.sessionId } : {}), ...(params?.cwd ? { cwd: params.cwd } : {}), ...(params && "mcpServers" in params ? { mcpServers: params.mcpServers } : {}), ...(params?.value !== undefined ? { value: params.value } : {}), ...(params?.modeId ? { modeId: params.modeId } : {}) });
-    if (params?._meta !== undefined || params?.systemPrompt !== undefined) log({ violation: `${method} carried _meta or a system prompt` });
+    if ((params?._meta !== undefined && method !== "session/fork") || params?.systemPrompt !== undefined) log({ violation: `${method} carried _meta or a system prompt` });
     switch (method) {
       case "initialize":
         elicitation = !!params?.clientCapabilities?.elicitation?.form;
@@ -396,6 +396,18 @@ async function plainAgent() {
         answer(id, { sessionId: current.id, configOptions: options(), modes: modes() });
         update({ sessionUpdate: "usage_update", used: 0, size: sizes[current.model] });
         break;
+      case "session/fork": {
+        const saved = JSON.parse(fs.readFileSync(file(params.sessionId), "utf8"));
+        const turns = (Number(/^step-(\d+)$/.exec(params._meta?.jetbrains?.air?.fork?.messageId ?? "")?.[1]) + 1) / 2;
+        if (fs.existsSync(path.join(state, "fork-unavailable")) || !(turns <= saved.prompts.length)) {
+          fail(id, { code: -32602, message: "Failed to fork session" });
+          break;
+        }
+        fresh(`${params.sessionId}-fork`, params.cwd, "forked", saved.prompts.slice(0, turns), params.mcpServers);
+        save();
+        answer(id, { sessionId: current.id, configOptions: options(), modes: modes() });
+        break;
+      }
       case "session/resume":
       case "session/load": {
         const saved = fs.existsSync(file(params.sessionId)) ? JSON.parse(fs.readFileSync(file(params.sessionId), "utf8")) : undefined;
@@ -631,6 +643,12 @@ async function plainAgent() {
           mode: current.mode, replay: text.startsWith("Earlier in this conversation"), compaction: text.startsWith("Conversation to summarize:"), images,
           compacted: current.prompts.filter((prompt) => /^\/compact\b/.test(prompt)).length,
         });
+        const LOCKED_PDF = "\n⚠ INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed.";
+        if (current.lockedPdf) {
+          chunk(LOCKED_PDF);
+          done();
+          return;
+        }
         switch (scenario) {
           case "/compact":
             // A /compact that never ends while a marker file exists: "stall-compact" still answers a
@@ -853,6 +871,13 @@ async function plainAgent() {
             break;
           case "gave up":
             chunk("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)");
+            done();
+            break;
+          case "open a locked pdf":
+            // Google refuses the file agy opened, and agy sends it again with every later prompt of the session.
+            update({ sessionUpdate: "tool_call", toolCallId: "t40", title: "File docs/locked.pdf", kind: "read", status: "completed" });
+            current.lockedPdf = true;
+            chunk(LOCKED_PDF);
             done();
             break;
           case "tool then gave up":

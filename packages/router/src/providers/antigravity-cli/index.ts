@@ -168,6 +168,21 @@ class AgyGaveUp extends Error {
     this.code = Number(code);
   }
 }
+/**
+ * Whether agy's give-up is Google refusing a file or image in the conversation, rather than the request's
+ * other content. Measured 2026-12-23 (agy 1.6.3, an encrypted PDF): "INVALID_ARGUMENT (code 400): Unable to
+ * process input: the file or media data is empty, corrupted, or malformed."
+ */
+export function refusedMedia(error: unknown): boolean {
+  return error instanceof AgyGaveUp && error.code === 400 && /\b(?:file|media|image|document|pdf)\b[^.]*\b(?:empty|corrupt(?:ed)?|malformed|encrypted|password|no pages)\b/i.test(error.message);
+}
+
+/** What the session that goes on is told first, after a refused file ended the one before (`Binding.mediaRefused`). */
+function mediaRefusedNote(lost: NonNullable<Binding["mediaRefused"]>): string {
+  const files = lost.files.length ? ` The files opened just before that were: ${lost.files.join("; ")}.` : " No file had been opened, so it may be an image attached to the conversation: the earlier ones are not attached here again; ask the person for one you need.";
+  const ran = lost.ran.length ? ` That attempt had already started these, which you may not remember; check their result before doing any again: ${lost.ran.join("; ")}.` : "";
+  return `[Note from the router, not the person: the last attempt at this conversation's newest turn was lost, because Google refused a file it had opened as empty, corrupted or malformed (a password-protected PDF does this).${files} Do not open that file with your file viewer again: it would end this session. If the task needs it, read it with a command instead (for a PDF, check whether it is encrypted and extract its text), and if it needs a password, say so and ask the person for it.${ran}]`;
+}
 class AgyStalled extends Error {}
 class AgyStopped extends Error {}
 /** A continued session's claim could not be saved right before its prompt: nothing was sent. */
@@ -2659,7 +2674,7 @@ export class AntigravityAgentAdapter {
    * chain digest of `prefix` when it can.
    */
   private compactsInSession(binding: Binding, cwd: string, prefix: readonly Turn[]): string | undefined {
-    if (binding.cwd !== cwd || binding.historyDigest === null || (binding.normaliser ?? 1) !== NORMALISER_VERSION || !prefix.length) return undefined;
+    if (binding.mediaRefused || binding.cwd !== cwd || binding.historyDigest === null || (binding.normaliser ?? 1) !== NORMALISER_VERSION || !prefix.length) return undefined;
     const base = chainOf(prefix);
     if (binding.chain ? binding.chain.includes(base) : digestTurns(prefix) === binding.historyDigest) return base;
     return undefined;
@@ -3252,6 +3267,12 @@ export class AntigravityAgentAdapter {
     let mayHaveChanged = false;
     /** The tools agy started this turn that may change things, by agy's title: a resend's note names them (`resendTask`). */
     const started: string[] = [];
+    /** The files agy opened this turn, by its titles, for `Binding.mediaRefused`. */
+    const openedFiles: string[] = [];
+    /** The conversation's last session ended on a file Google refused: this turn goes on without it, told these files. */
+    let mediaRefused: Binding["mediaRefused"];
+    /** …in a fork of that session, taken where its last good turn ended (`Binding.good`). */
+    let forkFrom: { id: string; step: string } | undefined;
     /** The turn failed on the router's side after agy started work: its resend continues the session (`Binding.resend`). */
     let resendable: string | undefined;
     /** The mark this turn continues (Claude Code's resend of a cut turn): kept on the record until the continuation ends well, or fails again. */
@@ -3440,6 +3461,22 @@ export class AntigravityAgentAdapter {
       if (!compaction) {
         digest = digestTurns(work.history);
         binding = key ? store.get(key) : undefined;
+        if (binding?.mediaRefused) {
+          mediaRefused = binding.mediaRefused;
+          const good = binding.good;
+          if (good && good.normaliser === NORMALISER_VERSION && binding.cwd === cwd) {
+            forkFrom = { id: binding.agySessionId, step: good.step };
+            // The record as it stood when that turn ended; the instruction files are told again, as the lost turn may have been the one that heard them.
+            const { agySessionId, model: last, opening: began, steerPending, title } = binding;
+            binding = {
+              agySessionId, cwd, model: last, historyDigest: good.history, chain: good.chain, normaliser: good.normaliser, good, lastUsed: binding.lastUsed,
+              ...(began !== undefined ? { opening: began } : {}), ...(good.notes ? { notes: good.notes } : {}), ...(steerPending ? { steerPending } : {}), ...(title ? { title } : {}),
+            };
+          } else {
+            binding = undefined;
+            label = "the last session held a file Google refused; replaying";
+          }
+        }
         // Claude Code's resume note after a cut turn continues the session that was cut, which holds the
         // work agy did before the cut, when the conversation is the one that turn had (its history up to
         // the cut message, the partial reply aside). Anything else after a cut still replays.
@@ -3554,9 +3591,28 @@ export class AntigravityAgentAdapter {
             ? `agy ${this.name}: the person's permission mode is now bypassPermissions; agy's process ran in auto (terminal sandbox on) but holds commands running in the background, so it is kept and only its mode is switched (its sandbox may stay on until it is restarted at a later turn)`
             : `agy ${this.name}: the person's permission mode is now bypassPermissions; agy's process ran in auto (terminal sandbox on) and is restarted without it on the same agy session`);
         }
-        if (session && reusable && (!sandboxedBefore || keepsBackground)) {
+        const forkSession = async (into: AgySession, servers: AgyMcpServer[]): Promise<void> => {
+          try {
+            await into.fork(forkFrom!.id, forkFrom!.step, signal, servers);
+          } catch (error) {
+            // agy never answered the fork: the next turn replays instead of asking for it again.
+            if (error instanceof AgySetupStalled) store.update(key!, forkFrom!.id, { good: undefined });
+            throw error;
+          }
+        };
+        let warm = !!session && reusable && (!sandboxedBefore || keepsBackground);
+        if (warm && forkFrom) {
+          // In the same process, so that commands agy left running there (a dev server) live on.
+          try {
+            await forkSession(session!, await ensureMcp(session!));
+          } catch (error) {
+            if (!(error instanceof AgyRestoreFailed)) throw error;
+            warm = false;
+          }
+        }
+        if (session && warm) {
           replay = false;
-          label = "continuing warm session";
+          label = forkFrom ? "continuing from before the file Google refused (forked session)" : "continuing warm session";
           // agy reads its skills folder again at each prompt: this turn sees the skills as they are now.
           if (session.claudeSkills) this.claudeSkillsFolder(cwd);
         } else {
@@ -3567,9 +3623,10 @@ export class AntigravityAgentAdapter {
           this.pool.adopt(key!, session);
           const mcpServers = await ensureMcp(session);
           try {
-            await session.restore(binding.agySessionId, signal, mcpServers);
+            if (forkFrom) await forkSession(session, mcpServers);
+            else await session.restore(binding.agySessionId, signal, mcpServers);
             replay = false;
-            label = `continuing ${session.opened} session`;
+            label = forkFrom ? "continuing from before the file Google refused (forked session)" : `continuing ${session.opened} session`;
           } catch (error) {
             if (!(error instanceof AgyRestoreFailed)) throw error;
             if (inSession) {
@@ -3657,6 +3714,8 @@ export class AntigravityAgentAdapter {
         const base = compactFrom.base;
         const expect = compactFrom.prior.chain?.at(-1) ?? base;
         watch = this.watchCalls(session, false, onCall);
+        // From here agy may have compacted, however this ends: a fork from before it would undo that.
+        store.update(key, session.sessionId!, { good: undefined });
         const compacted = await this.compactSession(session, personal, signal);
         // agy's context after its compaction is unknown until it next reports one.
         session.used = undefined;
@@ -3664,7 +3723,7 @@ export class AntigravityAgentAdapter {
         if (compacted.lost) {
           // Whether agy compacted is not known; the session still holds the conversation the chain names,
           // so the next turn reopens and continues it, told its last turn was not recorded as finished.
-          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, compacted: undefined });
+          store.update(key, session.sessionId!, { model, used: undefined, good: undefined, historyDigest: null, compacted: undefined });
           this.pool.kill(key, session);
         }
         if (signal.aborted) {
@@ -3681,7 +3740,7 @@ export class AntigravityAgentAdapter {
           summaryOut = true;
           reply.done(shown);
           // The conversation's next turn, whose history is this summary, continues this session.
-          store.update(key, session.sessionId!, { model, used: undefined, compacted: { base, expect, head: summaryHead(text) } });
+          store.update(key, session.sessionId!, { model, used: undefined, good: undefined, compacted: { base, expect, head: summaryHead(text) } });
           this.pool.done(key, session);
           const usage = compacted.usage;
           const calls = await this.callsOf(watch, usage);
@@ -3743,7 +3802,7 @@ export class AntigravityAgentAdapter {
       // A fork's stopped-turn warning (`Binding.cutBefore`) is told in this prompt; it stays on the claimed record until agy took
       // the prompt in (`onDelivered`), so a retry after a cut before that is told it again. A replay tells no warning.
       const cutBefore = replay ? undefined : binding?.cutBefore;
-      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(heardBefore ? { instructions: heardBefore } : {}), ...(priorChain ? { chain: priorChain } : {}), ...(cutBefore ? { cutBefore } : {}), ...(resentFrom ? { resend: resentFrom } : {}), lastUsed: Date.now() }) && !replay) {
+      if (key && !compaction && !claim({ agySessionId: session.sessionId!, cwd, model, historyDigest: null, ...(session.used !== undefined ? { used: session.used } : {}), ...(opening !== undefined ? { opening } : {}), ...(heardBefore ? { instructions: heardBefore } : {}), ...(priorChain ? { chain: priorChain } : {}), ...(!replay && binding?.good ? { good: binding.good } : {}), ...(mediaRefused ? { mediaRefused } : {}), ...(cutBefore ? { cutBefore } : {}), ...(resentFrom ? { resend: resentFrom } : {}), lastUsed: Date.now() }) && !replay) {
         throw new AgyBindingUnsaved("The Antigravity agent's conversation record could not be saved, so the turn was not sent; nothing was run.");
       }
       // A replay (the session was lost) hears the summary with the message, as it came. A worker notification's
@@ -3791,14 +3850,16 @@ export class AntigravityAgentAdapter {
       if (untoldSteers) label += `; ${stillUntold.length} steer(s) agy never received told first`;
       const promptTask = [untold, untoldSteers?.text, ...(compaction
         ? [inSession && compactFrom ? inSessionCompactionPrompt(work.personal, compactFrom.partial ? compactionCut(work.parts!.prefix, compactFrom.after) : undefined) : work.compaction]
-        : [eagerLine, task])].filter(Boolean).join("\n\n");
+        : [mediaRefused ? mediaRefusedNote(mediaRefused) : undefined, eagerLine, task])].filter(Boolean).join("\n\n");
       const body = compaction ? promptTask : replay ? replayPrompt(work.shown ?? work.history, promptTask) : promptTask;
       const told = instructions?.files.length ? instructionsPrompt(instructions.files, instructions.updated) : "";
       const text = told ? (body ? `${told}\n\n${body}` : told) : body;
       // A replay hands agy the person's earlier images too (`historyImages`): its text tells them only as
       // `[image]` or the words they came with, and a session that saw them is gone.
       // A continuation hands agy the images of the turns it tells.
-      const earlierImages: ContentBlock[] = replay && !compaction ? historyImages(json.messages) : continued?.images ?? [];
+      // Nothing agy opened was refused: an image of the conversation itself was, so none of them goes again.
+      const refusedImages = !!mediaRefused && !mediaRefused.files.length;
+      const earlierImages: ContentBlock[] = refusedImages ? [] : replay && !compaction ? historyImages(json.messages) : continued?.images ?? [];
       const blocks: ContentBlock[] = [...(text ? [{ type: "text" as const, text }] : []), ...earlierImages, ...(untoldSteers?.images ?? []), ...(compaction ? [] : !replay && sendNow ? sendNow.images : work.images)];
       const toldNote = told ? ` instructions=${instructions!.files.length}${instructions!.updated ? " updated" : ""}` : "";
       this.log.info(`agy ${this.name}: start ${label} model=${agyModel} mode=${mode} effort=${effort ?? "-"}${toldNote}${eagerLine ? " eager=1" : ""} cwd=${cwd}`);
@@ -3810,6 +3871,7 @@ export class AntigravityAgentAdapter {
       // previous turn's size as its own. Such a turn falls back to what the conversation held before
       // (nothing after a replay) plus an estimate of what this prompt hands agy.
       const before = replay ? 0 : session.used ?? reply.startInput;
+      session.lastStep = undefined;
       session.used = undefined;
       // What this turn handed agy: all of it (`handedAll`, the fallback for a context agy does not report),
       // and what the response being written now handed it (`handedSince`), its only fresh input. A card's
@@ -3949,6 +4011,8 @@ export class AntigravityAgentAdapter {
         if (!delivered && notified && work.who.session) this.workers?.delivered(work.who.session, notified);
         // So are Claude Code's notifications a notification-only turn told.
         if (!delivered) { recordNotes(holder.sessionId); recordCutTold(holder.sessionId); }
+        // Until agy has the note about the refused file, the record keeps it for the turn after a cut.
+        if (!delivered && key && mediaRefused && holder.sessionId) store.update(key, holder.sessionId, { mediaRefused: undefined });
         delivered = true;
         recordTaken();
       };
@@ -3971,6 +4035,7 @@ export class AntigravityAgentAdapter {
         }
         if (changes) mayHaveChanged = true;
         if (changes && title) started.push(title.replace(/\s+/g, " ").slice(0, 200));
+        else if (title && /\.(?:pdf|png|jpe?g|gif|webp|heic|bmp|tiff?|mp[34]|m4a|wav|mov|webm)\b/i.test(title)) openedFiles.push(title.replace(/\s+/g, " ").slice(0, 200));
         if (!tool?.id || !deniedTools.has(tool.id)) ranTools.add(tool?.id ?? `#${ranTools.size}`);
       };
       let end = await this.prompt(session, blocks, reply, signal, decidePermission, onAct, onDelivered, canAsk, taskCard, planCard, relayHost, steerHost, imagesHost);
@@ -4536,7 +4601,7 @@ export class AntigravityAgentAdapter {
         const pendingNow = store.get(key)?.steerPending ?? [];
         if (!cutShort) recordNoteIds(session.sessionId!, pendingNow.filter((one) => !owedLeft.has(one.id)).flatMap((one) => one.notes ?? []));
         const pendingLeft = pendingNow.filter((one) => owedLeft.has(one.id));
-        store.update(key, session.sessionId!, { historyDigest: digestTurns(after), normaliser: NORMALISER_VERSION, chain: chainTail(after), compacted: undefined, ...(session.used !== undefined ? { used: session.used } : {}), ...(cutShort ? {} : { steerPending: pendingLeft.length ? pendingLeft : undefined, ...(resentFrom ? { resend: undefined } : {}) }) });
+        store.update(key, session.sessionId!, { historyDigest: digestTurns(after), normaliser: NORMALISER_VERSION, chain: chainTail(after), compacted: undefined, mediaRefused: undefined, ...(cutShort ? {} : { good: session.lastStep && !this.pool.compactOwed.has(key) ? { step: session.lastStep, history: digestTurns(after), chain: chainTail(after), normaliser: NORMALISER_VERSION, ...(store.get(key)?.notes ? { notes: store.get(key)!.notes! } : {}) } : undefined }), ...(session.used !== undefined ? { used: session.used } : {}), ...(cutShort ? {} : { steerPending: pendingLeft.length ? pendingLeft : undefined, ...(resentFrom ? { resend: undefined } : {}) }) });
       }
       // The client is told the conversation's size; the proxy's stats and the log keep agy's real totals.
       const shown = shownUsage(session.used, reply.text, before + handedAll, handedSince);
@@ -4567,7 +4632,7 @@ export class AntigravityAgentAdapter {
         // The conversation's session, whose own /compact gave no summary, still holds the conversation:
         // the next turn, whose history is this summary, continues it.
         const head = summaryHead(reply.text);
-        store.update(markAfter.key, markAfter.sessionId, { model, used: undefined, compacted: head ? { base: markAfter.base, expect: markAfter.expect, head } : undefined });
+        store.update(markAfter.key, markAfter.sessionId, { model, used: undefined, good: undefined, compacted: head ? { base: markAfter.base, expect: markAfter.expect, head } : undefined });
       }
       // A resent answer gets this reply again (`sentBefore`); one whose client left does not. An ordinary
       // request's retry gets it even then: agy finished it, and only the response was lost.
@@ -4584,10 +4649,10 @@ export class AntigravityAgentAdapter {
         session.used = undefined;
         if (compacted.lost) {
           this.log.warn(`agy ${this.name}: agy's owed /compact failed (${compacted.error}); the conversation's next turn reopens the same session`);
-          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, compacted: undefined });
+          store.update(key, session.sessionId!, { model, used: undefined, good: undefined, historyDigest: null, compacted: undefined });
         } else {
           if (compacted.error) this.log.warn(`agy ${this.name}: agy's owed /compact failed (${compacted.error}); the session goes on uncompacted`);
-          store.update(key, session.sessionId!, { used: undefined });
+          store.update(key, session.sessionId!, { used: undefined, good: undefined });
         }
         label += "; agy's owed /compact after it";
       }
@@ -4604,14 +4669,14 @@ export class AntigravityAgentAdapter {
           // is not known, but it still holds the conversation the chain names, so the next turn reopens and
           // continues it, told its last turn was not recorded as finished (2026-12-11: it used to replay).
           this.log.warn(`agy ${this.name}: agy's own /compact failed after the summary (${compacted.error}); the conversation's next turn reopens the same session`);
-          store.update(key, session.sessionId!, { model, used: undefined, historyDigest: null, compacted: undefined });
+          store.update(key, session.sessionId!, { model, used: undefined, good: undefined, historyDigest: null, compacted: undefined });
         } else {
           // Answered, even cancelled, agy's session goes on (compacted or not) and still holds the
           // conversation and the summary it gave, so the compacted conversation continues it.
           if (compacted.error) this.log.warn(`agy ${this.name}: agy's own /compact failed after the summary (${compacted.error}); the session goes on uncompacted`);
           const head = summaryHead(reply.text);
           const mark = head ? { base: compactFrom.base, expect: compactFrom.prior.chain?.at(-1) ?? compactFrom.base, head } : undefined;
-          store.update(key, session.sessionId!, { model, used: undefined, compacted: mark });
+          store.update(key, session.sessionId!, { model, used: undefined, good: undefined, compacted: mark });
         }
       }
       this.pool.done(key, session);
@@ -4624,6 +4689,7 @@ export class AntigravityAgentAdapter {
         note: `agy ${seconds}s ${label} session=${session.sessionId}${usage ? ` in=${usage.input} cached=${usage.cached} out=${usage.output}` : " usage unreported"}${calls ? ` calls=${calls.n}${calls.unusable ? " (then unreadable)" : ""}` : ""} ctx=${shown.ctx}`,
       };
     } catch (error) {
+      let mediaEnded = false;
       if (prompting) {
         markInterrupted();
         forgetCompaction();
@@ -4634,6 +4700,16 @@ export class AntigravityAgentAdapter {
         // (the record stays, and the next turn reopens or replays).
         // A process whose session never opened (a refused restore) holds nothing to keep warm.
         const abandoned = !prompting && (error instanceof AgySetupStalled || signal.aborted || !session.sessionId);
+        // A session whose conversation holds a file Google refuses answers nothing more: its record says so. Its process stays, as commands agy left running (a dev server) are its children.
+        if (key && !compaction && session.sessionId && refusedMedia(error) &&
+            store.update(key, session.sessionId, {
+              mediaRefused: { files: [...new Set([...(mediaRefused?.files ?? []), ...openedFiles])].slice(-5), ran: [...new Set([...(mediaRefused?.ran ?? []), ...(resentFrom?.started ?? []), ...started])].slice(-20) },
+              resend: undefined,
+              // What the lost turn was told, the session that goes on has not heard.
+              notes: forkFrom ? undefined : store.get(key)?.good?.notes,
+              // Refused in the fork as well: what it was taken from holds the file too, so the next turn replays.
+              ...(forkFrom ? { good: undefined } : {}),
+            })) mediaEnded = true;
         if (session.alive && !abandoned) this.pool.done(key, session);
         else this.pool.kill(key, session);
       }
@@ -4644,6 +4720,12 @@ export class AntigravityAgentAdapter {
         return { status: 0, bytes: reply.bytes, note: "client closed", ...spent };
       }
       const failure = classifyAgyFailure(error, session?.stderr ?? "", this.timings.watchdogMs, model);
+      if (mediaEnded) {
+        failure.note = "Google refused a file in the conversation";
+        failure.message = `${failure.message} A file in this conversation could not be read (a password-protected PDF does this). The conversation goes on from before that file with your next message.`;
+        // Claude Code's own retry goes on by itself only the first time, and never for a resend whose first turn had acted.
+        if (!mediaRefused && !resentFrom) delete failure.final;
+      }
       this.log.warn(`agy ${this.name}: ${failure.note}${acted ? " after agy acted" : ""}: ${failure.message}`);
       // agy changed nothing: the same request may run again (Claude Code's retry, the person's resend).
       released = !mayHaveChanged;
@@ -4655,13 +4737,13 @@ export class AntigravityAgentAdapter {
       // after 600 s, the automatic retry refused 409). On the record, so it holds across a restart too. Not
       // for a request whose content agy never took in (`taking.record`: a late answer, which its resend
       // hands agy as before).
-      const routerSide = error instanceof AgyStalled || (!!session && !session.alive && !failure.final && failure.status >= 500);
+      const routerSide = error instanceof AgyStalled || (!mediaEnded && !!session && !session.alive && !failure.final && failure.status >= 500);
       // The continuation of such a resend (`resentFrom`) that fails itself, whatever way, keeps the mark: what the
       // first turn started is still not to be run again, and the next resend must not be handed the task as new.
       // It is stamped again, so its window runs from this failure, and what this attempt started is added.
       const cutAgain = routerSide && mayHaveChanged && interruptedMarked && delivered;
       // (`taking.record`, a prompt agy never took in, does not matter to a continuation: agy took the request in with the first turn.)
-      if ((cutAgain || resentFrom) && !compaction && key && (!!resentFrom || !taking?.record)) {
+      if (!mediaEnded && (cutAgain || resentFrom) && !compaction && key && (!!resentFrom || !taking?.record)) {
         const sessionId = session?.sessionId ?? (resentFrom ? store.get(key)?.agySessionId : undefined);
         const hash = resentFrom?.hash ?? taking?.hash ?? messagesHash(json.messages);
         const silence = this.timings.watchdogMs >= 60_000 ? `${Math.round(this.timings.watchdogMs / 60_000)} minutes` : `${Math.round(this.timings.watchdogMs / 1000)} seconds`;
@@ -4876,6 +4958,7 @@ export class AntigravityAgentAdapter {
       update: (update) => {
         if (TURN_CONTENT.has(update.sessionUpdate)) {
           const text = update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" ? update.content.text : undefined;
+          if (text !== undefined) session.lastStep = (update as { messageId?: string | null }).messageId ?? undefined;
           if (text !== undefined && mayBeNotice((maybeRefusal ?? "") + text)) maybeRefusal = (maybeRefusal ?? "") + text;
           else {
             maybeRefusal = undefined;

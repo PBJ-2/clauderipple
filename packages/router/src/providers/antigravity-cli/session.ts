@@ -164,7 +164,9 @@ export class AgySession {
   /** The id of the session this process holds, once opened. */
   sessionId: string | undefined;
   /** How the session was opened. */
-  opened: "new" | "resumed" | "loaded" | undefined;
+  opened: "new" | "resumed" | "loaded" | "forked" | undefined;
+  /** agy's step (`messageId`) of the last words this turn wrote, for `Binding.good`. */
+  lastStep: string | undefined;
   /** agy's config options as last reported (model, thought_level, mode). */
   private options: SessionConfigOption[] = [];
   private modes: string[] = [];
@@ -447,6 +449,26 @@ export class AgySession {
     }
     this.sessionId = undefined;
     throw new AgyRestoreFailed("Could not reopen the Antigravity session");
+  }
+
+  /**
+   * Open a copy of session `id` as it was when the turn that ended at `step` ended: agy keeps what it knew
+   * then, without what came after. The step's place in the request is agy's own (measured 2026-12-23, 1.6.3:
+   * any other spelling is ignored and copies the whole session). A failure is `AgyRestoreFailed`, as in `restore`.
+   */
+  async fork(id: string, step: string, signal?: AbortSignal, mcpServers: readonly AgyMcpServer[] = []): Promise<void> {
+    try {
+      const response = await this.setup<{ sessionId?: string; configOptions?: SessionConfigOption[]; modes?: { currentModeId?: string; availableModes?: { id: string }[] } } | null>(
+        "session/fork", { sessionId: id, cwd: this.cwd, mcpServers, _meta: { jetbrains: { air: { fork: { messageId: step } } } } }, signal, Math.min(RESTORE_TIMEOUT_MS, this.setupMs));
+      if (!response?.sessionId || response.sessionId === id) throw new Error("no new session id");
+      this.sessionId = response.sessionId;
+      this.opened = "forked";
+      this.used = undefined;
+      this.opening(response);
+    } catch (error) {
+      if (signal?.aborted || error instanceof AgySetupStalled || isAcpAuthError(error) || rateLimitEvidence(error)) throw error;
+      throw new AgyRestoreFailed(`Could not fork the Antigravity session: ${(error as Error).message}`);
+    }
   }
 
   /**
