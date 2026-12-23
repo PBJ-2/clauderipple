@@ -589,8 +589,9 @@ function modeDrawn(el: Els, frame: Frame, view: DashboardView): DrawnFact | null
 // accounts or only some, each then numbered as in the pane. A thinner row than the first (a line of
 // text or so), and a button: pressed, it opens the limits pane, where each window's share and when
 // it resets are readable (2026-10-25: the row has no room to add the reset beside every figure).
-// Widths alone decide, never values: the bar is one width, the figure's slot fits "100%", and only
-// the name takes what it takes (a changing figure never moves a neighbour). Narrow, the later
+// Widths alone decide, never values: the bar is one width, the figure's slot fits two digits (a spent
+// window's "100%" one more), and only the name takes what it takes (a changing figure never moves a
+// neighbour). Narrow, the later
 // providers' scoped windows (3P) go first, then a provider's later accounts (the last one first),
 // then the later providers' whole groups, and only then Claude's per-model windows (Fable): Claude's
 // own windows outlast every later provider (the owner, 2026-11-10). Then the scoped windows that fit
@@ -615,9 +616,14 @@ const LIMITS_TOP = 0.5
 /** A lit Box's round edge above and below (1 px each), in those units: what the pressable row gives back. */
 const LIGHT_EDGE = 2 / (ROW_PX / 2)
 
-/** Cells a window's figure takes: whatever it shows, the slot fits the widest ("100%"). */
-function figureCells(): number {
-  return Math.ceil(textPx('100%') / CELL_PX)
+/**
+ * Cells a window's figure takes: a slot for two digits, so 9% to 10% moves nothing; a window at 100% is
+ * spent and takes the digit more. Room for "100%" in every slot, and each part rounded up to whole cells,
+ * counted 83 cells for a row that draws 70, and the names gave way with a third of the band empty
+ * (the owner, 2026-12-23).
+ */
+function figureCells(percent: number): number {
+  return textPx(Math.round(percent) >= 100 ? '100%' : '00%') / CELL_PX
 }
 
 /**
@@ -647,8 +653,9 @@ export function limitItemCells(item: LimitItem, density: LimitDensity, lang: Lan
   // A figure's slot and the " / " after it, in fractions of a cell: summed per group, then rounded up.
   // Two digits: a window at 100% is spent and runs into the air after its group, which is wider.
   if (density === 'compact') return textPx('00 / ') / CELL_PX
-  const name = Math.ceil(textPx(limitItemName(item, lang)) / CELL_PX) + 1
-  return name + (density === 'gauge' ? Math.ceil(BAR_W / CELL_PX) + 1 : 0) + figureCells() + (exhaustLeft(item, now) === null ? 0 : exhaustCells(lang))
+  // The slot is the parts as drawn: FACT_GAP between them, and one to spare for a type wider than the estimate.
+  const name = textPx(limitItemName(item, lang)) / CELL_PX + FACT_GAP * 2
+  return name + (density === 'gauge' ? BAR_W / CELL_PX + FACT_GAP : 0) + figureCells(item.percent) + (exhaustLeft(item, now) === null ? 0 : exhaustCells(lang))
 }
 
 /**
@@ -700,7 +707,7 @@ function saveWord(group: LimitGroup, save: boolean, lang: Lang): string {
 
 /** Cells a group takes at a density: its head (the provider's dot and short name), its windows, save's word. */
 function limitGroupCells(group: LimitGroup, name: string, lang: Lang, now: number, density: LimitDensity, save = false): number {
-  const head = Math.ceil(textPx('•') / CELL_PX) + 1 + Math.ceil(textPx(name) / CELL_PX)
+  const head = textPx('•') / CELL_PX + 1 + textPx(name) / CELL_PX
   const items = groupItemCells(group.items, density, lang, now)
   const gaps = density === 'compact' ? 0 : Math.max(0, group.items.length - 1)
   const word = saveWord(group, save, lang)

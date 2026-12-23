@@ -1896,6 +1896,28 @@ test('a pace forecast takes its own slot in the row\'s width, in gauge and figur
   expect(limitItemCells(week, 'figures', 'ko', NOW)).toBeGreaterThan(limitItemCells(withoutForecast([week])[0]!, 'figures', 'ko', NOW))
 })
 
+// 2026-12-23: Claude's weekly and Fable, GPT and Gemini stood as bare "28 / 2%" with a third of the band empty.
+test('the limits row names its windows on a band with the room, and drops the names only on a narrower one', async ($, on) => {
+  const limits: NonNullable<DashboardView['limits']> = [
+    { provider: 'claude', type: 'anthropic', title: 'Claude', account: 0, kind: 'seven_day', label: '', percent: 28 },
+    { provider: 'claude', type: 'anthropic', title: 'Claude', account: 0, kind: 'scoped', label: 'Fable', percent: 2 },
+    { provider: 'chatgpt', type: 'chatgpt', title: 'GPT', account: 0, kind: 'seven_day', label: '', percent: 17 },
+    { provider: 'gemini', type: 'google', title: 'Gemini', account: 0, kind: 'five_hour', label: '', percent: 1 },
+    { provider: 'gemini', type: 'google', title: 'Gemini', account: 0, kind: 'seven_day', label: '', percent: 43 },
+  ]
+  const wide = limits.map(item => ({ ...item, percent: 99 }))
+  const shown: [string, number, typeof limits, boolean][] = [...[82, 86, 90, 94].map((columns): [string, number, typeof limits, boolean] => ['named-' + columns, columns, limits, true]),
+    // One digit or two is the same width.
+    ['named-99', 82, wide, true], ['named-64', 64, limits, false]]
+  for (const [key, columns, items] of shown) drawPane(on, key, el => renderBand(el, { ...frameOf('desktop', columns), lang: 'ko' }, { ...DASH, extras: ['limits'], limits: items }, BAND_ACTIONS))
+  for (const [key, columns, , named] of shown) {
+    const ui = await mount($, key, 'desktop', columns)
+    const words = (await ui.findAll({ type: 'Text' })).map(x => x.text)
+    expect(['주간', 'Fable', '5시간'].every(w => words.includes(w)), key).toBe(named)
+    await ui.unmount()
+  }
+})
+
 test('the row\'s facts are as wide as they were measured, forecast included, so narrowing keeps counting right', async ($, on) => {
   drawPane(on, 'width-forecast', el => renderBand(el, { ...frameOf('desktop', 200), lang: 'ko' }, { ...DASH, extras: ['limits'], limits: FORECAST }, BAND_ACTIONS))
   drawPane(on, 'width-plain', el => renderBand(el, { ...frameOf('desktop', 200), lang: 'ko' }, { ...DASH, extras: ['limits'], limits: withoutForecast(FORECAST) }, BAND_ACTIONS))
