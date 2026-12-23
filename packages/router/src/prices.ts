@@ -16,7 +16,8 @@ type ClaudePrice = { rate: ClaudeRate; long?: ClaudeRate };
 
 /**
  * Anthropic's official price page (https://platform.claude.com/docs/en/about-claude/pricing), read on
- * 2026-11-10: every model of its main and "Additional models" tables. `cacheWrite` is the 5-minute write
+ * 2026-11-10: every model of its main and "Additional models" tables. Opus 5.6 and Sonnet 5.6 were added
+ * on 2026-12-23 from their own model pages. `cacheWrite` is the 5-minute write
  * column. Haiku 5.5 costs more above a 100K-token prompt: `long` applies to prompts above
  * LONG_PROMPT_TOKENS (exactly 100K stays on the base rate). Fast mode (Fable 5.2, Opus 5.5, Opus 5,
  * Opus 4.8) is not priced: no record carries a field that says a request ran in it.
@@ -24,7 +25,9 @@ type ClaudePrice = { rate: ClaudeRate; long?: ClaudeRate };
 const CLAUDE_PRICES: Record<string, ClaudePrice> = {
   "claude-fable-5-2": { rate: { input: 8, output: 40, cacheWrite: 10, cacheRead: 0.2 } },
   "claude-mythos-5-2": { rate: { input: 8, output: 40, cacheWrite: 10, cacheRead: 0.2 } },
+  "claude-opus-5-6": { rate: { input: 4, output: 20, cacheWrite: 5, cacheRead: 0.2 } },
   "claude-opus-5-5": { rate: { input: 4, output: 20, cacheWrite: 5, cacheRead: 0.2 } },
+  "claude-sonnet-5-6": { rate: { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.1 } },
   "claude-sonnet-5-5": { rate: { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.1 } },
   "claude-haiku-5-5": {
     rate: { input: 0.10, output: 0.50, cacheWrite: 0.125, cacheRead: 0.01 },
