@@ -37,7 +37,7 @@ import { AGENTS_W, CELL_PX, DEPTH, countedWidth, ICON_PX, METER_H, METER_W, MUTE
 import { lookOf } from './look'
 import type { Word } from './look'
 import type { Sea, Tone } from './art'
-import { CLOSE_CELLS, capsule, closeButton, hoverLight, lift, lit, pic, pill, press, rowsOf, segmentCells, segmented, signal, word, wordCells } from './kit'
+import { CLOSE_CELLS, capsule, closeButton, hoverLight, lift, lit, pic, pill, raises, press, rowsOf, segmentCells, segmented, signal, word, wordCells } from './kit'
 import { textButton } from './parts'
 import { DISPLAY, displayText } from './display'
 import type { Els } from './parts'
@@ -446,7 +446,7 @@ const FACT_GAP = 0.5
 function drawnFact(el: Els, key: string, cells: number, children: RenderNode[], tip?: string, lit?: Frame, hug = false): DrawnFact {
   const { Box } = el
   const scope = tip ? tipScope(key) : undefined
-  const hover = lit ? { ...hoverLight(lit, scope), paddingX: PRESS_PAD } : scope ? { hover: { scope } } : {}
+  const hover = lit ? { ...hoverLight(lit, scope), paddingX: PRESS_PAD } : scope ? raises(scope) : {}
   return {
     key,
     cells,
@@ -1004,6 +1004,8 @@ function whyDrawn(el: Els, frame: Frame, tips: CardTip[], cols: number, pinned: 
   const { Box, Text } = el
   const { ink, accent, ...plate } = lookOf(frame).tooltip
   // Unkeyed, absolute and paint-only: the trigger owns the scope and controls underneath retain their presses.
+  // The plate inside is in a group of its own, so the pointer on it drops the tip: a tip that kept
+  // itself up lay over its neighbours, which could not be reached along the row (2026-12-28).
   return tips.map(({ key, title, text, at, cells, fromRight, beside, top }) => {
     const width = Math.min(cols, tipWidth(title, text))
     const max = Math.floor(cols - width)
@@ -1016,10 +1018,12 @@ function whyDrawn(el: Els, frame: Frame, tips: CardTip[], cols: number, pinned: 
       <Box position="absolute" top={rowsOf(top + (pinned ? PIN_ROW_PX : 0) - ROW_PX / 2)}
         left={end === null ? PAD_X + Math.max(0, Math.min(max, start)) : undefined}
         right={end === null ? undefined : PAD_X + Math.max(0, Math.min(max, Math.round(cols - end)))}
-        display="none" hover={{ scope: tipScope(key), display: 'flex' }} borderStyle="round" paddingX={TIP_PAD} paddingY={0.15} overflow="hidden" {...plate}>
-        <Text size="caption" wrap="clip" color={ink}>
-          <Text weight="semibold" color={accent}>{title}</Text>{text ? ' · ' + text : ''}
-        </Text>
+        display="none" hover={{ scope: tipScope(key), display: 'flex' }}>
+        <Box borderStyle="round" paddingX={TIP_PAD} paddingY={0.15} overflow="hidden" {...plate} hover={{ scope: tipScope('away'), backgroundColor: plate.backgroundColor }}>
+          <Text size="caption" wrap="clip" color={ink}>
+            <Text weight="semibold" color={accent}>{title}</Text>{text ? ' · ' + text : ''}
+          </Text>
+        </Box>
       </Box>
     )
   })

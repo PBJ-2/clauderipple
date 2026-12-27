@@ -163,11 +163,23 @@ export function lit(el: Els, frame: Frame, key: string, cells: number, children:
   )
 }
 
-/** A drawn control's light under the pointer: a wash in its own shape, `inset` px inside `px`. */
-function glow(el: Els, frame: Frame, key: string, px: number, inset: number): RenderNode {
+/**
+ * The hover of a Box that only raises a group. The app counts a Box into a group only when its hover
+ * styles something: a bare `{ scope }` raised nothing, so those tips never showed (2026-12-28).
+ */
+export function raises(scope: string): { hover: { scope: string; backgroundColor: string } } {
+  return { hover: { scope, ...NO_LIGHT } }
+}
+
+/**
+ * A drawn control's light under the pointer: a wash in its own shape, `inset` px inside `px`, shown
+ * with its control's `group`. A hidden layer with no scope is lifted by the app into a floating
+ * card above the control (2026-12-28).
+ */
+function glow(el: Els, frame: Frame, key: string, px: number, inset: number, group: string): RenderNode {
   const { Box } = el
   return (
-    <Box position="absolute" top={0} bottom={0} left={0} right={0} alignItems="center" justifyContent="center" display="none" hover={{ display: 'flex' }}>
+    <Box position="absolute" top={0} bottom={0} left={0} right={0} alignItems="center" justifyContent="center" display="none" hover={{ scope: group, display: 'flex' }}>
       {pic(el, key + '-glow', lookOf(frame).art.glow(px, inset), '', px, CONTROL_PX)}
     </Box>
   )
@@ -223,10 +235,11 @@ export function capsule(el: Els, frame: Frame, c: { key: string; sea: Omit<Sea, 
 export function pill(el: Els, frame: Frame, key: string, label: string, look: PillLook, onPress: () => void, tone: Tone = 'violet', glyph?: Glyph): RenderNode {
   const { Box } = el
   const art = lookOf(frame).art.pill(label, look, tone, glyph)
+  const group = 'ripple-lit-' + key
   return (
-    <Box key={(look === 'primary' ? 'pill-' : 'ghost-') + key} position="relative" width={art.cells} height={rowsOf(CONTROL_PX)} flexShrink={0} alignItems="center" justifyContent="center">
+    <Box key={(look === 'primary' ? 'pill-' : 'ghost-') + key} position="relative" width={art.cells} height={rowsOf(CONTROL_PX)} flexShrink={0} alignItems="center" justifyContent="center" {...raises(group)}>
       {pic(el, key, art.source, label, art.cells * CELL_PX, CONTROL_PX)}
-      {glow(el, frame, key, art.cells * CELL_PX, 1)}
+      {glow(el, frame, key, art.cells * CELL_PX, 1, group)}
       {press(el, key, art.cells * CELL_PX, onPress, false, true)}
     </Box>
   )
@@ -243,10 +256,11 @@ export const CLOSE_CELLS = (CLOSE_PX + 4) / CELL_PX
 export function closeButton(el: Els, frame: Frame, key: string, label: string, onPress: () => void, scope?: string): RenderNode {
   const { Box } = el
   const art = lookOf(frame).art
+  const group = scope ?? 'ripple-lit-' + key
   return (
-    <Box key={'hv-' + key} position="relative" flexDirection="row" alignItems="center" justifyContent="center" width={CLOSE_CELLS} flexShrink={0} {...(scope ? { hover: { scope } } : {})}>
+    <Box key={'hv-' + key} position="relative" flexDirection="row" alignItems="center" justifyContent="center" width={CLOSE_CELLS} flexShrink={0} {...raises(group)}>
       {pic(el, key, art.close(), label, CLOSE_PX, CLOSE_PX)}
-      <Box position="absolute" top={0} bottom={0} left={0} right={0} alignItems="center" justifyContent="center" display="none" hover={{ display: 'flex' }}>
+      <Box position="absolute" top={0} bottom={0} left={0} right={0} alignItems="center" justifyContent="center" display="none" hover={{ scope: group, display: 'flex' }}>
         {pic(el, key + '-lit', art.close(true), label, CLOSE_PX, CLOSE_PX)}
       </Box>
       {press(el, key, CLOSE_CELLS * CELL_PX, onPress, false, true)}
@@ -271,10 +285,11 @@ export function wordCells(frame: Frame, label: string): number {
 export function word(el: Els, frame: Frame, key: string, on: boolean, label: string, onPress: () => void, busy = false, scope?: string): RenderNode {
   const { Box } = el
   const art = lookOf(frame).art.word(label, on, busy)
+  const group = (frame.surface === 'desktop' && scope) || 'ripple-lit-' + key
   return (
-    <Box key={(on ? 'word-on-' : 'ghost-') + key} position="relative" width={art.cells} height={rowsOf(CONTROL_PX)} flexShrink={0} alignItems="center" justifyContent="center" hover={frame.surface === 'desktop' && scope ? { scope } : undefined}>
+    <Box key={(on ? 'word-on-' : 'ghost-') + key} position="relative" width={art.cells} height={rowsOf(CONTROL_PX)} flexShrink={0} alignItems="center" justifyContent="center" {...raises(group)}>
       {pic(el, key, art.source, label, art.cells * CELL_PX, CONTROL_PX)}
-      {glow(el, frame, key, art.cells * CELL_PX, 1)}
+      {glow(el, frame, key, art.cells * CELL_PX, 1, group)}
       {press(el, key, art.cells * CELL_PX, onPress, false, true)}
     </Box>
   )
@@ -337,12 +352,15 @@ export function segmented<T extends string>(el: Els, frame: Frame, key: string, 
       <Box position="absolute" top={0} left={0}>
         {pic(el, 'seg-' + key, lookOf(frame).art.segmented(labels, cells, chosen, tone, colors), alt, total * CELL_PX, CONTROL_PX)}
       </Box>
-      {options.map((o, i) => (
-        <Box key={'sg-' + key + '-' + o.value} position="relative" width={cells[i]} height={rowsOf(CONTROL_PX)} flexShrink={0} hover={o.scope ? { scope: o.scope } : undefined}>
-          {glow(el, frame, 'sg-' + key + '-' + o.value, cells[i]! * CELL_PX, 3)}
-          {press(el, key + '-' + o.value, cells[i]! * CELL_PX, () => onPick(o.value), false, true)}
-        </Box>
-      ))}
+      {options.map((o, i) => {
+        const group = o.scope ?? 'ripple-lit-' + key + '-' + o.value
+        return (
+          <Box key={'sg-' + key + '-' + o.value} position="relative" width={cells[i]} height={rowsOf(CONTROL_PX)} flexShrink={0} {...raises(group)}>
+            {glow(el, frame, 'sg-' + key + '-' + o.value, cells[i]! * CELL_PX, 3, group)}
+            {press(el, key + '-' + o.value, cells[i]! * CELL_PX, () => onPick(o.value), false, true)}
+          </Box>
+        )
+      })}
     </Box>
   )
 }

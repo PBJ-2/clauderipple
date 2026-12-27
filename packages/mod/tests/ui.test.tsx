@@ -1620,7 +1620,9 @@ function tipsOf(tree: unknown) {
   walk(tree, n => {
     const hover = (n as Drawn & { hover?: { scope?: string; display?: string } }).hover
     if (n.type !== 'Box' || n.props?.display !== 'none' || hover?.display !== 'flex' || !hover.scope) return
-    out.push({ text: [...walkText(n)].join(''), props: n.props, scope: hover.scope, content: n.children })
+    const text = [...walkText(n)].join('')
+    // A control's light is hidden and scoped too, and holds a picture only.
+    if (text) out.push({ text, props: n.props, scope: hover.scope, content: n.children })
   })
   return out
 }
@@ -1652,9 +1654,13 @@ test('a control\'s tip is drawn in a full band, hidden and revealed by its scope
     expect(words(start), start).toBeDefined()
   }
   for (const tip of tips) {
-    expect(tip.props, tip.text).toMatchObject({ display: 'none', position: 'absolute', borderStyle: 'round', paddingX: 1.25, paddingY: 0.15 })
+    expect(tip.props, tip.text).toMatchObject({ display: 'none', position: 'absolute' })
     expect(tip.props?.key).toBeUndefined()
-    expect(tip.content?.[0]).toMatchObject({ type: 'Text', props: { size: 'caption', wrap: 'clip' } })
+    // The plate is in a group no tip is in: the pointer on it drops the tip, which never traps it.
+    const plate = tip.content![0] as Drawn & { hover?: { scope?: string }; children?: unknown[] }
+    expect(plate).toMatchObject({ type: 'Box', props: { borderStyle: 'round', paddingX: 1.25, paddingY: 0.15 } })
+    expect(plate.hover?.scope).toBe('ripple-tip-away')
+    expect(plate.children?.[0]).toMatchObject({ type: 'Text', props: { size: 'caption', wrap: 'clip' } })
     expect(typeof tip.scope, tip.text).toBe('string')
   }
   // Hovering the compact control (its own hover carries the same scope) reveals the compact tip.
