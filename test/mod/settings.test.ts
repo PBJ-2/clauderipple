@@ -19,6 +19,14 @@ test('defaults hold one ladder', () => {
   assert.deepEqual(DEFAULTS.allow, [])
   for (const key of ['tiers', 'preference', 'autoFloors', 'autoTieBand']) assert.equal(Object.hasOwn(DEFAULTS, key), false, key)
 })
+test('the Command Code Jev source survives a settings save and reload', () => {
+  const before = normalizeSettings({ judge: 'jev', jevSource: 'zen' })
+  const next = { ...before, jevSource: 'command-code' as const }
+  const rebased = applySettingsChanges({ ...before, language: 'ja' }, settingsChanges(before, next))
+  assert.equal(rebased.jevSource, 'command-code')
+  assert.equal(rebased.language, 'ja')
+  assert.deepEqual(normalizeSettings(JSON.parse(JSON.stringify(rebased))), rebased)
+})
 test('rebasing settings preserves remote siblings and deletes only locally removed fields', () => {
   const before = normalizeSettings({ providers: { old: true }, fallback: { agent: 'general-purpose', model: 'sonnet' }, allow: ['old'] })
   const after = normalizeSettings({ ...before, providers: { local: false }, fallback: { agent: 'custom' }, allow: ['local'] })

@@ -19,7 +19,7 @@ const config = (): Config => ({
 });
 
 test("judge-only predicate recognizes jev ids with effort suffixes, not chat models", () => {
-  for (const id of ["jev", "jev-1.13", "jev-1.13@high", "JEV-2"]) assert.equal(isJudgeOnlyModel(id), true);
+  for (const id of ["jev", "jev-1.13", "jev-1.13@high", "JEV-2", "typesafe/jev", "TypeSafe-AI/Jev@high"]) assert.equal(isJudgeOnlyModel(id), true);
   for (const id of ["gpt-6.1-sol", "deepseek-v4.1-flash", "claude-sonnet-5-5", "my-jev"]) assert.equal(isJudgeOnlyModel(id), false);
 });
 

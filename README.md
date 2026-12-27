@@ -818,6 +818,11 @@ router cannot find the CLI on its PATH.
 - **Command Code CLI** (`"transport": "cli"`) runs `commandcode -p` per request.
   This channel is also the CLI's own, so a Command Code update can change it.
 
+For **Judge → Jev → Command Code**, ClaudeRipple reuses the login from either
+CLI connection. No separate Jev key is needed. A Studio-only connection does
+not qualify. Jev uses Command Code's System One endpoint; check your plan for
+how those requests are billed.
+
 ## How it works
 
 ```

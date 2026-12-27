@@ -34,6 +34,7 @@ import http from "node:http";
 import { CommandCodeCliError, commandCodeReady, listCommandCodeModels } from "./providers/command-code/index.ts";
 import { COMMAND_CODE_API, readCommandCodeKey } from "./providers/command-code/api.ts";
 import { probeCommandCodeProvider } from "./providers/command-code/provider.ts";
+import { askCommandCodeJev, commandCodeJevBody, commandCodeJevConnection } from "./providers/command-code/jev.ts";
 import { validateCommandCodeKey } from "./providers/command-code/shared.ts";
 import { runCli, startCliDetached, parseUpdateCheck, parseConnectionState, parseDirectResult, type DetachedCli } from "./cli-control.ts";
 import { AutoUpdater } from "./autoupdate.ts";
@@ -3030,6 +3031,32 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           catch (error) { deps.log.warn(`admin: idleCompaction not synced: ${(error as Error).message}`); }
         }
         sendJson(res, result.stale ? 409 : 200, result.current);
+        return;
+      }
+      if (pathname === "/api/jev/command-code") {
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") { sendJson(res, 403, { error: "same-origin mod request required" }); return; }
+        if (method === "GET") {
+          sendJson(res, 200, { configured: !!await commandCodeJevConnection(deps.config()) });
+          return;
+        }
+        if (method !== "POST") { sendJson(res, 404, { error: "unknown endpoint or method" }); return; }
+        if (req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+          sendJson(res, 415, { error: "expected a JSON judge request" }); return;
+        }
+        const tooLarge = new Error("judge request too large");
+        let raw: unknown;
+        try { raw = JSON.parse((await readBody(req, 64 * 1024, tooLarge)).toString("utf8")); }
+        catch (error) { sendJson(res, error === tooLarge ? 413 : 400, { error: "invalid judge request" }); return; }
+        const body = commandCodeJevBody(raw);
+        if (!body) { sendJson(res, 400, { error: "invalid judge request" }); return; }
+        const connection = await commandCodeJevConnection(deps.config());
+        if (!connection) { sendJson(res, 409, { error: "Command Code subscription not connected" }); return; }
+        if (res.destroyed) return;
+        const abort = new AbortController();
+        res.once("close", () => abort.abort());
+        const result = await askCommandCodeJev(body, connection, abort.signal);
+        if (!res.destroyed) sendJson(res, result.status, result.body);
         return;
       }
       if (pathname === "/api/mod-options" && method === "GET") {

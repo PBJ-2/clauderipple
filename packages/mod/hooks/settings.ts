@@ -371,7 +371,7 @@ export function normalizeSettings(raw: unknown, workers?: readonly Worker[]): Se
   for (const key of ['effortAuto', 'keepWarm', 'idleCompact', 'setupDone', 'swampAlert'] as const) if (typeof value[key] === 'boolean') result[key] = value[key]
   if (Array.isArray(value.extras)) result.extras = [...new Set(value.extras.filter((part): part is string => typeof part === 'string' && EXTRAS.includes(part)))]
   const choices = {
-    judge: ['haiku', 'jev', 'model'], jevSource: ['typesafe', 'zen'], bias: [-2, -1, 0, 1, 2], floor: EFFORTS,
+    judge: ['haiku', 'jev', 'model'], jevSource: ['typesafe', 'zen', 'command-code'], bias: [-2, -1, 0, 1, 2], floor: EFFORTS,
     delegation: ['normal', 'eager'],
     ceiling: EFFORTS, agentAuto: ['off', 'auto', 'all'], keepWarmHours: [1, 2, 4, 8],
     layout: ['dashboard', 'minimal'],

@@ -1008,8 +1008,18 @@ async function endModeIfOver($: EngineInterface): Promise<void> {
   } catch (error) { await report($, 'mode end', error) }
   finally { endingMode = false }
 }
+const COMMAND_CODE_JEV = '/api/jev/command-code'
 async function jevKey($: EngineInterface, jevSource?: Settings['jevSource']): Promise<string | undefined> {
   const selected = jevSource ?? normalizeSettings(await read($, settingsDraft) ?? await read($, settings)).jevSource
+  if (selected === 'command-code') {
+    const configured = await (async () => {
+      const response = await $.http.fetch(`${await adminUrl($)}${COMMAND_CODE_JEV}`)
+      return response.ok && object(JSON.parse(response.text)).configured === true
+    })().catch(() => false)
+    const source = configured ? 'command-code' as const : null
+    if ((await read($, jev)).source !== source) await update($, jev, value => ({ ...value, source }))
+    return undefined
+  }
   if (selected === 'zen') {
     const file = await optionalFile($, `${await rippleHome($)}/config.json`)
     const key = file ? zenJev(JSON.parse(file)).authorization : undefined
@@ -1086,22 +1096,29 @@ async function judge($: EngineInterface, s: Settings, input: JudgeInput, testing
   if (s.judge === 'jev') {
     try {
       let source = s.jevSource
-      let key = await jevKey($, source)
-      // No TypeSafe key, but the router's OpenCode Zen offers Jev: ask Jev there.
-      if (!key && source === 'typesafe') {
-        key = await zenJevKey($)
-        if (key) source = 'zen'
-      }
-      if (!key) throw new Error(t(language, source === 'zen' ? 'jev.zenMissing' : 'toasts.keyMissing'))
       const body = jevEffortRequest(input)
-      let model = 'jev-latest'
-      if (source === 'zen') {
-        const file = await optionalFile($, `${await rippleHome($)}/config.json`)
-        model = file ? zenJev(JSON.parse(file)).model : model
+      const headers: Record<string, string> = { 'content-type': 'application/json' }
+      let model: string = body.model
+      let url: string
+      if (source === 'command-code') {
+        url = `${await adminUrl($)}${COMMAND_CODE_JEV}`
+      } else {
+        let key = await jevKey($, source)
+        // No TypeSafe key, but the router's OpenCode Zen offers Jev: ask Jev there.
+        if (!key && source === 'typesafe') {
+          key = await zenJevKey($)
+          if (key) source = 'zen'
+        }
+        if (!key) throw new Error(t(language, source === 'zen' ? 'jev.zenMissing' : 'toasts.keyMissing'))
+        if (source === 'zen') {
+          const file = await optionalFile($, `${await rippleHome($)}/config.json`)
+          model = file ? zenJev(JSON.parse(file)).model : model
+        }
+        headers.authorization = source === 'zen' ? key : `Bearer ${key}`
+        url = source === 'zen' ? 'https://opencode.ai/zen/v1/systemone' : 'https://api.typesafe.ai/v1/systemone'
       }
       const response = await Promise.race([
-        $.http.fetch(source === 'zen' ? 'https://opencode.ai/zen/v1/systemone' : 'https://api.typesafe.ai/v1/systemone', { method: 'POST', headers: { 'content-type': 'application/json', authorization: source === 'zen' ? key : `Bearer ${key}` }, body: JSON.stringify({ ...body, model }) })
-          .catch(() => 'network' as const),
+        $.http.fetch(url, { method: 'POST', headers, body: JSON.stringify({ ...body, model }) }).catch(() => 'network' as const),
         // Jev answers in about 2.1–2.4 s even with a full context (measured 2026-10-22), so 3 s timed
         // out whenever OpenCode slowed down — and the Haiku fallback then cost more than waiting.
         $.clock.sleep(5000).then(() => null),
@@ -1110,6 +1127,19 @@ async function judge($: EngineInterface, s: Settings, input: JudgeInput, testing
       if (!response || response === 'network') {
         blip = true
         throw new Error(jevFailure(response ? 'network' : 'timeout', language))
+      }
+      if (source === 'command-code') {
+        if (response.status === 404 || response.status === 409) {
+          await update($, jev, value => ({ ...value, source: null }))
+          throw new Error(t(language, 'jev.commandCodeMissing'))
+        }
+        if (response.status === 503 || response.status === 504) {
+          blip = true
+          throw new Error(jevFailure(response.status === 504 ? 'timeout' : 'network', language))
+        }
+        if (response.ok && (await read($, jev)).source !== 'command-code') {
+          await update($, jev, value => ({ ...value, source: 'command-code' as const }))
+        }
       }
       if (!response.ok) throw new Error(jevFailure(response.status, language))
       const json: unknown = JSON.parse(response.text)
@@ -1144,7 +1174,7 @@ async function judge($: EngineInterface, s: Settings, input: JudgeInput, testing
   const ms = Math.max(0, await $.clock.now() - started)
   await update($, stats, value => ({ ...value, judge: { ...value.judge, ms: value.judge.ms + ms } }))
   if (!testing) {
-    // The log pane lists it: a Jev call never reaches the router, so nothing else would show it.
+    // Show judge verdicts in the log pane even when the judge calls a provider directly.
     const run: JudgeRun = { at: started, for: 'prompt', asked: s.judge, by, ms, ...(verdict?.effort ? { effort: verdict.effort } : {}), ...(verdict?.sure !== undefined ? { sure: verdict.sure } : {}), ...(verdict?.asked ? { userAsked: verdict.asked } : {}), ...(failure ? { error: failure } : {}) }
     await update($, judgeRuns, value => [...value, run].slice(-40))
     // A network blip or timeout is said only when it happens twice running; Haiku covers the one prompt.
