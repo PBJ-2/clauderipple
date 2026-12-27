@@ -92,7 +92,7 @@ export function flatPictures(appearance: Appearance): Paint {
       return { source: doc(w, h, frame + label(text, w / 2, h, on ? ACCENT : MUTED, on ? 650 : 500), '.pu{animation:pu 1.3s ease-in-out infinite}@keyframes pu{50%{stroke-opacity:.25}}'), cells }
     },
 
-    extraHover: widthPx => doc(widthPx, CONTROL_PX, '<rect x="0" y="1" width="' + r(widthPx) + '" height="' + (CONTROL_PX - 2) + '" fill="' + INK + '" fill-opacity=".06"/>'),
+    glow: (widthPx, inset) => doc(widthPx, CONTROL_PX, '<rect x="' + inset + '" y="' + inset + '" width="' + r(widthPx - 2 * inset) + '" height="' + (CONTROL_PX - 2 * inset) + '" rx="' + (inset > 1 ? RX - 1 : RX) + '" fill="' + INK + '" fill-opacity=".08"/>'),
 
     // A ghost button is the page's tint with a hairline; the one thing to press is the accent's fill.
     pill: (text, look, _tone, glyph) => {

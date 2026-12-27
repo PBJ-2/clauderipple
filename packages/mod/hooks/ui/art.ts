@@ -313,7 +313,7 @@ export function switchArt(on: boolean, busy = false): string {
     ? '<defs><linearGradient id="t" x1="0" x2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#38c6ee"/></linearGradient><filter id="f" x="-30%" y="-60%" width="160%" height="220%"><feGaussianBlur stdDeviation="1.6"/></filter></defs>' +
       '<rect x="3" y="4" width="30" height="14" rx="7" fill="#7c5cff" opacity=".55" filter="url(#f)"/>' +
       '<rect x="2" y="2" width="32" height="18" rx="9" fill="url(#t)"/>' +
-      '<rect x="2.5" y="2.5" width="31" height="8" rx="4" fill="#fff" fill-opacity=".14"/>' +
+      '<rect x="6" y="3" width="24" height="7" rx="3.5" fill="#fff" fill-opacity=".14"/>' +
       '<circle class="' + (busy ? 'pu' : '') + '" cx="25" cy="11" r="7" fill="#fff"/><circle cx="25" cy="11" r="2.2" fill="#7c5cff" fill-opacity=".55"/>'
     : '<rect x="2.5" y="2.5" width="31" height="17" rx="8.5" fill="#fff" fill-opacity=".08" stroke="' + HAIR + '" stroke-opacity=".22"/>' +
       '<circle cx="11" cy="11" r="6.5" fill="' + SOFT + '" fill-opacity=".85"/>'
@@ -325,16 +325,10 @@ function lit(on: boolean): string {
   return ' class="' + (on ? 'on' : 'off') + '"'
 }
 
-/**
- * One cell of the drawn light laid over a control under the pointer (kit.tsx `extraHover`): a thin
- * white wash, its edges fading, on the water's dark.
- */
-export function extraHoverArt(widthPx: number): string {
-  return svg(widthPx, CONTROL_PX,
-    '<defs><linearGradient id="f" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".1"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>' +
-    '<linearGradient id="v" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".12"/><stop offset=".5" stop-color="#fff" stop-opacity=".02"/><stop offset="1" stop-color="#fff" stop-opacity=".12"/></linearGradient></defs>' +
-    '<rect x="0" y="2" width="' + r(widthPx) + '" height="' + r(CONTROL_PX - 4) + '" fill="url(#f)"/>' +
-    '<rect x="2" y="1" width="' + r(Math.max(0, widthPx - 4)) + '" height="' + r(CONTROL_PX - 2) + '" fill="url(#v)"/>')
+/** The light over a drawn control under the pointer (kit.tsx `glow`): a white wash in its capsule's shape. */
+export function glowArt(widthPx: number, inset: number): string {
+  const h = CONTROL_PX - 2 * inset
+  return svg(widthPx, CONTROL_PX, '<rect x="' + inset + '" y="' + inset + '" width="' + r(widthPx - 2 * inset) + '" height="' + h + '" rx="' + h / 2 + '" fill="#fff" fill-opacity=".1"/>')
 }
 
 /** The look of a drawn button: the one thing to press, or a quiet one. */
@@ -374,7 +368,7 @@ export function pillArt(label: string, look: PillLook, tone: Tone = 'violet', gl
     body +=
       '<defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="' + t.lo + '"/><stop offset="1" stop-color="' + t.hi + '"/></linearGradient></defs>' +
       '<rect x="1" y="1" width="' + r(w - 2) + '" height="' + (h - 2) + '" rx="' + (h / 2 - 1) + '" fill="url(#g)"/>' +
-      '<rect x="2" y="1.5" width="' + r(w - 4) + '" height="' + (h / 2 - 2) + '" rx="' + (h / 4) + '" fill="#fff" fill-opacity=".16"/>'
+      '<rect x="5" y="2.5" width="' + r(w - 10) + '" height="10" rx="5" fill="#fff" fill-opacity=".16"/>'
   } else {
     body += '<rect x="1" y="1" width="' + r(w - 2) + '" height="' + (h - 2) + '" rx="' + (h / 2 - 1) + '" fill="#fff" fill-opacity=".06" stroke="' + HAIR + '" stroke-opacity=".24"/>'
   }
@@ -405,7 +399,7 @@ export function wordArt(label: string, on: boolean, busy = false): { source: str
       '<filter id="f" x="-30%" y="-60%" width="160%" height="220%"><feGaussianBlur stdDeviation="1.8"/></filter></defs>' +
       (busy ? '<rect class="pu" x="1" y="1" width="' + r(w - 2) + '" height="' + (h - 2) + '" rx="' + (h / 2 - 1) + '" fill="none" stroke="' + t.hi + '" stroke-width="1.4" filter="url(#f)"/>' : '') +
       '<rect x="1" y="1" width="' + r(w - 2) + '" height="' + (h - 2) + '" rx="' + (h / 2 - 1) + '" fill="url(#g)"/>' +
-      '<rect x="2" y="1.5" width="' + r(w - 4) + '" height="' + (h / 2 - 2) + '" rx="' + (h / 4) + '" fill="#fff" fill-opacity=".16"/>' +
+      '<rect x="5" y="2.5" width="' + r(w - 10) + '" height="10" rx="5" fill="#fff" fill-opacity=".16"/>' +
       '<text x="' + r(w / 2) + '" y="' + r(h / 2 + size * 0.36) + '" text-anchor="middle" font-size="' + size + '" font-weight="650" fill="' + t.on + '">' + esc(label) + '</text>'
     css += busy ? '.pu{transform-box:fill-box;transform-origin:center;animation:pu 1.3s ease-in-out infinite}@keyframes pu{0%,100%{opacity:.55;transform:scale(1)}50%{opacity:.15;transform:scale(1.06)}}' : ''
   } else {
@@ -445,7 +439,7 @@ export function segmentedArt(labels: readonly string[], cells: readonly number[]
     body +=
       '<rect x="' + r(sx + 2) + '" y="6" width="' + r(sw - 4) + '" height="' + (h - 10) + '" rx="8" fill="' + (fill ?? t.glow) + '" opacity=".6" filter="url(#f)"/>' +
       '<rect x="' + r(sx) + '" y="3" width="' + r(sw) + '" height="' + (h - 6) + '" rx="' + (h / 2 - 3) + '" fill="' + (fill ?? 'url(#g)') + '"/>' +
-      '<rect x="' + r(sx + 1) + '" y="3.5" width="' + r(sw - 2) + '" height="' + ((h - 6) / 2 - 1) + '" rx="' + ((h - 6) / 4) + '" fill="#fff" fill-opacity=".16"/>'
+      '<rect x="' + r(sx + 4) + '" y="4" width="' + r(sw - 8) + '" height="8" rx="4" fill="#fff" fill-opacity=".16"/>'
   }
   labels.forEach((label, i) => {
     const lit = i === chosen

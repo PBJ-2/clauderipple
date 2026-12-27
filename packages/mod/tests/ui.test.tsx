@@ -2143,11 +2143,12 @@ test('the pressable limits row lights as the band\'s other buttons do, at the sa
         expect(row.borderColor, skin).toBe(effortNode.props!.borderColor)
         const { scope: _effortScope, ...effortHover } = effortNode.hover!
         const { scope, ...rowHover } = rowNode.hover!
-        expect(rowHover, skin).toEqual(effortHover)
+        // The same edge; the fill is the card Button's own light, so the row adds none.
+        expect(rowHover, skin).toEqual({ borderColor: effortHover.borderColor })
         expect(scope).toBe('ripple-tip-limits-open')
         // No host air above or below the figures; a fact's air either side.
         expect(row.paddingY).toBe(0)
-        expect(row.paddingX).toBe(0.5)
+        expect(row.paddingX).toBe(1)
         const button = nodes.get('limits-open')!
         expect(button.type).toBe('Button')
         expect(button.props?.plain).toBe(true)

@@ -143,6 +143,9 @@
     if (p.plain && children.some(c => c?.type === 'Box' || c?.type === 'Svg' || c?.type === 'Image')) {
       apply(b, { display: 'flex', flexShrink: 0, font: 'inherit', color: 'inherit', background: 'none', border: 'none', padding: '0' })
       if (p.label) b.setAttribute('aria-label', p.label)
+      // A card button lights whole under the pointer, in a round edge's own corners.
+      b.id = 'e' + ++uid
+      css.push('#' + b.id + '{border-radius:10px !important}#' + b.id + ':hover{background:' + t.ghost + ' !important}')
       for (const c of children) { const d = draw(c, t, scope, prefix); if (d) b.appendChild(d) }
       return b
     }
@@ -154,7 +157,9 @@
       else if (p.variant === 'primary') apply(b, { background: t.primary, color: '#fff', padding: '3px 9px', borderRadius: '6px' })
       else apply(b, { border: '1px solid ' + t.ghost, background: t.ghost, padding: '3px 9px', borderRadius: '6px' })
     }
-    css.push('#' + b.id + ':hover{background:' + (p.variant === 'primary' && !p.plain ? t.primary : t.ghost) + ' !important;color:' + (p.variant === 'primary' && !p.plain ? '#fff' : t.ink) + ' !important}')
+    // A Button's own hover background is an !important rule over its native light, as in the app.
+    const light = p.hover?.backgroundColor ? color(p.hover.backgroundColor, t) : p.variant === 'primary' && !p.plain ? t.primary : t.ghost
+    css.push('#' + b.id + ':hover{background:' + light + ' !important;color:' + (p.variant === 'primary' && !p.plain ? '#fff' : t.ink) + ' !important}')
     if (p.hotkey) {
       const k = document.createElement('span')
       k.textContent = p.hotkey
