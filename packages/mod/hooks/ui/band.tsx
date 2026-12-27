@@ -787,32 +787,32 @@ function limitsCardText(groups: readonly LimitGroup[], numbered: (g: LimitGroup)
 }
 
 function limitsRowDrawn(el: Els, frame: Frame, view: DashboardView, budget: number, onPress?: () => void): { node: RenderNode; tips: { key: string; text: string }[] } | null {
-  const { Box } = el
+  const { Box, Button } = el
   const plan = limitsRowPlan(frame, view, budget, !!onPress)
   if (!plan) return null
   const { groups, numbered, density, save, first, width } = plan
+  // VS Code draws a card Button's label alone, so keep its existing overlay there.
+  const card = frame.surface === 'desktop' ? onPress : undefined
   const drawn =groups.map(g => limitGroupDrawn(el, frame, g, limitGroupName(g, numbered(g)), save && first(g), density))
   const children: RenderNode[] = []
   drawn.forEach((d, i) => {
     if (i > 0) children.push(rule(el, frame, 'limits-' + groups[i]!.key))
     children.push(d.node)
   })
-  // Pressable, the row is lit under the pointer exactly as the band's other buttons are (the route,
-  // the effort and context chips): its own Box carries the skin's light, with a fact's air either
-  // side, and the press is laid over it. The light first sat in an empty absolute Box laid over the
-  // row so its edge could not grow the row; the app never drew it, and the row showed no box under
-  // the pointer where every other control did (the owner, 2026-10-29). A bordered host Box adds
-  // 8 px above and below unless paddingY is set, so it is set to none, and the row starts its
-  // round edge's two pixels higher, so the band stays the height it was. The figures start where
-  // they did: the row's own air is taken from the indent before it.
+  // The plain Button takes its size from the lit card itself; keep its padding and edge in flow.
   const lit = onPress ? { ...hoverLight(frame, tipScope('limits-open')), paddingX: PRESS_PAD, paddingY: 0 } : {}
+  const row = (
+    <Box key="limits-row" position={card ? undefined : 'relative'} flexDirection="row" alignItems="center" columnGap={LIMITS_GAP} flexShrink={0} {...lit}>
+      {children}
+      {!card && onPress ? press(el, 'limits-open', (width(groups) + PRESS_PAD * 2) * CELL_PX, onPress) : null}
+    </Box>
+  )
   return {
     node: (
       <Box key="band-limits" flexDirection="row" alignItems="center" paddingLeft={onPress ? SIGNAL_CELLS - PRESS_PAD : SIGNAL_CELLS} paddingTop={onPress ? LIMITS_TOP - LIGHT_EDGE : LIMITS_TOP}>
-        <Box key="limits-row" position="relative" flexDirection="row" alignItems="center" columnGap={LIMITS_GAP} flexShrink={0} {...lit}>
-          {children}
-          {onPress ? press(el, 'limits-open', (width(groups) + PRESS_PAD * 2) * CELL_PX, onPress) : null}
-        </Box>
+        {/* Keep the first row's positioned route from covering the card's top edge. */}
+        {card ? lift(el) : null}
+        {card ? <Button key="limits-open" plain label={t(frame.lang, 'limits.title')} onPress={() => card()}>{row}</Button> : row}
       </Box>
     ),
     tips: onPress

@@ -1817,23 +1817,28 @@ test('the terminal route keeps its output rate only beside the whole model name'
   expect((failed?.tail ?? []).map(run => run.text)).not.toContain('200 tok/s')
 })
 
-test('the desktop limits row is a button that opens the limits pane', async ($, on) => {
+test('the limits row opens the limits pane on desktop and in the editor', async ($, on) => {
   const { calls, fn } = recorder()
   const actions = { ...BAND_ACTIONS, toggleLimits: fn('limits') }
   const limits: DashboardView['limits'] = [
     { provider: 'claude', type: 'anthropic', title: 'Claude', account: 0, kind: 'five_hour', label: '', percent: 28, resetsAt: new Date(NOW + 2 * 3_600_000).toISOString() },
     { provider: 'claude', type: 'anthropic', title: 'Claude', account: 0, kind: 'seven_day', label: '', percent: 8, resetsAt: new Date(NOW + 3 * 86_400_000).toISOString() },
   ]
-  drawPane(on, 'limits-row', el => renderBand(el, { ...frameOf('desktop', 94), lang: 'ko' }, { ...DASH, extras: ['limits'], limits }, actions))
-  const ui = await mount($, 'limits-row', 'desktop', 94)
-  expect(await ui.find({ type: 'Button', key: 'limits-open' })).toBeDefined()
-  expect(tipsOf(await ui.drawn()).find(t => t.scope === 'ripple-tip-limits-open')?.text).toBe('한도 · 사용률과 초기화')
-  // The shares are on the row; the reset times are the pane's.
-  for (const figure of ['28%', '8%']) expect(await ui.find({ type: 'Text', text: figure }), figure).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /뒤$/ })).toBeUndefined()
-  await ui.press({ key: 'limits-open' })
-  expect(calls).toEqual(['limits'])
-  await ui.unmount()
+  drawPane(on, 'limits-row', (el, surface) => renderBand(el, { ...frameOf(surface, 94), lang: 'ko' }, { ...DASH, extras: ['limits'], limits }, actions))
+  for (const surface of ['desktop', 'vscode'] as const) {
+    const ui = await mount($, 'limits-row', surface, 94)
+    const button = await ui.find({ type: 'Button', key: 'limits-open' })
+    const label = String(button?.props.label)
+    if (surface === 'desktop') expect(label).toBe(STRINGS.ko['limits.title'])
+    else expect(label).toMatch(/^\u00a0+$/)
+    expect(tipsOf(await ui.drawn()).find(t => t.scope === 'ripple-tip-limits-open')?.text).toBe(surface === 'desktop' ? '한도 · 사용률과 초기화' : STRINGS.ko['band.limitsOpen'])
+    // The shares are on the row; the reset times are the pane's.
+    for (const figure of ['28%', '8%']) expect(await ui.find({ type: 'Text', text: figure }), figure).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /뒤$/ })).toBeUndefined()
+    await ui.press({ key: 'limits-open' })
+    await ui.unmount()
+  }
+  expect(calls).toEqual(['limits', 'limits'])
 })
 
 // 2026-11-09: a window the router expects to run out before its reset (`exhaustsAt`) is drawn at
@@ -2118,8 +2123,15 @@ test('the pressable limits row lights as the band\'s other buttons do, at the sa
         // No host air above or below the figures; a fact's air either side.
         expect(row.paddingY).toBe(0)
         expect(row.paddingX).toBe(0.5)
-        expect(await ui.find({ type: 'Button', key: 'limits-open' })).toBeDefined()
-      } else expect(row.borderStyle).toBeUndefined()
+        const button = nodes.get('limits-open')!
+        expect(button.type).toBe('Button')
+        expect(button.props?.plain).toBe(true)
+        expect(button.props?.label).toBe('Plan limits')
+        expect(button.children).toEqual([rowNode])
+      } else {
+        expect(row.borderStyle).toBeUndefined()
+        expect(nodes.has('limits-open')).toBe(false)
+      }
       at.push({ left: (outer.paddingLeft as number) + ((row.paddingX as number | undefined) ?? 0), top: (outer.paddingTop as number) + (active ? 2 / (19 / 2) : 0) })
       await ui.unmount()
     }
