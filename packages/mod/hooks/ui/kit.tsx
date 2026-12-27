@@ -45,7 +45,7 @@ const BUTTON_PAD = 7
  */
 export function hoverLight(frame: Frame, scope?: string): Record<string, unknown> {
   const look = lookOf(frame).lit
-  return { ...look, hover: { ...look.hover, ...(scope ? { scope } : {}) } }
+  return { ...look, paddingY: 0, hover: { ...look.hover, ...(scope ? { scope } : {}) } }
 }
 
 /** Rows a run of px takes, unrounded (the host takes fractions of a row). */
