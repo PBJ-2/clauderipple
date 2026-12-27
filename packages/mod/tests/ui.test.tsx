@@ -185,10 +185,10 @@ test('the band draws on both surfaces and its controls reach their callbacks', a
       expect(await ui.find({ type: 'Button', key: 'route' })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: 'gpt-6.1-sol' })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: 'High' })).toBeDefined()
-      // Pointing at a control says what it does, in the reason's place.
-      expect(await ui.find({ type: 'Text', text: /^Keep cache warm Off · / })).toBeDefined()
-      // What captions said is in the hover tips.
-      expect(await ui.find({ type: 'Text', text: /^Opus 5\.5 · Auto · Effort High — multi-file refactor/ })).toBeDefined()
+      // The hover tips keep the control's purpose and the judge's reason.
+      const tips = tipsOf(await ui.drawn())
+      expect(tips.find(t => t.scope === 'ripple-tip-warm')?.text).toContain('Keep cache warm Off · ')
+      expect(tips.find(t => t.scope === 'ripple-tip-effort')?.text).toContain('Opus 5.5 · Auto · Effort High — multi-file refactor')
       // The route has no tip of its own: the log it opens is its card (028aee5).
       expect(await ui.find({ type: 'Text', text: /^Last route: / })).toBeUndefined()
       // The route opens the log too; the effort its menu.
@@ -1615,13 +1615,12 @@ test('at 94 columns the limit is drawn beside the new controls', async ($, on) =
 })
 
 /** Every tip as drawn: the words it shows, and the hover that reveals it. */
-function tipsOf(tree: unknown): { text: string; display: unknown; scope: string | undefined }[] {
-  const out: { text: string; display: unknown; scope: string | undefined }[] = []
+function tipsOf(tree: unknown) {
+  const out: { text: string; props: Drawn['props']; scope: string; content: Drawn['children'] }[] = []
   walk(tree, n => {
     const hover = (n as Drawn & { hover?: { scope?: string; display?: string } }).hover
     if (n.type !== 'Box' || n.props?.display !== 'none' || hover?.display !== 'flex' || !hover.scope) return
-    const shown = [...walkText(n)]
-    out.push({ text: shown.join(''), display: n.props?.display, scope: hover?.scope })
+    out.push({ text: [...walkText(n)].join(''), props: n.props, scope: hover.scope, content: n.children })
   })
   return out
 }
@@ -1630,7 +1629,6 @@ function* walkText(node: unknown): Generator<string> {
   if (!node || typeof node !== 'object') return
   if (Array.isArray(node)) { for (const c of node) yield* walkText(c); return }
   const n = node as Drawn
-  if (n.type === 'Text') yield (n.children ?? []).join('')
   for (const c of n.children ?? []) yield* walkText(c)
 }
 
@@ -1650,15 +1648,17 @@ test('a control\'s tip is drawn in a full band, hidden and revealed by its scope
   expect(tips.length, 'tips: ' + tips.map(t => t.text.slice(0, 14)).join(' / ')).toBe(11)
   const words = (start: string) => tips.find(tip => tip.text.startsWith(start))
   expect(words('Last route')).toBeUndefined()
-  for (const start of ['Opus 5.5 · Auto', 'Context 38%', 'Prompt cache', 'Weekly limit 42%', 'Effort Auto', 'Keep cache warm', 'Agents:', 'Compact — ', 'New start (/clear) — ', 'Ripple settings', 'Hide the band']) {
+  for (const start of ['Effort · Opus 5.5 · Auto', 'Context · Context 38%', 'Cache · Prompt cache', 'Limits · Weekly limit 42%', 'Auto · Effort Auto', 'Warm · Keep cache warm', 'Agents · Agents:', 'Compact · Compact — ', 'Clear · New start (/clear) — ', 'Settings · Ripple settings', 'Hide the band']) {
     expect(words(start), start).toBeDefined()
   }
   for (const tip of tips) {
-    expect(tip.display, tip.text).toBe('none')
+    expect(tip.props, tip.text).toMatchObject({ display: 'none', position: 'absolute', borderStyle: 'round', paddingX: 1.25, paddingY: 0.15 })
+    expect(tip.props?.key).toBeUndefined()
+    expect(tip.content?.[0]).toMatchObject({ type: 'Text', props: { size: 'caption', wrap: 'clip' } })
     expect(typeof tip.scope, tip.text).toBe('string')
   }
   // Hovering the compact control (its own hover carries the same scope) reveals the compact tip.
-  const compact = words('Compact — ')!
+  const compact = words('Compact · ')!
   const joined = JSON.stringify(tree).includes('"scope":"' + compact.scope + '"')
   expect(joined, 'the compact control joins its tip\'s scope').toBe(true)
   expect(await ui.find({ type: 'Button', key: 'compact' })).toBeDefined()
@@ -1827,7 +1827,7 @@ test('the desktop limits row is a button that opens the limits pane', async ($, 
   drawPane(on, 'limits-row', el => renderBand(el, { ...frameOf('desktop', 94), lang: 'ko' }, { ...DASH, extras: ['limits'], limits }, actions))
   const ui = await mount($, 'limits-row', 'desktop', 94)
   expect(await ui.find({ type: 'Button', key: 'limits-open' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: '눌러서 기간별 사용률과 초기화 시간 보기' })).toBeDefined()
+  expect(tipsOf(await ui.drawn()).find(t => t.scope === 'ripple-tip-limits-open')?.text).toBe('한도 · 사용률과 초기화')
   // The shares are on the row; the reset times are the pane's.
   for (const figure of ['28%', '8%']) expect(await ui.find({ type: 'Text', text: figure }), figure).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /뒤$/ })).toBeUndefined()
@@ -1966,15 +1966,22 @@ test('compact draws the forecast as a tone alone, with the whole sentence in the
   await ui.unmount()
 })
 
-test('the pressable row\'s one tip names the forecasts too, and is unchanged without one', async ($, on) => {
-  drawPane(on, 'tip-forecast', el => renderBand(el, { ...frameOf('desktop', 200), lang: 'ko' }, { ...DASH, extras: ['limits'], limits: FORECAST }, { ...BAND_ACTIONS, toggleLimits: () => undefined }))
-  drawPane(on, 'tip-plain', el => renderBand(el, { ...frameOf('desktop', 200), lang: 'ko' }, { ...DASH, extras: ['limits'], limits: withoutForecast(FORECAST) }, { ...BAND_ACTIONS, toggleLimits: () => undefined }))
-  const risky = await mount($, 'tip-forecast', 'desktop', 200)
-  const said = (await risky.findAll({ type: 'Text' })).map(x => String(x.text))
-  expect(said).toContain(STRINGS.ko['band.limitsOpen'] + ' · Claude 5시간: 이 속도라면 2시간 10분 후 한도가 소진됩니다 · Claude 주간: 이 속도라면 45분 후 한도가 소진됩니다')
+test('the pressable limits card puts soonest forecasts first and uses the first row', async ($, on) => {
+  for (const [id, limits] of [['tip-forecast', FORECAST], ['tip-plain', withoutForecast(FORECAST)]] as const) {
+    drawPane(on, id, el => renderBand(el, { ...frameOf('desktop', 86), lang: 'ko' }, { ...DASH, extras: ['limits'], limits, effortMenu: true }, { ...BAND_ACTIONS, toggleLimits: () => undefined }))
+  }
+  const risky = await mount($, 'tip-forecast', 'desktop', 86)
+  const tips = tipsOf(await risky.drawn())
+  const tip = (key: string) => tips.find(t => t.scope === 'ripple-tip-' + key)!
+  expect(tip('limits-open').text).toBe('한도 · 사용률과 초기화 · 이 속도라면 Claude: 주간 ~45분, 5시간 ~2시간')
+  expect(Number(tip('limits-open').props?.top)).toBeLessThan(Number(tip('auto').props?.top))
+  for (const name of ['auto', 'low', 'medium', 'high', 'xhigh', 'max']) {
+    expect(tip('pick-' + name).props?.top).toBe(tip('auto').props?.top)
+    expect(await risky.find({ type: 'Button', key: 'pick-' + name })).toBeDefined()
+  }
   await risky.unmount()
-  const plain = await mount($, 'tip-plain', 'desktop', 200)
-  expect((await plain.findAll({ type: 'Text' })).map(x => String(x.text))).toContain(STRINGS.ko['band.limitsOpen'])
+  const plain = await mount($, 'tip-plain', 'desktop', 86)
+  expect(tipsOf(await plain.drawn()).find(t => t.scope === 'ripple-tip-limits-open')?.text).toBe('한도 · 사용률과 초기화')
   await plain.unmount()
 })
 

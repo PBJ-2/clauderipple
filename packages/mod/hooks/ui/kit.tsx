@@ -252,7 +252,7 @@ export function word(el: Els, frame: Frame, key: string, on: boolean, label: str
   const { Box } = el
   const art = lookOf(frame).art.word(label, on, busy)
   return (
-    <Box key={(on ? 'word-on-' : 'ghost-') + key} position="relative" width={art.cells} height={rowsOf(CONTROL_PX)} flexShrink={0} alignItems="center" justifyContent="center">
+    <Box key={(on ? 'word-on-' : 'ghost-') + key} position="relative" width={art.cells} height={rowsOf(CONTROL_PX)} flexShrink={0} alignItems="center" justifyContent="center" hover={frame.surface === 'desktop' && scope ? { scope } : undefined}>
       {pic(el, key, art.source, label, art.cells * CELL_PX, CONTROL_PX)}
       <Box position="absolute" top={0} bottom={0} left={0} right={0} display="none" hover={{ scope }}>
         {lift(el)}
@@ -296,10 +296,10 @@ export function well(el: Els, frame: Frame, key: string, cells: number, field: R
   )
 }
 
-export type SegmentOption<T extends string> = { value: T; label: string }
+export type SegmentOption<T extends string> = { value: T; label: string; scope?: string }
 
 /** Each segment's cells: its label drawn at 12 px with air either side, at least five cells. */
-function segmentCells(labels: readonly string[]): number[] {
+export function segmentCells(labels: readonly string[]): number[] {
   return labels.map(label => Math.max(5, Math.ceil((labelPx(label, 12) + 26) / CELL_PX)))
 }
 
@@ -321,7 +321,7 @@ export function segmented<T extends string>(el: Els, frame: Frame, key: string, 
         {pic(el, 'seg-' + key, lookOf(frame).art.segmented(labels, cells, chosen, tone, colors), alt, total * CELL_PX, CONTROL_PX)}
       </Box>
       {options.map((o, i) => (
-        <Box key={'sg-' + key + '-' + o.value} position="relative" width={cells[i]} height={rowsOf(CONTROL_PX)} flexShrink={0}>
+        <Box key={'sg-' + key + '-' + o.value} position="relative" width={cells[i]} height={rowsOf(CONTROL_PX)} flexShrink={0} hover={o.scope ? { scope: o.scope } : undefined}>
           {press(el, key + '-' + o.value, cells[i]! * CELL_PX, () => onPick(o.value))}
         </Box>
       ))}

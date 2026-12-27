@@ -65,6 +65,7 @@ export type Look = {
   tone: (tone: Tone) => string
   capsule: Surface
   tile: Surface
+  tooltip: { backgroundColor: string; borderColor: string; ink: string; accent: string }
   /** A control under the pointer (kit.tsx `lit`): its hover alone. */
   lit: Surface
   art: Pictures
@@ -90,6 +91,7 @@ const DEEP: Look = {
   capsule: { borderStyle: 'round', borderColor: 'rgba(128,124,116,0.55)', backgroundColor: deep.WATER[1] },
   tile: { borderStyle: 'round', borderColor: 'rgba(255,255,255,0.1)', backgroundColor: 'rgba(255,255,255,0.045)', hover: { borderColor: 'rgba(255,255,255,0.26)', backgroundColor: 'rgba(255,255,255,0.075)' } },
   lit: { borderStyle: 'round', borderColor: 'rgba(0,0,0,0)', hover: { backgroundColor: 'rgba(255,255,255,0.09)', borderColor: 'rgba(255,255,255,0.16)' } },
+  tooltip: { backgroundColor: '#302b37', borderColor: '#9487a6', ink: deep.INK, accent: deep.TONE.violet.text },
   // The glyph drawn for the deep: the dark palette, its lavender tone, whatever the theme.
   art: { ...DEEP_PAINT, signal: (signal, size, percent, dim) => signalSource(signal, size, 'dark', percent, dim) },
 }
@@ -122,6 +124,9 @@ function flat(appearance: Appearance): Look {
     capsule: { borderStyle: 'round', borderColor: 'rgba(128,124,116,0.3)' },
     tile: { borderStyle: 'round', borderColor: 'rgba(128,124,116,0.22)', backgroundColor: 'rgba(128,124,116,0.04)', hover: { borderColor: 'rgba(128,124,116,0.4)', backgroundColor: 'rgba(128,124,116,0.08)' } },
     lit: { borderStyle: 'round', borderColor: 'rgba(0,0,0,0)', hover: { backgroundColor: 'rgba(128,124,116,0.12)', borderColor: 'rgba(0,0,0,0)' } },
+    tooltip: appearance === 'light'
+      ? { backgroundColor: '#ffffff', borderColor: '#aca29a', ink: '#1f1e1d', accent: text.accent }
+      : { backgroundColor: '#30302e', borderColor: '#898781', ink: '#f0efec', accent: textTone('dark').accent },
     art: { ...flatPictures(appearance), signal: (signal, size, percent, dim) => signalSource(signal, size, appearance, percent, dim) },
   }
   FLATS.set(appearance, look)

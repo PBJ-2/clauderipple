@@ -116,7 +116,9 @@
     const el = document.createElement('span')
     el.style.display = inline ? 'inline' : 'block'
     el.style.whiteSpace = p.wrap === 'wrap' ? 'pre-wrap' : 'pre'
-    if (p.wrap && p.wrap.startsWith('truncate')) { el.style.overflow = 'hidden'; el.style.textOverflow = 'ellipsis'; el.style.minWidth = '0' }
+    if (p.wrap && (p.wrap.startsWith('truncate') || p.wrap === 'clip')) { el.style.overflow = 'hidden'; el.style.textOverflow = p.wrap === 'clip' ? 'clip' : 'ellipsis'; el.style.minWidth = '0' }
+    if (p.size === 'caption') { el.style.fontSize = '11px'; el.style.lineHeight = '14px' }
+    if (p.weight === 'semibold') el.style.fontWeight = '650'
     if (p.color) el.style.color = color(p.color, t)
     if (p.dimColor) el.style.color = t.dim
     if (p.backgroundColor) el.style.backgroundColor = color(p.backgroundColor, t)

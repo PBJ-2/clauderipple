@@ -224,7 +224,7 @@ test('the band\'s context chip is a lit press that opens the pane; without the p
     expect((await ui.find({ type: 'Box', key: 'fact-context' }))?.props.borderStyle, skin).toBe('round')
     // The tip leaves out the share the chip shows, so it fits its room; it starts past the chip
     // rather than over it, so the press and the light stay the chip's.
-    expect(await ui.find({ type: 'Text', text: '76k / 200k 토큰 · 눌러서 자세히 보기' }), skin).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /76k \/ 200k 토큰 · 눌러서 자세히 보기/ }), skin).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'tip-context' }), skin).toBeUndefined()
     await ui.press({ key: 'context' })
     await ui.unmount()
@@ -233,7 +233,7 @@ test('the band\'s context chip is a lit press that opens the pane; without the p
   expect(await plain.find({ type: 'Button', key: 'context' })).toBeUndefined()
   expect((await plain.find({ type: 'Box', key: 'fact-context' }))?.props.borderStyle).toBeUndefined()
   expect(await plain.find({ type: 'Text', text: '38%' })).toBeDefined()
-  expect(await plain.find({ type: 'Text', text: /^컨텍스트 38% \/ 200k/ })).toBeDefined()
+  expect(await plain.find({ type: 'Text', text: /컨텍스트 38% \/ 200k/ })).toBeDefined()
   await plain.unmount()
   expect(opened).toBe(2)
 })
