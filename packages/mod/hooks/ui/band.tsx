@@ -628,13 +628,12 @@ function figureCells(percent: number): number {
 
 /**
  * How much each window takes, widest first; the row takes the first that fits all its groups.
- * `gauge`: name, bar, figure. `figures`: name and figure. `compact`: a group's figures alone,
- * "1 / 88 / 2%" in its windows' order (the menu-bar and old footer idiom), each in its own tone, the
- * names and resets in the group's tip. At ~100 columns four providers fit only compact
- * (2026-10-15: Claude, GPT, Gemini and Go took ~207 cells as gauges against 96).
+ * `gauge`: name, bar, figure and any forecast. `figures`: no bar. `labels`: no inline forecast,
+ * so the names still fit when the forecasts don't. `compact`: a group's figures alone,
+ * "1 / 88 / 2%" in its windows' order, each in its own tone, the names and resets in the group's tip.
  */
-type LimitDensity = 'gauge' | 'figures' | 'compact'
-const DENSITIES: readonly LimitDensity[] = ['gauge', 'figures', 'compact']
+type LimitDensity = 'gauge' | 'figures' | 'labels' | 'compact'
+const DENSITIES: readonly LimitDensity[] = ['gauge', 'figures', 'labels', 'compact']
 
 /**
  * The slot a window's pace forecast takes after its figure ("~2시간"): the widest it can read as
@@ -644,10 +643,12 @@ function exhaustCells(lang: Lang): number {
   return Math.ceil(Math.max(...exhaustShortWidest(lang).map(textPx)) / CELL_PX) + 1
 }
 
+const inlineExhaust = (item: LimitItem, density: LimitDensity, now: number) =>
+  density === 'gauge' || density === 'figures' ? exhaustLeft(item, now) : null
+
 /**
  * Cells one window takes at a density (compact: its number's slot and the separator after it). A
- * window with a pace forecast takes the forecast's slot too (gauge and figures; compact has only
- * its tone), which is why the clock is asked for: the forecast ends when its moment passes.
+ * window with a pace forecast takes its slot in gauge and figures, until the forecast expires.
  */
 export function limitItemCells(item: LimitItem, density: LimitDensity, lang: Lang, now: number): number {
   // A figure's slot and the " / " after it, in fractions of a cell: summed per group, then rounded up.
@@ -655,7 +656,7 @@ export function limitItemCells(item: LimitItem, density: LimitDensity, lang: Lan
   if (density === 'compact') return textPx('00 / ') / CELL_PX
   // The slot is the parts as drawn: FACT_GAP between them, and one to spare for a type wider than the estimate.
   const name = textPx(limitItemName(item, lang)) / CELL_PX + FACT_GAP * 2
-  return name + (density === 'gauge' ? BAR_W / CELL_PX + FACT_GAP : 0) + figureCells(item.percent) + (exhaustLeft(item, now) === null ? 0 : exhaustCells(lang))
+  return name + (density === 'gauge' ? BAR_W / CELL_PX + FACT_GAP : 0) + figureCells(item.percent) + (inlineExhaust(item, density, now) === null ? 0 : exhaustCells(lang))
 }
 
 /**
@@ -673,7 +674,7 @@ function limitItemDrawn(el: Els, frame: Frame, item: LimitItem, key: string, tip
   const { Text } = el
   const tone = limitItemTone(item, frame.now)
   const name = limitItemName(item, frame.lang)
-  const left = exhaustLeft(item, frame.now)
+  const left = inlineExhaust(item, density, frame.now)
   return drawnFact(
     el,
     key,

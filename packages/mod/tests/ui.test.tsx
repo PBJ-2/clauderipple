@@ -1923,6 +1923,31 @@ test('the limits row names its windows on a band with the room, and drops the na
   }
 })
 
+test('the limits row drops inline forecasts before window labels and keeps both providers when narrow', async ($, on) => {
+  const command = { provider: 'command-code', type: 'command-code', title: 'Command', account: 0, label: '' }
+  const gpt = { provider: 'chatgpt', type: 'chatgpt', title: 'GPT', account: 0, label: '' }
+  const limits: LimitItem[] = [
+    { ...command, kind: 'five_hour', percent: 2 },
+    { ...command, kind: 'seven_day', percent: 81, exhaustsAt: NOW + 2 * 3_600_000 },
+    { ...command, kind: 'window', windowMinutes: 43200, percent: 91, exhaustsAt: NOW + 2 * 86_400_000 },
+    { ...gpt, kind: 'five_hour', percent: 20 },
+    { ...gpt, kind: 'seven_day', percent: 3 },
+  ]
+  const actions = { ...BAND_ACTIONS, toggleLimits: () => undefined }
+  const view: DashboardView = { ...DASH, extras: ['limits'], limits }
+  const widths = [50, 86, 100]
+  for (const columns of widths) drawPane(on, 'command-' + columns, el => renderBand(el, frameOf('desktop', columns), view, actions))
+  for (const columns of widths) {
+    const ui = await mount($, 'command-' + columns, 'desktop', columns)
+    const texts = (await ui.findAll({ type: 'Text' })).map(x => String(x.text))
+    for (const provider of ['Command', 'GPT']) expect(texts.includes(provider), columns + ' ' + provider).toBe(true)
+    expect(texts.filter(text => /^(?:5-hour|Weekly|30d)$/.test(text)), String(columns)).toEqual(columns === 50 ? [] : ['5-hour', 'Weekly', '30d', '5-hour', 'Weekly'])
+    expect(texts.filter(text => /^~/.test(text)), String(columns)).toEqual(columns === 100 ? ['~2h', '~2d'] : [])
+    if (columns === 86) for (const percent of [2, 81, 91, 20, 3]) expect(texts.includes(percent + '%')).toBe(true)
+    await ui.unmount()
+  }
+})
+
 test('the row\'s facts are as wide as they were measured, forecast included, so narrowing keeps counting right', async ($, on) => {
   drawPane(on, 'width-forecast', el => renderBand(el, { ...frameOf('desktop', 200), lang: 'ko' }, { ...DASH, extras: ['limits'], limits: FORECAST }, BAND_ACTIONS))
   drawPane(on, 'width-plain', el => renderBand(el, { ...frameOf('desktop', 200), lang: 'ko' }, { ...DASH, extras: ['limits'], limits: withoutForecast(FORECAST) }, BAND_ACTIONS))
