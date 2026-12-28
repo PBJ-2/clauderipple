@@ -443,7 +443,7 @@ Claude 模型会以各自的名称出现在 Codex 的模型列表中（ClaudeRip
 | OpenRouter | Anthropic 兼容 | API 密钥 | 400+，自动发现 | 从 API 读取各模型对推理强度的支持情况 |
 | DeepSeek、Kimi、Z.ai GLM、MiniMax、Qwen（国际版 / 国内版） | Anthropic 兼容 | API 密钥 | 预设 | 已对照厂商文档验证 |
 | OpenCode Go、OpenCode Zen | OpenAI 兼容（部分模型使用 Anthropic 协议；Go 上还使用 Google 协议） | API 密钥 | 预设 | 显示 Go 的订阅额度和各模型价格 |
-| xAI Grok、Mistral、Groq、Together、Fireworks | OpenAI 兼容 | API 密钥 | 自动发现 | 格式转换（Chat Completions / Responses） |
+| xAI Grok、Mistral、Groq、Together、Fireworks、Eden AI | OpenAI 兼容 | API 密钥 | 自动发现 | 格式转换（Chat Completions / Responses） |
 | Ollama、LM Studio | OpenAI 兼容，本地 | 无 | 自动发现 | |
 | Anthropic | 原生 | Claude 登录（可多个）或 API 密钥 | Claude 模型 | Claude Desktop/Code 可选粘性轮换；Codex 只选用一个登录 |
 | 其他任何服务 | 自定义 | 自行选择 | 自动发现 | 任何 Anthropic 或 OpenAI 兼容端点 |

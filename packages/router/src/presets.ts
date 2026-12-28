@@ -524,6 +524,24 @@ export const PRESETS: ProviderPreset[] = [
     notes: "Chat Completions and streaming usage are documented; model discovery avoids stale account/model identifiers.",
     docsUrl: "https://docs.fireworks.ai/tools-sdks/openai-compatibility",
   },
+  // Docs: https://www.edenai.co/docs
+  {
+    id: "edenai",
+    kind: "openai-compatible",
+    name: "Eden AI",
+    vendorUrl: "https://www.edenai.co/",
+    anthropicBaseUrl: "https://api.edenai.run/v3",
+    authHeader: "authorization-bearer",
+    modelsUrl: "https://api.edenai.run/v3/models",
+    modelsAuthHeader: "authorization-bearer",
+    // Model ids are `provider/model` (e.g. `openai/gpt-latest`); discovery fills the list.
+    fallbackModels: [],
+    effortLevels: [],
+    thinking: "none",
+    verified: false,
+    notes: "One key for models from many vendors through Chat Completions and a model-list endpoint; ids are provider/model. Not yet checked against a live key here.",
+    docsUrl: "https://www.edenai.co/docs",
+  },
   // Docs: https://docs.ollama.com/api/openai-compatibility
   {
     id: "ollama",

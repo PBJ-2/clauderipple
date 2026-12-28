@@ -19,12 +19,21 @@ test("catalog distinguishes native and OpenAI-compatible presets", () => {
   const ids = new Set(PRESETS.map((preset) => preset.id));
   assert.equal(ids.has("custom"), false);
   assert.equal(ids.has("chatgpt"), false);
-  for (const id of ["xai-grok", "mistral", "groq", "together", "fireworks", "ollama", "lmstudio"]) {
+  for (const id of ["xai-grok", "mistral", "groq", "together", "fireworks", "edenai", "ollama", "lmstudio"]) {
     const preset = PRESETS.find((entry) => entry.id === id);
     assert.equal(preset?.kind, "openai-compatible", id);
     assert.equal(preset?.authHeader, "authorization-bearer", id);
     assert.match(preset?.modelsUrl ?? "", /\/models$/, id);
   }
+});
+
+// The OpenAI-compatible base carries `/v3`, so Chat Completions lands on /v3/chat/completions.
+test("Eden AI is an OpenAI-compatible preset on its v3 endpoint with a discovered model list", () => {
+  const preset = PRESETS.find((entry) => entry.id === "edenai");
+  assert.equal(preset?.anthropicBaseUrl, "https://api.edenai.run/v3");
+  assert.equal(preset?.modelsUrl, "https://api.edenai.run/v3/models");
+  assert.equal(preset?.wire, undefined, "Chat Completions, the default wire");
+  assert.deepEqual(preset?.fallbackModels, []);
 });
 
 // One subscription reaches its models through three endpoints, split by wire. It used to be three

@@ -757,7 +757,7 @@ começa durante a troca espera um momento em vez de falhar.
 | OpenRouter | compatível com Anthropic | chave de API | mais de 400, descoberta automática | suporte a esforço por modelo lido da API |
 | DeepSeek, Kimi, Z.ai GLM, MiniMax, Qwen (intl / cn) | compatível com Anthropic | chave de API | preset | conferido com a documentação do fornecedor |
 | OpenCode Go, OpenCode Zen | compatível com OpenAI (protocolo da Anthropic para alguns modelos; protocolo do Google no Go) | chave de API | preset | cota da assinatura do Go e preços por modelo exibidos |
-| xAI Grok, Mistral, Groq, Together, Fireworks | compatível com OpenAI | chave de API | descoberta automática | traduzido (Chat Completions / Responses) |
+| xAI Grok, Mistral, Groq, Together, Fireworks, Eden AI | compatível com OpenAI | chave de API | descoberta automática | traduzido (Chat Completions / Responses) |
 | Ollama, LM Studio | compatível com OpenAI, local | nenhuma | descoberta automática | |
 | Anthropic | nativo | login(s) do Claude ou chave de API | modelos Claude | rodízio opcional, com a conversa fixa na conta, para Claude Desktop/Code; o Codex escolhe um login |
 | Qualquer outro | personalizado | à sua escolha | descoberta automática | qualquer endpoint compatível com Anthropic ou OpenAI |
