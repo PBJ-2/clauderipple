@@ -621,7 +621,7 @@ Anthropic API 키로 갑니다. 구독 로그인 재사용은 Anthropic 약관�
 | OpenRouter | Anthropic 호환 | API 키 | 400+, 자동 검색 | 모델별 추론 강도 지원을 API에서 읽음 |
 | DeepSeek, Kimi, Z.ai GLM, MiniMax, Qwen(국제/중국) | Anthropic 호환 | API 키 | 프리셋 | 벤더 공식 문서로 확인 |
 | OpenCode Go, OpenCode Zen | OpenAI 호환(일부 모델은 Anthropic 프로토콜, Go는 Google 프로토콜도 사용) | API 키 | 프리셋 | Go 구독 한도와 모델별 가격 표시 |
-| xAI Grok, Mistral, Groq, Together, Fireworks | OpenAI 호환 | API 키 | 자동 검색 | 번역(Chat Completions / Responses) |
+| xAI Grok, Mistral, Groq, Together, Fireworks, Eden AI | OpenAI 호환 | API 키 | 자동 검색 | 번역(Chat Completions / Responses) |
 | Ollama, LM Studio | OpenAI 호환, 로컬 | 없음 | 자동 검색 | |
 | Anthropic | 네이티브 | Claude 로그인(복수 가능) 또는 API 키 | Claude 모델 | Claude Desktop/Code는 선택적 대화 고정 자동 전환, Codex는 로그인 하나 선택 |
 | 그 밖의 무엇이든 | 직접 입력 | 자유 | 자동 검색 | Anthropic·OpenAI 호환 엔드포인트라면 무엇이든 |

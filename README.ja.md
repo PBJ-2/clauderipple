@@ -446,7 +446,7 @@ ClaudeのモデルはCodexのモデル一覧にそれぞれの名前で表示さ
 | OpenRouter | Anthropic互換 | APIキー | 400以上、自動検出 | モデルごとの推論強度への対応をAPIから取得 |
 | DeepSeek、Kimi、Z.ai GLM、MiniMax、Qwen（国際版 / 中国版） | Anthropic互換 | APIキー | プリセット | ベンダーのドキュメントで確認済み |
 | OpenCode Go、OpenCode Zen | OpenAI互換（一部のモデルはAnthropicプロトコル、GoではGoogleプロトコルも） | APIキー | プリセット | Goのサブスクリプション枠とモデルごとの価格を表示 |
-| xAI Grok、Mistral、Groq、Together、Fireworks | OpenAI互換 | APIキー | 自動検出 | 変換（Chat Completions / Responses） |
+| xAI Grok、Mistral、Groq、Together、Fireworks、Eden AI | OpenAI互換 | APIキー | 自動検出 | 変換（Chat Completions / Responses） |
 | Ollama、LM Studio | OpenAI互換、ローカル | なし | 自動検出 | |
 | Anthropic | ネイティブ | Claudeのログイン（複数可）またはAPIキー | Claudeモデル | Claude Desktop/Code向けに会話ごとにアカウントを固定するローテーション（任意）、Codexはログインを1つ選択 |
 | その他 | カスタム | 任意 | 自動検出 | Anthropic互換またはOpenAI互換の任意のエンドポイント |

@@ -771,7 +771,7 @@ llamada al modelo que empieza durante el cambio espera un momento en lugar de fa
 | OpenRouter | Compatible con Anthropic | clave de API | más de 400, descubierta | compatibilidad de esfuerzo por modelo leída de la API |
 | DeepSeek, Kimi, Z.ai GLM, MiniMax, Qwen (intl / cn) | Compatible con Anthropic | clave de API | predefinida | verificado con la documentación del proveedor |
 | OpenCode Go, OpenCode Zen | Compatible con OpenAI (protocolo de Anthropic para algunos modelos; protocolo de Google en Go) | clave de API | predefinida | se muestran la cuota de la suscripción de Go y los precios por modelo |
-| xAI Grok, Mistral, Groq, Together, Fireworks | Compatible con OpenAI | clave de API | descubierta | traducido (Chat Completions / Responses) |
+| xAI Grok, Mistral, Groq, Together, Fireworks, Eden AI | Compatible con OpenAI | clave de API | descubierta | traducido (Chat Completions / Responses) |
 | Ollama, LM Studio | Compatible con OpenAI, local | ninguna | descubierta | |
 | Anthropic | nativo | inicio(s) de sesión de Claude o clave de API | modelos de Claude | rotación opcional de cuentas con afinidad por conversación para Claude Desktop/Code; Codex elige un inicio de sesión |
 | Cualquier otro | personalizado | a tu elección | descubierta | cualquier endpoint compatible con Anthropic u OpenAI |
