@@ -15,7 +15,10 @@ export function commandCodeHome(): string {
 /** The key the CLI signed in with. `COMMAND_CODE_API_KEY` wins, as it does for the CLI. */
 export async function readCommandCodeKey(home = commandCodeHome()): Promise<string | undefined> {
   const env = process.env.COMMAND_CODE_API_KEY?.trim();
-  if (env) return env;
+  return env || readCommandCodeLoginKey(home);
+}
+
+export async function readCommandCodeLoginKey(home = commandCodeHome()): Promise<string | undefined> {
   try {
     const json = JSON.parse(await readFile(path.join(home, "auth.json"), "utf8")) as { apiKey?: unknown };
     return typeof json.apiKey === "string" && json.apiKey.trim() ? json.apiKey.trim() : undefined;

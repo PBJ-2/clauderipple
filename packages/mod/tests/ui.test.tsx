@@ -561,13 +561,13 @@ test('band, settings and log pictures stay within the SVG limit on every surface
 test('Jev key and Test row appear only for TypeSafe Jev with no known key', async ($, on) => {
   const sources: JevState['source'][] = [null, 'zen', 'env', 'file', 'pasted']
   for (const judge of ['haiku', 'jev', 'model'] as const) {
-    for (const jevSource of ['typesafe', 'zen'] as const) {
+    for (const jevSource of ['typesafe', 'zen', 'command-code'] as const) {
       for (const source of sources) drawPane(on, [judge, jevSource, source].join('-'), (el, surface) => renderSettings(el, frameOf(surface), { settings: { ...SETTINGS, judge, jevSource }, jev: { source, test: { state: 'idle' } } }, QUICK_ACTIONS))
     }
   }
   for (const surface of SURFACES) {
     for (const judge of ['haiku', 'jev', 'model'] as const) {
-      for (const jevSource of ['typesafe', 'zen'] as const) {
+      for (const jevSource of ['typesafe', 'zen', 'command-code'] as const) {
         for (const source of sources) {
           const ui = await mount($, [judge, jevSource, source].join('-'), surface)
           const shown = judge === 'jev' && jevSource === 'typesafe' && (source === null || source === 'zen')

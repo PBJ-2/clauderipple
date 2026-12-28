@@ -172,7 +172,7 @@ export type Settings = {
   ceiling: Effort
   /** off: never; auto: ripple:auto/auto; all: non-plugin workers except host helpers and native Explore/Plan (2026-10-24). */
   agentAuto: 'off' | 'auto' | 'all'
-  jevSource: 'typesafe' | 'zen'
+  jevSource: 'typesafe' | 'zen' | 'command-code'
   /** Only the general ladder: the four workers replaced the per-field rules (2026-10-12). */
   rules: { general: Rule }
   /** Base's optional domain ladders, separate from retired `rules.<domain>` overrides. */
@@ -560,7 +560,7 @@ export type HandoffStage = 'writing' | 'opened' | 'copied' | 'failed'
 export type SetupStep = 1 | 2 | 3 | 4
 export type ResultStage = 'tidying' | 'handingOff' | 'handoffDone' | 'compacting' | 'compacted' | 'failed'
 export type JevState = {
-  source: 'env' | 'file' | 'pasted' | 'zen' | null
+  source: 'env' | 'file' | 'pasted' | 'zen' | 'command-code' | null
   test: { state: 'idle' | 'testing' | 'ok' | 'fail'; message?: string }
 }
 

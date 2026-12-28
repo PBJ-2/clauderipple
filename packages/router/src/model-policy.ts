@@ -1,8 +1,7 @@
-// OpenCode Zen's presets.ts note documents jev's /systemone-only judging shape:
-// it cannot answer an ordinary chat/Responses/Messages turn. Keep it configurable
-// for judges, but never advertise it as a chat model or generate a worker for it.
+// Jev answers /systemone judgements, not ordinary chat/Responses/Messages turns.
 export function isJudgeOnlyModel(modelId: string): boolean {
-  return modelId.toLowerCase().startsWith("jev");
+  const id = modelId.toLowerCase();
+  return id.startsWith("jev") || /^typesafe(?:-ai)?\/jev(?:@[a-z]+)?$/.test(id);
 }
 
 /**

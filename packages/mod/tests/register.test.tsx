@@ -3720,6 +3720,44 @@ test('an unsure Jev still decides: no Haiku call, no alert, key only to TypeSafe
   expect(await (await band($)).find({ type: 'Text', text: /not answering/ })).toBeUndefined()
 })
 
+test('Command Code Jev sends both judge questions to the router and never switches to a paid Jev key', async ($, on) => {
+  const paths: string[] = []
+  const b = boundaries(on, { judge: 'jev', jevSource: 'command-code' }, { key: 'unused-typesafe-secret', paths })
+  const judges = judgeStub(on, '{"effort":"low","why":"fallback"}')
+  const sent = stepStub(on)
+  const urls: string[] = []
+  let requests = 0
+  let configured = true
+  on('http.fetch', ($, e, next) => {
+    if (e.url.endsWith('/api/mod-settings')) return next(e)
+    urls.push(e.url)
+    if (e.url.endsWith('/api/jev/command-code')) {
+      if (e.init?.method !== 'POST') return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ configured }) } }
+      requests++
+      expect(e.url).toBe('http://127.0.0.1:9992/api/jev/command-code')
+      expect(e.init.headers?.authorization).toBeUndefined()
+      expect(JSON.parse(jsonBody(e.init.body)).questions).toMatchObject({ effort: { type: 'choice' }, asked: { type: 'choice' } })
+      if (!configured) return { value: { ok: false, status: 409, headers: {}, text: '{}' } }
+      return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify({ answers: { effort: { choice: 'low', confidence: 0.9 }, asked: { choice: 'high', confidence: 0.99 } } }) } }
+    }
+    return { value: { ok: true, status: 200, headers: {}, text: '{"requests":[]}' } }
+  })
+  await start($)
+  await submit($)
+  await step($)
+  expect(requests).toBe(1)
+  expect(sent[0]?.effort).toBe('high')
+  expect(judges.length).toBe(0)
+  await complete($)
+  await b.clock.advance(60000)
+  configured = false
+  await submit($, 'Now implement another specified change and verify.')
+  expect(requests).toBe(2)
+  expect(judges.length).toBe(1)
+  expect(urls.every(url => url.startsWith('http://127.0.0.1:9992/'))).toBe(true)
+  expect(paths.some(path => path.includes('/.config/jev/') || path.includes('/.commandcode/'))).toBe(false)
+})
+
 test('Jev times out at five seconds without blocking the person prompt, and says so only the second time running', async ($, on) => {
   const b = boundaries(on, { judge: 'jev' }, { key: 'test-secret' })
   const judges = judgeStub(on, '{"effort":"medium","why":"fallback"}')

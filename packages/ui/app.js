@@ -7150,11 +7150,17 @@ function modJudgeCard() {
   const footers = [];
   if (s.judge === "haiku") rows.push(el("div", { class: "cell-note", text: t("mod.haikuHint") }));
   if (s.judge === "jev") {
-    rows.push(cell(t("mod.jevSource"), modSegmented("jev-source", [{ value: "typesafe", label: t("mod.typesafe") }, { value: "zen", label: t("mod.zen") }], s.jevSource, t("mod.jevSource"), (jevSource) => modPatch({ jevSource })), null, "wide"));
+    rows.push(cell(t("mod.jevSource"), modSegmented("jev-source", [
+      { value: "typesafe", label: t("mod.typesafe") },
+      { value: "zen", label: t("mod.zen") },
+      { value: "command-code", label: PROVIDER_TYPE_TITLES["command-code"] },
+    ], s.jevSource, t("mod.jevSource"), (jevSource) => modPatch({ jevSource })), null, "wide"));
     if (s.jevSource === "zen") {
       rows.push(zen && zen.configured
         ? cell(t("mod.model"), el("span", { class: "mono", text: zen.model }), modCap(t("mod.zenKey")))
         : cell(el("span", { class: "cell-label", text: modCap(t("mod.zenMissing")) }), el("button", { class: "btn secondary compact", type: "button", text: t("nav.providers"), onclick: () => showView("providers") }), t("mod.zenAdd")));
+    } else if (s.jevSource === "command-code") {
+      rows.push(cell(PROVIDER_TYPE_TITLES["command-code"], el("button", { class: "btn secondary compact", type: "button", text: t("nav.providers"), onclick: () => showView("providers") }), t("mod.commandCodeSubscription")));
     } else {
       rows.push(el("div", { class: "cell-note", text: t("mod.jevKeyNote") }));
     }
