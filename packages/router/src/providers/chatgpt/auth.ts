@@ -167,20 +167,22 @@ export async function login(openBrowser: (url: string) => void): Promise<Omit<To
       server.close();
       resolve(u.searchParams.get("code") ?? "");
     });
-    server.on("error", reject);
-    server.listen(OAUTH.port, "127.0.0.1", () => openBrowser(url.toString()));
-    setTimeout(() => {
+    const timeout = setTimeout(() => {
       server.close();
       reject(new Error("login timed out after 5 minutes"));
     }, 5 * 60 * 1000).unref();
+    server.once("close", () => clearTimeout(timeout));
+    server.once("error", (error) => { clearTimeout(timeout); reject(error); });
+    server.listen(OAUTH.port, "127.0.0.1", () => openBrowser(url.toString()));
   });
 
   const res = await fetch(OAUTH.tokenUrl, {
     method: "POST",
+    signal: AbortSignal.timeout(30_000),
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: OAUTH.redirectUri, client_id: OAUTH.clientId, code_verifier: verifier }),
   });
-  if (!res.ok) throw new Error(`token exchange failed: HTTP ${res.status} ${await res.text()}`);
+  if (!res.ok) throw new Error(`token exchange failed: HTTP ${res.status}`);
   const j = (await res.json()) as { access_token: string; refresh_token?: string; id_token?: string; expires_in?: number };
   const accountId = accountIdFromToken(j.access_token) ?? (j.id_token ? accountIdFromToken(j.id_token) : null);
   if (!accountId) throw new Error("token has no chatgpt_account_id claim");

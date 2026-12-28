@@ -54,6 +54,7 @@ async function withAdmin(
     runCli?: (args: string[], timeout?: number) => Promise<{ ok: boolean; output: string; stdout?: string }>;
     chainProbe?: (opts: unknown) => Promise<{ ok: boolean; detail: string; ms: number }>;
     startCliDetached?: (args: string[], log: string) => void;
+    chatgptOAuth?: NonNullable<AdminDeps["chatgptOAuth"]>;
     claudeOAuthFetch?: (url: string, init: RequestInit) => Promise<Response>;
     openBrowser?: (url: string) => boolean;
     observedClaudeCodeAuth?: ObservedClaudeCodeAuth;
@@ -2476,37 +2477,55 @@ test("status says whether the Claude desktop app has been on this computer (#183
   }, { picker: () => ({ enabled: false, hosts: [], last: null, desktopPresent: false }) });
 });
 
-test("ChatGPT login starts without waiting and reports its eventual result", async () => {
-  let complete: ((value: { ok: boolean; output: string }) => void) | undefined;
-  const calls: { args: string[]; timeout?: number }[] = [];
-  const runCli = (args: string[], timeout?: number) => {
-    calls.push({ args, ...(timeout === undefined ? {} : { timeout }) });
-    return new Promise<{ ok: boolean; output: string }>((resolveP) => { complete = resolveP; });
+test("ChatGPT login exposes only the active URL, opens it once, and saves the grant", async () => {
+  const url = "https://example.test/authorize?state=mock";
+  const grant = { accessToken: "private-test-grant", accountId: "fixture", expiresAt: Date.now() + 3_600_000 };
+  let complete!: (value: typeof grant) => void;
+  let fail!: (error: Error) => void;
+  const opened: string[] = [];
+  const chatgptOAuth: NonNullable<AdminDeps["chatgptOAuth"]> = (publishUrl) => {
+    publishUrl(url);
+    return new Promise((resolve, reject) => { complete = resolve; fail = reject; });
   };
+  const openBrowser = (value: string) => { opened.push(value); return false; };
   await withAdmin(makeCfg({ providers: { gpt: { type: "chatgpt", auth: "own" } } }), async ({ port }) => {
-    const started = await fetch(`${base()}:${port}/api/chatgpt-login`, { method: "POST" });
-    assert.equal(started.status, 200);
-    assert.deepEqual(await started.json(), { started: true });
-    assert.deepEqual(calls, [{ args: ["login"], timeout: 330_000 }]);
-    const duplicate = await fetch(`${base()}:${port}/api/chatgpt-login`, { method: "POST" });
-    assert.deepEqual(await duplicate.json(), { running: true });
-    assert.equal(calls.length, 1);
-
-    const inProgress = await fetch(`${base()}:${port}/api/chatgpt-login`);
-    const pending = await inProgress.json() as { running: boolean; startedAt?: string; signedIn: boolean };
+    const endpoint = `${base()}:${port}/api/chatgpt-login`;
+    const post = () => fetch(endpoint, { method: "POST" }).then((response) => response.json());
+    const state = async () => {
+      const response = await fetch(endpoint);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      const raw = await response.text();
+      assert.ok(!raw.includes(grant.accessToken));
+      return JSON.parse(raw);
+    };
+    assert.deepEqual(await post(), { started: true });
+    assert.deepEqual(await post(), { running: true });
+    assert.deepEqual(opened, [url]);
+    const crossSite = await fetch(endpoint, { headers: { "sec-fetch-site": "cross-site" } });
+    assert.equal(crossSite.status, 403);
+    assert.ok(!(await crossSite.text()).includes(url));
+    const pending = await state();
     assert.equal(pending.running, true);
-    assert.match(pending.startedAt ?? "", /^\d{4}-\d\d-\d\dT/);
+    assert.equal(pending.url, url, "available even when the browser could not be opened");
     assert.equal(pending.signedIn, false);
-
-    complete?.({ ok: true, output: "logged in" });
-    await new Promise((resolveP) => setImmediate(resolveP));
-    const finished = await fetch(`${base()}:${port}/api/chatgpt-login`);
-    const done = await finished.json() as { running: boolean; finishedAt?: string; ok?: boolean; output?: string; signedIn: boolean };
+    complete(grant);
+    await new Promise((resolve) => setImmediate(resolve));
+    const done = await state();
     assert.equal(done.running, false);
     assert.equal(done.ok, true);
-    assert.equal(done.output, "logged in");
-    assert.match(done.finishedAt ?? "", /^\d{4}-\d\d-\d\dT/);
-  }, { runCli });
+    assert.equal(done.url, undefined);
+    assert.equal(done.accountCount, 1);
+    assert.equal(done.signedIn, true);
+
+    assert.deepEqual(await post(), { started: true });
+    fail(new Error("login timed out after 5 minutes"));
+    await new Promise((resolve) => setImmediate(resolve));
+    const failed = await state();
+    assert.equal(failed.running, false);
+    assert.equal(failed.ok, false);
+    assert.equal(failed.url, undefined);
+    assert.match(failed.output, /timed out/);
+  }, { chatgptOAuth, openBrowser });
 });
 
 test("GET /api/requests filters newest records and returns a summary", async () => {
