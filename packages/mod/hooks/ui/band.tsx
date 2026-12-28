@@ -723,14 +723,16 @@ function limitGroupCells(group: LimitGroup, name: string, lang: Lang, now: numbe
   return head + 1 + items + gaps + (word ? 1 + Math.ceil(textPx(word) / CELL_PX) : 0)
 }
 
-function limitGroupDrawn(el: Els, frame: Frame, group: LimitGroup, name: string, save: boolean, density: LimitDensity, hug = false): { node: RenderNode; tips: { key: string; text: string }[] } {
+function limitGroupDrawn(el: Els, frame: Frame, group: LimitGroup, name: string, save: boolean, density: LimitDensity, hug = false, pressable = false): { node: RenderNode; tips: { key: string; text: string }[] } {
   const { Box, Text } = el
   const dot = providerColor(group.type ?? group.provider)
   const word = saveWord(group, save, frame.lang)
-  const tipOf = (item: LimitItem) => limitItemTip(item, name, frame.lang, frame.now)
+  // A pressable row has one card, the row's: a figure with a hover scope of its own takes the light
+  // from it and has no tip to show instead, so the pointer finds nothing there.
+  const tipOf = (item: LimitItem) => (pressable ? '' : limitItemTip(item, name, frame.lang, frame.now))
   // Compact: one figure run for the group, its tip naming every window in turn.
   const items = density === 'compact'
-    ? [compactDrawn(el, frame, group, 'limits-' + group.key, group.items.map(tipOf).join(' · '), frame.lang, hug)]
+    ? [compactDrawn(el, frame, group, 'limits-' + group.key, pressable ? '' : group.items.map(tipOf).join(' · '), frame.lang, hug)]
     : group.items.map((item, ii) => limitItemDrawn(el, frame, item, 'limits-' + group.key + '-' + ii, tipOf(item), density, hug && ii === group.items.length - 1))
   return {
     node: (
@@ -804,7 +806,7 @@ function limitsRowDrawn(el: Els, frame: Frame, view: DashboardView, budget: numb
   const card = frame.surface === 'desktop' ? onPress : undefined
   // Pressable, the row's last figure takes only what it draws: the cells its estimate had to spare
   // sat inside the light on the right side alone (2026-12-27).
-  const drawn = groups.map((g, i) => limitGroupDrawn(el, frame, g, limitGroupName(g, numbered(g)), save && first(g), density, !!onPress && i === groups.length - 1))
+  const drawn = groups.map((g, i) => limitGroupDrawn(el, frame, g, limitGroupName(g, numbered(g)), save && first(g), density, !!onPress && i === groups.length - 1, !!onPress))
   const children: RenderNode[] = []
   drawn.forEach((d, i) => {
     if (i > 0) children.push(rule(el, frame, 'limits-' + groups[i]!.key))
