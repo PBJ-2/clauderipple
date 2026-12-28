@@ -4425,6 +4425,14 @@ Object.assign(I18N.fr, {
   "mac.unavailable.title": "Cette fonctionnalité n’est pas disponible dans cette version", "mac.unavailable.body": "Mettez ClaudeRipple à jour vers la dernière version pour gérer l’ordinateur portable depuis cet écran.",
 });
 
+I18N.en["providers.chatgptSignInUrl"] = "ChatGPT sign-in link";
+I18N.ko["providers.chatgptSignInUrl"] = "ChatGPT 로그인 링크";
+I18N.zh["providers.chatgptSignInUrl"] = "ChatGPT 登录链接";
+I18N.ja["providers.chatgptSignInUrl"] = "ChatGPT ログインリンク";
+I18N.es["providers.chatgptSignInUrl"] = "Enlace de inicio de sesión de ChatGPT";
+I18N.pt["providers.chatgptSignInUrl"] = "Link de login do ChatGPT";
+I18N.fr["providers.chatgptSignInUrl"] = "Lien de connexion à ChatGPT";
+
 /** The languages offered, each named in itself, in the order the selector lists them. */
 const LANGUAGES = [
   ["en", "English"], ["ko", "한국어"], ["zh", "简体中文"], ["ja", "日本語"], ["es", "Español"], ["pt", "Português (BR)"], ["fr", "Français"],

@@ -86,7 +86,8 @@ import { ClaudeOAuthSession, type ClaudeOAuthState } from "./providers/claude-oa
 import { readClaudeAuthFile } from "./providers/anthropic-token-file.ts";
 import { isCurrentClaudeAccountPaused, listClaudeAccounts, listClaudeAccountsWithSubject, removeClaudeAccount, updateClaudeAccount, setCurrentClaudeAccountPaused, setPreferredClaudeAccount } from "./providers/anthropic-accounts.ts";
 import { pinnableAccountsFor, storedAccountsFor } from "./pinned-accounts.ts";
-import { CODEX_LOGIN_ID, readChatGptAccounts, removeChatGptAccount, summarize as summarizeChatGptAccount, updateChatGptAccount, validUsageCap } from "./providers/chatgpt/accounts.ts";
+import { CODEX_LOGIN_ID, readChatGptAccounts, removeChatGptAccount, saveChatGptAccount, summarize as summarizeChatGptAccount, updateChatGptAccount, validUsageCap } from "./providers/chatgpt/accounts.ts";
+import { login as loginChatgpt } from "./providers/chatgpt/auth.ts";
 import { exhaustedForMs, IMAGE_ASPECTS, IMAGE_BACKGROUNDS, IMAGE_FORMATS, type ChatGptAccountStatus, type ImageRequest, type ImageResult } from "./providers/chatgpt/index.ts";
 import type { GoogleAccountStatus } from "./providers/google/index.ts";
 import { googleWindowsFromGroups, type QuotaGroup } from "./providers/google/usage.ts";
@@ -247,7 +248,8 @@ export type AdminDeps = {
   agentsChanged?: () => void;
   /** External AA dataset fetch boundary; the same cache/TTL is used in tests and production. */
   modelScoresFetch?: typeof fetch;
-  /** Test seams for the Claude subscription sign-in: the token endpoint and the browser. */
+  /** Test seams for the subscription sign-in flows. */
+  chatgptOAuth?: typeof loginChatgpt;
   claudeOAuthFetch?: (url: string, init: RequestInit) => Promise<Response>;
   openBrowser?: (url: string) => boolean | Promise<boolean>;
   /** Begin a graceful drain and exit. Supplied by the router; absent in tests. */
@@ -743,7 +745,7 @@ type ProbeRequest = {
   wire?: "chat" | "responses";
 };
 
-type ChatgptLogin = { running: boolean; startedAt?: string; finishedAt?: string; ok?: boolean; output?: string };
+type ChatgptLogin = { running: boolean; url?: string; startedAt?: string; finishedAt?: string; ok?: boolean; output?: string };
 let chatgptLogin: ChatgptLogin = { running: false };
 /** The Claude subscription sign-in in progress (or the last one), for GET /api/claude-oauth. */
 let claudeOAuth: ClaudeOAuthSession | null = null;
@@ -3327,6 +3329,11 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         return;
       }
       if (pathname === "/api/chatgpt-login" && method === "GET") {
+        res.setHeader("cache-control", "no-store");
+        if (crossSiteOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") {
+          sendJson(res, 403, { error: "same-origin sign-in status required" });
+          return;
+        }
         const provider = Object.values(deps.config().providers).find((candidate) => candidate.type === "chatgpt");
         sendJson(res, 200, { ...chatgptLogin, signedIn: chatgptSignedIn(provider?.auth), accountCount: readChatGptAccounts(homeDir()).length });
         return;
@@ -3433,16 +3440,22 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
           sendJson(res, 200, { running: true });
           return;
         }
-        chatgptLogin = { running: true, startedAt: new Date().toISOString() };
+        const home = homeDir();
+        const startedAt = new Date().toISOString();
+        const attempt: ChatgptLogin = chatgptLogin = { running: true, startedAt };
         deps.log.info("admin: chatgpt-login via GUI -> started");
-        void (deps.runCli ?? runCli)(["login"], 330_000).then(
-          (result) => {
-            chatgptLogin = { ...chatgptLogin, running: false, finishedAt: new Date().toISOString(), ok: result.ok, output: result.output };
-            deps.log.info(`admin: chatgpt-login via GUI -> ${result.ok ? "ok" : "failed"}`);
-            if (result.ok) deps.agentsChanged?.();
+        void (deps.chatgptOAuth ?? loginChatgpt)((url) => {
+          attempt.url = url;
+          // If the launcher fails, the same URL is still available for manual use.
+          void Promise.resolve().then(() => (deps.openBrowser ?? openBrowserAsync)(url)).catch(() => {});
+        }).then((grant) => saveChatGptAccount(home, grant)).then(
+          () => {
+            chatgptLogin = { running: false, startedAt, finishedAt: new Date().toISOString(), ok: true };
+            deps.log.info("admin: chatgpt-login via GUI -> ok");
+            deps.agentsChanged?.();
           },
           (error) => {
-            chatgptLogin = { ...chatgptLogin, running: false, finishedAt: new Date().toISOString(), ok: false, output: errorText(error) };
+            chatgptLogin = { running: false, startedAt, finishedAt: new Date().toISOString(), ok: false, output: cliFailureReason(errorText(error)) };
             deps.log.info("admin: chatgpt-login via GUI -> failed");
           },
         );

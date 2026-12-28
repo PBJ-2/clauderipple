@@ -354,6 +354,7 @@ let pickerBusy = false;
 let probeStates = new Map();
 let chatgptLoginBusy = false;
 let chatgptLoginMessage = "";
+let chatgptLoginUrl = "";
 let phoneGeneration = 0;
 let phoneSnapshot = null;
 let phoneQrGeneration = 0;
@@ -1373,6 +1374,31 @@ function chatgptLoginButton(onChange) {
   button.addEventListener("click", () => void startChatgptLogin(onChange));
   return button;
 }
+function renderChatgptLoginProgress() {
+  const body = $("#chatgpt-login-progress");
+  if (!body) return;
+  body.replaceChildren(el("p", { role: "status", text: chatgptLoginMessage }));
+  if (!chatgptLoginUrl) return;
+  const url = chatgptLoginUrl;
+  const input = el("input", { type: "text", readonly: "", value: url, "aria-label": t("providers.chatgptSignInUrl") });
+  const copy = el("button", { class: "btn secondary", type: "button", text: t("phone.copyLink") });
+  copy.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(url); toast(t("phone.copied")); }
+    catch { input.focus(); input.select(); }
+  });
+  body.append(el("div", { class: "key-control" }, [input, copy]));
+}
+
+function openChatgptAccountSignIn(name, adding) {
+  showModal(el("div", {}, [
+    el("h1", { id: "modal-title", text: t("providers.chatgptLogin") }),
+    el("div", { id: "chatgpt-login-progress", class: "oauth-progress" }),
+    el("div", { class: "actions end" }, [el("button", { class: "btn secondary", type: "button", text: t("common.close"), onclick: closeModal })]),
+  ]));
+  if (chatgptLoginBusy) { renderChatgptLoginProgress(); return; }
+  void startChatgptLogin(() => { if (!chatgptLoginBusy) void refreshChatgptAccountPanel(name); }, adding);
+}
+
 /**
  * Runs the browser sign-in, which adds an account (or signs one in again). Finished is the sign-in
  * process ending, not "signed in": with an account already there, "signed in" is true from the start.
@@ -1381,13 +1407,18 @@ async function startChatgptLogin(onChange, adding) {
   if (chatgptLoginBusy) return;
   chatgptLoginBusy = true;
   chatgptLoginMessage = adding ? t("providers.chatgptAddWaiting") : t("providers.chatgptLoginWaiting");
-  onChange && onChange();
+  renderChatgptLoginProgress();
   try {
+    onChange && onChange();
     await api("/api/chatgpt-login", { method: "POST" });
     const deadline = Date.now() + 6 * 60 * 1000;
     while (Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       const login = await api("/api/chatgpt-login");
+      if (login.running && login.url && login.url !== chatgptLoginUrl) {
+        chatgptLoginUrl = login.url;
+        renderChatgptLoginProgress();
+      }
       if (login.running === false && login.ok === true) {
         toast(adding ? t("providers.chatgptAdded") : t("providers.chatgptLoginDone"));
         await refreshHealth();
@@ -1398,11 +1429,14 @@ async function startChatgptLogin(onChange, adding) {
         return;
       }
     }
+    toast(t("common.actionFailed"), true);
   } catch (error) {
     toast(t("common.actionFailed"), true, error.message);
   } finally {
     chatgptLoginBusy = false;
     chatgptLoginMessage = "";
+    chatgptLoginUrl = "";
+    if ($("#chatgpt-login-progress")) closeModal();
     onChange && onChange();
   }
 }
@@ -4288,7 +4322,7 @@ function renderChatgptAccountRows(target, data, name, generation) {
     const actions = [];
     if (account.state === "needs-login" || account.state === "quarantined") {
       const reauth = el("button", { class: "btn secondary compact", type: "button", text: t("providers.reauthAction") });
-      reauth.addEventListener("click", () => void startChatgptLogin(() => void refreshChatgptAccountPanel(name), true));
+      reauth.addEventListener("click", () => openChatgptAccountSignIn(name, false));
       if (own) actions.push(reauth);
     }
     if (!own && (account.state === "cooling" || account.cooldownSeconds > 0)) {
@@ -4503,16 +4537,12 @@ async function refreshChatgptAccountPanel(name) {
 
 function chatgptAccountsPanel(name) {
   const add = el("button", { class: "cell-button account-add", type: "button", text: t("providers.addChatgptAccount") });
-  add.disabled = chatgptLoginBusy;
-  const waiting = el("p", { class: "group-footer", text: chatgptLoginBusy ? t("providers.chatgptAddWaiting") : "" });
-  waiting.hidden = !chatgptLoginBusy;
-  add.addEventListener("click", () => void startChatgptLogin(() => { renderProviderDetail(); void refreshChatgptAccountPanel(name); }, true));
+  add.addEventListener("click", () => openChatgptAccountSignIn(name, true));
   const rows = el("div", { id: "chatgpt-account-rows", class: "account-card-list" }, [el("div", { class: "small", text: t("providers.checking") })]);
   const panel = el("div", { class: "provider-panel" }, [
     el("section", { class: "section" }, [
       el("div", { class: "section-head" }, [el("h3", { class: "section-title", text: t("providers.chatgptAccountsTitle") }), el("span", { id: "chatgpt-account-count", class: "small", text: t("providers.chatgptAccountCount", { count: 0 }) })]),
       el("div", { class: "group account-group" }, [rows, add]),
-      waiting,
       el("p", { class: "group-footer", text: t("providers.chatgptAccountsSubtitle") }),
       el("p", { class: "group-footer", text: t("providers.chatgptOwnHelp") }),
       el("p", { class: "group-footer", text: t("providers.chatgptCapHelp") }),
