@@ -374,11 +374,12 @@ function cardBody(el: Els, frame: Frame, agent: AgentRec, onPress?: () => void):
   const L = frame.lang
   const model = modelOf(agent, L)
   const effort = effortOf(agent)
+  // The tile owns the light: a native hover on any of its blank presses paints a shorter grey stripe.
   // In the list each row carries the head's blank press too, so the whole card opens the
   // conversation, not only its title (a host Button is one row tall and cannot span the card). A
   // blank press is a run of spaces as wide as it is, and the engine draws a render's text only up to
   // a budget, so these two are capped: uncapped, a 600-column pane of forty cards lost its last ones.
-  const open = (key: string) => onPress ? press(el, key + '-' + agent.id, Math.min((frame.columns - 2) * CELL_PX, BODY_PRESS_PX), onPress) : null
+  const open = (key: string) => onPress ? press(el, key + '-' + agent.id, Math.min((frame.columns - 2) * CELL_PX, BODY_PRESS_PX), onPress, false, true) : null
   const rows: RenderNode[] = [
     // The row starts where the title does; the model's name takes what the effort leaves and the
     // engine cuts it at the edge, so a name is not shortened while there is room for it.
@@ -471,7 +472,7 @@ function tile(el: Els, frame: Frame, agent: AgentRec, now: number, onPress: () =
         {time}
         <Text key="chev" {...k.mute}>›</Text>
       </Box>
-      {press(el, 'open-' + agent.id, (frame.columns - 2) * CELL_PX, onPress)}
+      {press(el, 'open-' + agent.id, (frame.columns - 2) * CELL_PX, onPress, false, true)}
     </Box>
   )
   // The model, numbers and why are the open conversation's card's own rows, under this head.
@@ -825,9 +826,9 @@ function promptCard(el: Els, frame: Frame, key: string, text: string, open: bool
         </Box>
         {folds ? (
           <Box key={key + '-more'} flexDirection="row" minWidth={0}>
-            <Box key="more" flexShrink={0} paddingRight={1}>
+            <Box key="more" flexShrink={0} paddingX={0.5} paddingY={0} overflow="hidden" {...k.lit}>
               <Text {...k.ink}>{label}</Text>
-              {press(el, key + '-more', Math.ceil(chOf(label) + 1) * CELL_PX, onToggle)}
+              {press(el, key + '-more', Math.ceil(chOf(label) + 1) * CELL_PX, onToggle, true)}
             </Box>
           </Box>
         ) : null}
