@@ -500,7 +500,8 @@ export type LimitItem = {
   accountAliases?: string[]
   /** The account the router serves new turns with now; absent on the others and on older routers. */
   inUse?: true
-  kind: 'five_hour' | 'seven_day' | 'scoped' | 'window'
+  kind: 'five_hour' | 'seven_day' | 'scoped' | 'window' | 'banked-reset'
+  bankedResets?: { count: number; expiresAt?: number }
   /** The window's own name (a scoped window's model, "Fable"); not the account's. */
   label: string
   windowMinutes?: number

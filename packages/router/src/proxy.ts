@@ -510,6 +510,13 @@ export class Proxy {
     return this.chatgpt(name, cfg).fetchModels();
   }
 
+  /** Stored accounts are shared by all ChatGPT providers; poll them once through an opted-in adapter. */
+  chatgptResetSource(): ChatGptAdapter | undefined {
+    for (const [name, p] of Object.entries(this.deps.config().providers)) {
+      if (p.type === "chatgpt" && p.resetAlerts === true && p.auth !== "borrow-codex") return this.chatgpt(name, p);
+    }
+  }
+
   /** Startup refresh: every configured chatgpt provider, in the background, never awaited. */
   chatgptRefreshAll(): void {
     for (const [name, p] of Object.entries(this.deps.config().providers)) {
@@ -643,7 +650,8 @@ export class Proxy {
   }
 
   private chatgpt(name: string, cfg: Extract<Config["providers"][string], { type: "chatgpt" }>): ChatGptAdapter {
-    const key = providerKey(cfg);
+    const { resetAlerts: _resetAlerts, ...adapterConfig } = cfg;
+    const key = providerKey(adapterConfig);
     const cur = this.chatgptAdapters.get(name);
     if (cur && cur.key === key) return cur.adapter;
     const adapter = new ChatGptAdapter(name, cfg, this.deps.home, this.deps.log, this.pool);

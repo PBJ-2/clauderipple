@@ -808,22 +808,31 @@ export class ChatGptAdapter {
     return results.some(Boolean) ? this.lastRateLimits : null;
   }
 
+  async storedCredentials(): Promise<ChatGptCredential[]> {
+    await this.accounts.refreshDue(true);
+    return this.accounts.peekCredentials(true);
+  }
+
+  fetchWham(path: typeof USAGE_PATH | "/wham/rate-limit-reset-credits", tokens: ChatGptCredential, init: Pick<RequestInit, "signal" | "redirect">): Promise<Response> {
+    return fetch(`${(this.cfg.url ?? DEFAULT_BASE).replace(/\/$/, "")}${path}`, {
+      ...init,
+      method: "GET",
+      headers: {
+        authorization: `Bearer ${tokens.accessToken}`,
+        "chatgpt-account-id": tokens.accountId,
+        originator: "codex_cli_rs",
+        accept: "application/json",
+      },
+    });
+  }
+
   private async fetchRateLimitsOnce(tokens: ChatGptCredential, replayed = false): Promise<Record<string, unknown> | null> {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), USAGE_TIMEOUT_MS);
     let res: Response;
     let body: unknown;
     try {
-      res = await fetch(`${(this.cfg.url ?? DEFAULT_BASE).replace(/\/$/, "")}${USAGE_PATH}`, {
-        method: "GET",
-        headers: {
-          authorization: `Bearer ${tokens.accessToken}`,
-          "chatgpt-account-id": tokens.accountId,
-          originator: "codex_cli_rs",
-          accept: "application/json",
-        },
-        signal: ac.signal,
-      });
+      res = await this.fetchWham(USAGE_PATH, tokens, { signal: ac.signal });
       // Headers do not finish the lookup: the same deadline must bound the JSON body too.
       if (res.ok) body = await res.json().catch(() => null);
     } catch (e) {

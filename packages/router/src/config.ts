@@ -125,6 +125,8 @@ export type ChatGptProvider = ProviderLabel & {
   instructionsAppend?: string;
   /** Show this provider's quota in the status bar's limits row. Default true (ignored when unreadable). */
   limits?: boolean;
+  /** Watch stored ChatGPT accounts for redeemable rate-limit resets. Default off. */
+  resetAlerts?: boolean;
   /** Troubleshooting: true = dump failed upstream exchanges to <home>/debug/; "all" = dump every exchange (last 60). */
   debugDump?: boolean | "all";
   /** Reasoning effort when the request carries none. Default "high". */
@@ -1039,6 +1041,7 @@ export function validate(c: Config): string[] {
         }
       }
     } else if (p.type === "chatgpt") {
+      if (p.resetAlerts !== undefined && typeof p.resetAlerts !== "boolean") errors.push(`provider ${name}: resetAlerts must be a boolean`);
       if (p.models !== undefined && !validModels(p.models)) {
         errors.push(`provider ${name}: ${MODELS_SHAPE}`);
       }

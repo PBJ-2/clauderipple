@@ -5977,6 +5977,10 @@ function openProviderForm(options) {
     const identity = el("input", { type: "checkbox", checked: !(existing && existing.identity === false) });
     const limitsInput = el("input", { type: "checkbox", checked: !(existing && existing.limits === false) });
     const append = el("textarea", { rows: "2", value: (existing && existing.instructionsAppend) || "" });
+    const resetAlerts = el("input", { type: "checkbox", checked: existing?.resetAlerts === true });
+    const syncResetAlerts = () => { resetAlerts.disabled = auth.value === "borrow-codex"; };
+    auth.addEventListener("change", syncResetAlerts);
+    syncResetAlerts();
     // The Codex fast tier, one switch for the session's own turns and one for a subagent's.
     const fastMain = el("input", { type: "checkbox", checked: Boolean(existing && existing.fast && existing.fast.main === true) });
     const fastSubagent = el("input", { type: "checkbox", checked: Boolean(existing && existing.fast && existing.fast.subagent === true) });
@@ -5993,9 +5997,10 @@ function openProviderForm(options) {
     advancedContent.append(
       el("div", { class: "form-field" }, [el("label", { class: "check" }, [identity, el("span", { text: t("providers.identity") })]), el("small", { text: t("providers.identityHelp") })]),
       el("div", { class: "form-field" }, [el("label", { class: "check" }, [limitsInput, el("span", { text: t("providers.limits") })]), el("small", { text: t("providers.limitsHelp") })]),
+      el("div", { class: "form-field" }, [el("label", { class: "check" }, [resetAlerts, el("span", { text: t("providers.resetAlerts") })])]),
       inputRow(t("providers.append"), append, t("providers.appendHelp")),
     );
-    advancedContent._chatgpt = { auth, effort, identity, limits: limitsInput, append, fastMain, fastSubagent };
+    advancedContent._chatgpt = { auth, effort, identity, limits: limitsInput, resetAlerts, append, fastMain, fastSubagent };
   }
   advanced.appendChild(advancedContent);
   const customUrlRow = isCustom ? inputRow(t("providers.url"), urlInput, t("providers.urlHelp")) : null;
@@ -6036,7 +6041,7 @@ function openProviderForm(options) {
   function draftProvider() {
     if (isChatgpt) {
       const chat = advancedContent._chatgpt;
-      return { type: "chatgpt", auth: chat.auth.value, defaultEffort: chat.effort.value, identity: chat.identity.checked, limits: chat.limits.checked, fast: { main: chat.fastMain.checked, subagent: chat.fastSubagent.checked }, ...(chat.append.value.trim() ? { instructionsAppend: chat.append.value.trim() } : {}) };
+      return { type: "chatgpt", auth: chat.auth.value, defaultEffort: chat.effort.value, identity: chat.identity.checked, limits: chat.limits.checked, resetAlerts: chat.resetAlerts.checked, fast: { main: chat.fastMain.checked, subagent: chat.fastSubagent.checked }, ...(chat.append.value.trim() ? { instructionsAppend: chat.append.value.trim() } : {}) };
     }
     const prompt = advancedContent._prompt;
     return {
