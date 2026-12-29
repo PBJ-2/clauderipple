@@ -232,10 +232,10 @@ export function capsule(el: Els, frame: Frame, c: { key: string; sea: Omit<Sea, 
  * A drawn button with its label in it: `primary` the one thing to press, `ghost` a quiet one. Its
  * Box key starts `pill-` or `ghost-`, its press is `key`.
  */
-export function pill(el: Els, frame: Frame, key: string, label: string, look: PillLook, onPress: () => void, tone: Tone = 'violet', glyph?: Glyph): RenderNode {
+export function pill(el: Els, frame: Frame, key: string, label: string, look: PillLook, onPress: () => void, tone: Tone = 'violet', glyph?: Glyph, scope?: string): RenderNode {
   const { Box } = el
   const art = lookOf(frame).art.pill(label, look, tone, glyph)
-  const group = 'ripple-lit-' + key
+  const group = scope ?? 'ripple-lit-' + key
   return (
     <Box key={(look === 'primary' ? 'pill-' : 'ghost-') + key} position="relative" width={art.cells} height={rowsOf(CONTROL_PX)} flexShrink={0} alignItems="center" justifyContent="center" {...raises(group)}>
       {pic(el, key, art.source, label, art.cells * CELL_PX, CONTROL_PX)}

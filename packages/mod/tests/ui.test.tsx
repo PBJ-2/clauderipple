@@ -1645,12 +1645,12 @@ test('a control\'s tip is drawn in a full band, hidden and revealed by its scope
   const tree = await ui.drawn()
   const tips = tipsOf(tree)
   // One tip per fact and control (the effort, the context, the cache, the limit, and every control
-  // but Handoff, which names itself in its pill) plus the way out — the row is full and all are drawn. The route has none: it lights as a
+  // Handoff included) plus the way out — the row is full and all are drawn. The route has none: it lights as a
   // button, and the log it opens is its card (028aee5).
-  expect(tips.length, 'tips: ' + tips.map(t => t.text.slice(0, 14)).join(' / ')).toBe(11)
+  expect(tips.length, 'tips: ' + tips.map(t => t.text.slice(0, 14)).join(' / ')).toBe(12)
   const words = (start: string) => tips.find(tip => tip.text.startsWith(start))
   expect(words('Last route')).toBeUndefined()
-  for (const start of ['Effort · Opus 5.5 · Auto', 'Context · Context 38%', 'Cache · Prompt cache', 'Limits · Weekly limit 42%', 'Auto · Effort Auto', 'Warm · Keep cache warm', 'Agents · Agents:', 'Compact · Compact — ', 'Clear · New start (/clear) — ', 'Settings · Ripple settings', 'Hide the band']) {
+  for (const start of ['Effort · Opus 5.5 · Auto', 'Context · Context 38%', 'Cache · Prompt cache', 'Limits · Weekly limit 42%', 'Handoff · Writes a resume note', 'Auto · Effort Auto', 'Warm · Keep cache warm', 'Agents · Agents:', 'Compact · Compact — ', 'Clear · New start (/clear) — ', 'Settings · Ripple settings', 'Hide the band']) {
     expect(words(start), start).toBeDefined()
   }
   for (const tip of tips) {
@@ -1663,6 +1663,10 @@ test('a control\'s tip is drawn in a full band, hidden and revealed by its scope
     expect(plate.children?.[0]).toMatchObject({ type: 'Text', props: { size: 'caption', wrap: 'clip' } })
     expect(typeof tip.scope, tip.text).toBe('string')
   }
+  // The cache is outlined under the pointer as its neighbours are, and its hover reveals its tip.
+  const caches: (Drawn & { hover?: { scope?: string } })[] = []
+  walk(tree, n => { if (n.props?.key === 'fact-cache') caches.push(n) })
+  expect(caches[0]).toMatchObject({ props: { borderStyle: 'round' }, hover: { scope: 'ripple-tip-cache' } })
   // Hovering the compact control (its own hover carries the same scope) reveals the compact tip.
   const compact = words('Compact · ')!
   const joined = JSON.stringify(tree).includes('"scope":"' + compact.scope + '"')

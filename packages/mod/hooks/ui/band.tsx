@@ -430,6 +430,8 @@ const countedCells = (f: DrawnFact): number => f.counted ?? f.cells
  * Half a cell (4 px) left the words against the round ends (2026-12-27).
  */
 const PRESS_PAD = 1
+/** The cache is outlined like a button but pressed by nothing: less air, so no word is dropped for it. */
+const CACHE_PAD = 0.5
 /** The empty edge of a control's 16 px drawing, in cells. */
 const ICON_MARGIN = 0.35
 /**
@@ -443,10 +445,10 @@ const FACT_GAP = 0.5
  * as one before it is pressed (2026-10-24: the context chip opened a pane and nothing said so).
  * `hug`: the Box takes what it draws, not its estimated cells.
  */
-function drawnFact(el: Els, key: string, cells: number, children: RenderNode[], tip?: string, lit?: Frame, hug = false): DrawnFact {
+function drawnFact(el: Els, key: string, cells: number, children: RenderNode[], tip?: string, lit?: Frame, hug = false, pad = PRESS_PAD): DrawnFact {
   const { Box } = el
   const scope = tip ? tipScope(key) : undefined
-  const hover = lit ? { ...hoverLight(lit, scope), paddingX: PRESS_PAD } : scope ? raises(scope) : {}
+  const hover = lit ? { ...hoverLight(lit, scope), paddingX: pad } : scope ? raises(scope) : {}
   return {
     key,
     cells,
@@ -533,12 +535,12 @@ function cacheDrawn(el: Els, frame: Frame, view: DashboardView): DrawnFact | nul
   const tone: Tone | 'soft' = shown === 0 ? 'soft' : drowsy ? 'amber' : held ? 'violet' : 'soft'
   const text = cache ? minutesLeft(left, frame.lang) : '—'
   const words = [t(frame.lang, 'units.minutes', { n: 60 }), t(frame.lang, 'band.cold'), '—']
-  const cells = (16 + FACT_GAP * CELL_PX + Math.max(...words.map(textPx))) / CELL_PX
+  const cells = (16 + FACT_GAP * CELL_PX + Math.max(...words.map(textPx))) / CELL_PX + CACHE_PAD * 2
   const tip = cacheFact(frame, view)?.card?.join(' · ')
   return drawnFact(el, 'cache', cells, [
     pic(el, 'clock', k.art.clock(cache ? (shown * 60_000) / cache.ttlMs : 0, tone), t(frame.lang, 'band.cache'), 16, 16),
     <Text key="cache-value" {...(drowsy ? { color: k.tone('amber') } : shown === 0 ? k.mute : held ? { color: k.tone('violet') } : k.ink)}>{text}</Text>,
-  ], tip)
+  ], tip, frame, false, CACHE_PAD)
 }
 
 /**
@@ -1078,9 +1080,9 @@ function controlsDrawn(el: Els, frame: Frame, view: DashboardView, actions: Band
   const out: DrawnControl[] = []
   const k = lookOf(frame)
   const state = (on: boolean) => t(L, on ? 'band.on' : 'band.off')
-  // Handoff, a quiet pill that names itself: always there, so it is counted like any control.
+  // Handoff, a quiet pill: always there, so it is counted like any control.
   const handoffLabel = t(L, 'band.handoff')
-  out.push({ key: 'handoff', cells: k.art.pill(handoffLabel, 'ghost', 'violet').cells + 1, node: pill(el, frame, 'handoff', handoffLabel, 'ghost', actions.handoff, 'violet'), tip: t(L, 'alerts.handoffTitle') })
+  out.push({ key: 'handoff', cells: k.art.pill(handoffLabel, 'ghost', 'violet').cells + 1, node: pill(el, frame, 'handoff', handoffLabel, 'ghost', actions.handoff, 'violet', undefined, tipScope('handoff')), tip: t(L, 'band.handoffTip') })
   // Auto's word is the control (art.ts `wordArt`): lit violet while on, a quiet ghost while off,
   // pulsing while the judge decides. No switch: the state is in the word's own light (2026-10-14).
   const autoLabel = t(L, 'band.auto')
@@ -1257,8 +1259,7 @@ function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActi
   }
   const tips = [effort, ...facts].filter(f => f.tip).map(f => ({ key: f.key, text: f.tip!, ...(past[f.key] !== undefined ? { at: past[f.key] } : {}) }))
   if (limitsRow) for (const tip of limitsRow.tips) tips.push(tip)
-  // Handoff names itself in its pill: no tip of its own.
-  for (const c of controls) if (c.key !== 'handoff') tips.push({ key: c.key, text: c.tip })
+  for (const c of controls) tips.push({ key: c.key, text: c.tip })
   if (actions.hide) tips.push({ key: 'hide', text: t(frame.lang, 'band.hideBand') })
   const cards: CardTip[] = []
   if (frame.surface === 'desktop') {
@@ -1269,7 +1270,7 @@ function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActi
     const labels: Record<string, Parameters<typeof t>[1]> = {
       effort: 'band.effort', mode: 'band.mode', context: 'band.context', cache: 'band.cache',
       limit: 'band.tipLimits', 'limits-open': 'band.tipLimits', auto: 'band.auto', warm: 'band.warm',
-      agents: 'band.agents', compact: 'band.compact', clear: 'band.clear', settings: 'band.settings', hide: 'band.hideBand',
+      agents: 'band.agents', handoff: 'band.handoff', compact: 'band.compact', clear: 'band.clear', settings: 'band.settings', hide: 'band.hideBand',
     }
     let at = SIGNAL_CELLS + DRAWN_GAP
     for (const f of [effort, ...facts]) {
@@ -1281,7 +1282,7 @@ function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActi
     }
     at = cols - close - controls.reduce((sum, c) => sum + c.cells + 0.15, 0) + (actions.hide ? 0 : 0.15)
     for (const c of controls) {
-      if (c.key !== 'handoff') cards.push({ key: c.key, title: t(L, labels[c.key]!), text: c.tip, at, cells: c.cells, fromRight: true, top, beside })
+      cards.push({ key: c.key, title: t(L, labels[c.key]!), text: c.tip, at, cells: c.cells, fromRight: true, top, beside })
       at += c.cells + 0.15
     }
     if (actions.hide) cards.push({ key: 'hide', title: t(L, 'band.hideBand'), text: '', at: cols - close, cells: close, fromRight: true, top, beside })
