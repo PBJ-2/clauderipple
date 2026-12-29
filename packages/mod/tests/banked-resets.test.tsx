@@ -28,6 +28,9 @@ for (const surface of ['desktop', 'terminal'] as const) {
       viewport: { columns: 80, rows: 40 } })
     const text = (await ui.findAll({ type: 'Text' })).map(t => t.text).filter(s => s?.includes('banked reset'))
     expect(text).toEqual(['1 banked reset · expires Jan 4', '2 banked resets'])
+    // Desktop: a mark by the name, the sentence its tip and its name, no line of its own.
+    const marks = (await ui.findAll({ type: 'Svg' })).map(s => s.props.alt as string).filter(a => a.includes('banked reset'))
+    expect(marks).toEqual(surface === 'desktop' ? text : [])
     await ui.unmount()
   })
 }

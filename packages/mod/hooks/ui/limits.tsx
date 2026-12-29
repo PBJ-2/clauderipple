@@ -33,9 +33,9 @@ import type { Lang } from '../i18n'
 import type { RenderNode } from 'claude-code'
 
 import type { CostSummary, LimitItem } from '../../types'
-import { CELL_PX, INK, ROW_PX, TONE, barArt, esc, labelPx, r, svg } from './art'
+import { CELL_PX, GLYPH, INK, ROW_PX, TONE, barArt, esc, labelPx, r, svg } from './art'
 import type { Tone } from './art'
-import { capsule, closeButton, pic } from './kit'
+import { capsule, closeButton, lift, pic } from './kit'
 import { DISPLAY, displayText } from './display'
 import { lookOf } from './look'
 import type { Look } from './look'
@@ -186,6 +186,43 @@ function tagOf(frame: Frame, label: string): { source: string; width: number } {
     '<rect x=".5" y=".5" width="' + (width - 1) + '" height="' + (TAG_H - 1) + '" rx="' + r((TAG_H - 1) / 2) + '" fill="' + (flat ? '#8a867d' : '#fff') + '" fill-opacity="' + (flat ? 0.1 : 0.06) + '" stroke="' + edge + '" stroke-opacity=".5"/>' +
     '<text x="' + r(width / 2) + '" y="' + r(TAG_H / 2 + TAG_TYPE * 0.36) + '" text-anchor="middle" font-size="' + TAG_TYPE + '" font-weight="600" style="fill:' + ink + '">' + esc(label) + '</text>'
   return { source: flat ? svgDoc(width, TAG_H, frame.appearance, body) : svg(width, TAG_H, body), width }
+}
+
+/**
+ * A banked reset as a small mark right after the account's name, the count beside it past one; the
+ * whole sentence, expiry included, is its tip and its picture's name.
+ */
+function resetMark(el: Els, frame: Frame, group: LimitGroup): RenderNode {
+  const text = bankedResetLine(group, frame)
+  if (!text) return null
+  const { Box, Text } = el
+  const flat = frame.skin === 'flat'
+  const count = group.bankedResets!.count
+  const figure = count > 1 ? String(count) : ''
+  const width = Math.ceil(14 + (figure ? labelPx(figure, TAG_TYPE) + 3 : 0))
+  const ink = flat ? 'var(--accent)' : TONE.violet.text
+  const body =
+    '<g transform="translate(1 2)" fill="none" style="stroke:' + ink + '" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' + GLYPH.reset + '</g>' +
+    (figure ? '<text x="15" y="' + r(TAG_H / 2 + TAG_TYPE * 0.36) + '" font-size="' + TAG_TYPE + '" font-weight="600" style="fill:' + ink + '">' + figure + '</text>' : '')
+  const source = flat ? svgDoc(width, TAG_H, frame.appearance, body) : svg(width, TAG_H, body)
+  const scope = 'ripple-resets-' + group.key
+  // The clear fill below: the app counts a Box into a hover group only when its hover styles something.
+  const cells = Math.ceil(labelPx(text, 12) * 1.08 / CELL_PX) + 3
+  return (
+    <Box key={'resets-' + group.key} flexShrink={0} alignItems="center" hover={{ scope, backgroundColor: 'rgba(0,0,0,0)' }}>
+      {pic(el, 'resets-mark-' + group.key, source, text, width, TAG_H)}
+      {/* Its own width: an absolute Box is otherwise squeezed to the mark's. */}
+      <Box position="absolute" top={0} left={Math.ceil(width / CELL_PX) + 0.5} width={cells} display="none" hover={{ scope, display: 'flex' }} overflow="hidden">
+        <Box position="absolute" top={0} left={0}>
+          {pic(el, 'resets-plate-' + group.key, lookOf(frame).art.plate(cells * CELL_PX, ROW_PX), '', cells * CELL_PX, ROW_PX)}
+        </Box>
+        <Box position="relative" flexShrink={1} minWidth={0} paddingX={1}>
+          {lift(el)}
+          <Text {...lookOf(frame).ink} wrap="truncate">{text}</Text>
+        </Box>
+      </Box>
+    </Box>
+  )
 }
 
 function headDrawn(el: Els, frame: Frame, view: LimitsView, groups: readonly LimitGroup[], numbered: (g: LimitGroup) => boolean, actions: LimitsActions): RenderNode {
@@ -341,7 +378,6 @@ function groupDrawn(el: Els, frame: Frame, view: LimitsView, group: LimitGroup, 
   const account = limitGroupAccount(group, numbered, L)
   const tag = account.tag ? tagOf(frame, account.tag) : null
   const windows = group.items.map((item, i) => windowDrawn(el, frame, group, item, i, name, barPx, room - name - 1))
-  const banked = bankedResetLine(group, frame)
   return {
     node: (
       <Box key={'limits-group-' + group.key} flexDirection="column" rowGap={1} width="100%" minWidth={0} paddingX={1.5} paddingY={0.5} {...k.tile}>
@@ -351,15 +387,15 @@ function groupDrawn(el: Els, frame: Frame, view: LimitsView, group: LimitGroup, 
             <Box key="title" flexShrink={0}><Text bold {...k.ink}>{limitGroupName(group, numbered)}</Text></Box>
             {tag ? <Box key="tag" flexShrink={0} alignItems="center">{pic(el, 'in-use-' + group.key, tag.source, account.tag, tag.width, TAG_H)}</Box> : null}
             {account.label ? <Box key="label" flexShrink={1} minWidth={0}><Text {...k.mute} wrap="truncate">{account.label}</Text></Box> : null}
+            {resetMark(el, frame, group)}
             {save ? <Box key="save" flexShrink={0}><Text color={k.tone('violet')}>{t(L, 'alerts.save')}</Text></Box> : null}
           </Box>
           {save ? <Text key="save" {...k.sub} wrap="wrap">{save}</Text> : null}
         </Box>
         {windows.map(w => w.node)}
-        {banked ? <Text key="banked" {...k.sub} wrap="wrap">{banked}</Text> : null}
       </Box>
     ),
-    rows: 1 + (save ? 2 : 0) + (banked ? linesOf(banked, room) + 1 : 0) + windows.reduce((n, w) => n + w.rows + 0.5, 0) + 0.6,
+    rows: 1 + (save ? 2 : 0) + windows.reduce((n, w) => n + w.rows + 0.5, 0) + 0.6,
   }
 }
 
