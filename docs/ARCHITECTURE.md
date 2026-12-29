@@ -1030,6 +1030,18 @@ must preserve **Data: Artificial Analysis (artificialanalysis.ai)** attribution.
     one snapshot (the account that answers next — the tray and other readers
     want one number) and adds `chatgpt.accounts` per account; `/wham/usage` is
     asked for every account.
+  - **Banked reset alerts.** An opted-in ChatGPT provider (`resetAlerts: true`)
+    watches the router's stored, active accounts, not the borrowed Codex login.
+    Stored accounts are shared, so the first eligible provider in config order
+    supplies the backend. The watcher runs roughly every 15 minutes. It uses
+    the account-bound `rate_limit_reset_credits.available_count` from the same
+    `GET /wham/usage`, asking `GET /wham/rate-limit-reset-credits` only when
+    positive. It never redeems a reset. A 429 pauses the watcher for at least 15
+    minutes and honors longer `Retry-After` values. Verified positive counts can
+    appear in the Plan limits pane even if the credit list could not be read;
+    macOS alerts require verified credit IDs and are deduplicated using hashes
+    in `<home>/chatgpt-resets.json` (0600). A positive live list was not observed;
+    `status: "available"` as the redeemable state is an assumption.
   - **Per-account usage cap (2026-11-23, issue #184).** ChatGPT's own per-app
     limits do not list ClaudeRipple (it signs in as the Codex CLI), so the owner
     can cap an account here: `usageCap`, one whole percent 1–99 in

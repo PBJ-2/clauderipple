@@ -606,7 +606,7 @@ export function limitItemName(item: Pick<LimitItem, 'kind' | 'label' | 'windowMi
  * One limits group as the row heads it: a provider's own, or one of its accounts ("GPT", "GPT 1", …),
  * with the account's owner id, label and in-use mark when the router gave them.
  */
-export type LimitGroup = { key: string; provider: string; type?: string; title?: string; account: number; accountId?: string; accountAliases?: string[]; accountLabel?: string; inUse?: true; items: LimitItem[] }
+export type LimitGroup = { key: string; provider: string; type?: string; title?: string; account: number; accountId?: string; accountAliases?: string[]; accountLabel?: string; inUse?: true; bankedResets?: LimitItem['bankedResets']; items: LimitItem[] }
 
 /** Whether a group is Claude's own plan. */
 const isClaude = (g: Pick<LimitGroup, 'provider' | 'type'>): boolean => g.type === 'anthropic' || g.provider === 'claude'
@@ -637,7 +637,9 @@ export function limitGroups(items: readonly LimitItem[]): LimitGroup[] {
       index.set(key, group)
       groups.push(group)
     }
-    group.items.push(item)
+    if (item.kind === 'banked-reset') {
+      if (item.bankedResets) group.bankedResets = item.bankedResets
+    } else group.items.push(item)
   }
   // Claude's own plan comes first however the router ordered it; a stable sort keeps the rest.
   const rank = (g: LimitGroup) => (isClaude(g) ? 0 : 1)
@@ -676,7 +678,7 @@ export function bandLimitGroups(groups: readonly LimitGroup[], choices: readonly
   const chosen = bandChoices(choices)
   const kept = new Map<string, LimitGroup>()
   for (const g of groups) {
-    if (chosen.has(g.provider)) continue
+    if (!g.items.length || chosen.has(g.provider)) continue
     const held = kept.get(g.provider)
     if (!held || (g.inUse && !held.inUse)) kept.set(g.provider, g)
   }
@@ -687,7 +689,7 @@ export function bandLimitGroups(groups: readonly LimitGroup[], choices: readonly
     // By its owner id or one it answers to: Claude's login row stands for the stored copies of it the router hides.
     return choice.show === 'all' || (choice.show === 'accounts' && [g.accountId, ...(g.accountAliases ?? [])].some(id => id !== undefined && choice.accounts.includes(id)))
   }
-  const drawn = groups.filter(shown)
+  const drawn = groups.filter(g => g.items.length && shown(g))
   // A named provider's accounts together, at the place of its first, the one in use leading.
   const out: LimitGroup[] = []
   for (const g of drawn) {

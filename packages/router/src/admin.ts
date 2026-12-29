@@ -180,6 +180,7 @@ export type AdminDeps = {
     models?: (name: string) => Promise<ProviderModel[] | null>;
     /** Every chatgpt provider's accounts with rotation state and quota. Absent in tests. */
     accounts?: () => Record<string, ChatGptAccountStatus[]>;
+    resets?: (accountId: string) => LimitsAccount["resets"];
     /** Put one resting account back into rotation now. Absent in tests. */
     clearCooldown?: (accountId: string) => void;
     /** An account's usage cap was set, changed or cleared: judge its last reading against it now. Absent in tests. */
@@ -465,7 +466,7 @@ export type LimitsWindow = { kind: "five_hour" | "seven_day" | "scoped" | "windo
  * expired), and only while the row's reading is known to be the login's that the identity lookup sees
  * now; otherwise it is absent and every stored account keeps its own row.
  */
-export type LimitsAccount = { account: number; id?: string; sameAs?: string[]; label?: string; inUse?: true; stale?: true; windows: LimitsWindow[]; at: number };
+export type LimitsAccount = { account: number; id?: string; sameAs?: string[]; label?: string; inUse?: true; stale?: true; resets?: { count: number; expires_at?: number }; windows: LimitsWindow[]; at: number };
 export type LimitsProvider = { provider: string; type: string; title: string; accounts: LimitsAccount[] };
 
 /** A `{used_percent, window_minutes, reset_at}` snapshot window as `/api/limits` reads it, or null. */
@@ -609,19 +610,21 @@ async function anthropicLimitAccounts(deps: AdminDeps, name: string): Promise<Li
 }
 
 /** Every ChatGPT account's windows, paused and needs-login accounts left out and unnumbered. */
-function chatgptLimitAccounts(accounts: ChatGptAccountStatus[]): LimitsAccount[] {
+function chatgptLimitAccounts(accounts: ChatGptAccountStatus[], readResets?: (accountId: string) => LimitsAccount["resets"]): LimitsAccount[] {
   const kept = numberedAccounts(accounts);
   const out: LimitsAccount[] = [];
   kept.forEach((account, index) => {
     const quota = account.quota;
-    if (!quota || typeof quota.at !== "number") return;
-    const limits = quota.rate_limits as { primary?: unknown; secondary?: unknown } | undefined;
+    const resets = account.source !== "codex" ? readResets?.(account.id) : undefined;
+    const at = typeof quota?.at === "number" ? quota.at : undefined;
+    if (at === undefined && !resets) return;
+    const limits = quota?.rate_limits as { primary?: unknown; secondary?: unknown } | undefined;
     const windows: LimitsWindow[] = [];
     for (const w of [limits?.primary, limits?.secondary]) {
       const win = limitWindowFrom(w);
       if (win) windows.push({ kind: windowKind(win.window_minutes), used_percent: win.used_percent, ...(win.window_minutes !== undefined ? { window_minutes: win.window_minutes } : {}), ...(win.reset_at !== undefined ? { reset_at: win.reset_at } : {}) });
     }
-    if (windows.length) out.push({ account: index, id: account.id, ...(account.label ? { label: account.label } : {}), ...(account.inUse ? { inUse: true as const } : {}), windows, at: quota.at });
+    if (windows.length || resets) out.push({ account: index, id: account.id, ...(account.label ? { label: account.label } : {}), ...(account.inUse ? { inUse: true as const } : {}), ...(resets ? { resets } : {}), windows, at: at ?? Date.now() });
   });
   return out;
 }
@@ -684,7 +687,7 @@ async function buildLimits(deps: AdminDeps): Promise<{ providers: LimitsProvider
       const rows = await anthropicLimitAccounts(deps, name);
       if (rows.length) providers.push({ provider: name, type: "anthropic", title: "Claude", accounts: rows });
     } else if (p.type === "chatgpt") {
-      const rows = chatgptLimitAccounts(accounts[name] ?? []);
+      const rows = chatgptLimitAccounts(accounts[name] ?? [], p.resetAlerts === true ? chatgpt?.resets : undefined);
       if (rows.length) providers.push({ provider: name, type: "chatgpt", title: "GPT", accounts: rows });
     } else if (p.type === "google" && p.auth === "antigravity") {
       const rows = await googleLimitAccounts(deps, name);

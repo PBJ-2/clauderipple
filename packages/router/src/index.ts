@@ -24,6 +24,7 @@ import { Logger } from "./log.ts";
 import { UpstreamHealth, EXIT_UPSTREAM_UNREACHABLE, checkConnectivity } from "./health.ts";
 import { HoldGate } from "./hold.ts";
 import { Proxy } from "./proxy.ts";
+import { ResetAlerts } from "./providers/chatgpt/reset-alerts.ts";
 import { adoptNewClaudeModels, backfillContextWindows, measureUnsettledModels, startAdmin, type AdminDeps } from "./admin.ts";
 import { loadModelCatalog } from "./catalog.ts";
 import { openRequestLog } from "./requestlog.ts";
@@ -149,7 +150,13 @@ const observedClaudeCodeAuth = new ObservedClaudeCodeAuth(path.join(home, "claud
 // Before any provider fetches: a reasoning model may stay silent past fetch's 300s default.
 allowLongSilences();
 const proxy = new Proxy({ config: () => store.get(), log, certs, health, home, requests, observedClaudeCodeAuth, hold });
-reconcileProxyConfig = config => proxy.reconcileConfig(config);
+const resetAlerts = new ResetAlerts(path.join(home, "chatgpt-resets.json"), () => proxy.chatgptResetSource(), { warn: (message) => log!.warn(message) });
+let watchResets = false;
+const reconcileResets = () => resetAlerts.reconcile(watchResets && !!proxy.chatgptResetSource());
+reconcileProxyConfig = config => {
+  proxy.reconcileConfig(config);
+  reconcileResets();
+};
 const ingress = new OpenAiIngress({ config: () => store.get(), log, requests, home, observedClaudeCodeAuth, chatgpt: (name) => proxy.chatgptForCodex(name), claudeIdentity: (headers) => proxy.claudeIdentity.identifyWith(headers), claudeModels: () => proxy.claudeModels.peek(), hold });
 
 // Lid-closed awake and hotspot failover (macOS and Windows; no-ops elsewhere, off until configured).
@@ -216,6 +223,8 @@ const regenerateAgents = (): void => agentSync.regenerate();
 function beginDrain(reason: string): void {
   if (draining) return;
   draining = true;
+  watchResets = false;
+  reconcileResets();
   autoUpdater.stop();
   log!.info(`${reason}: draining, proxy=${proxy.stats.messagesInFlight} ingress=${ingress.stats.messagesInFlight} model calls`);
   const turns = proxy.agyTurns();
@@ -293,6 +302,8 @@ proxy
     // Quota only arrives on GPT response headers, so a quiet day left the status 11 hours stale
     // (2026-09-20). Ask once now, after listen(), and never wait for the answer.
     proxy.chatgptRefreshAll();
+    watchResets = !draining;
+    reconcileResets();
     // The model catalogue is where a GPT model's real window comes from (6.1 Sol runs 500000 × 95%
     // = 475000), and until now only an open dashboard asked for it. Read it now and every two hours;
     // the adapter's own hour-long cache makes the interval the refresh, not a poll (§4, 2026-10-23).
@@ -356,6 +367,7 @@ proxy
         refresh: (name) => proxy.chatgptFetchRateLimits(name),
         models: (name) => proxy.chatgptFetchModels(name),
         accounts: () => proxy.chatgptAccounts(),
+        resets: (id) => resetAlerts.reading(id),
         clearCooldown: (id) => proxy.chatgptClearCooldown(id),
         usageCapChanged: (id) => proxy.chatgptUsageCapChanged(id),
       }),

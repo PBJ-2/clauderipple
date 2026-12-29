@@ -320,6 +320,15 @@ function windowDrawn(el: Els, frame: Frame, group: LimitGroup, item: LimitItem, 
   }
 }
 
+function bankedResetLine(group: LimitGroup, { lang, now }: Frame): string | undefined {
+  const resets = group.bankedResets
+  if (!resets) return undefined
+  const count = t(lang, resets.count === 1 ? 'limits.bankedOne' : 'limits.bankedMany', { count: resets.count })
+  if (!resets.expiresAt || resets.expiresAt <= now) return count
+  const day = new Date(resets.expiresAt)
+  return count + ' · ' + t(lang, 'limits.bankedExpiry', { month: t(lang, 'units.month' + (day.getMonth() + 1)), day: day.getDate() })
+}
+
 function groupDrawn(el: Els, frame: Frame, view: LimitsView, group: LimitGroup, numbered: boolean, saveGroup: LimitGroup | undefined): { node: RenderNode; rows: number } {
   const { Box, Text } = el
   const k = lookOf(frame)
@@ -332,6 +341,7 @@ function groupDrawn(el: Els, frame: Frame, view: LimitsView, group: LimitGroup, 
   const account = limitGroupAccount(group, numbered, L)
   const tag = account.tag ? tagOf(frame, account.tag) : null
   const windows = group.items.map((item, i) => windowDrawn(el, frame, group, item, i, name, barPx, room - name - 1))
+  const banked = bankedResetLine(group, frame)
   return {
     node: (
       <Box key={'limits-group-' + group.key} flexDirection="column" rowGap={1} width="100%" minWidth={0} paddingX={1.5} paddingY={0.5} {...k.tile}>
@@ -346,9 +356,10 @@ function groupDrawn(el: Els, frame: Frame, view: LimitsView, group: LimitGroup, 
           {save ? <Text key="save" {...k.sub} wrap="wrap">{save}</Text> : null}
         </Box>
         {windows.map(w => w.node)}
+        {banked ? <Text key="banked" {...k.sub} wrap="wrap">{banked}</Text> : null}
       </Box>
     ),
-    rows: 1 + (save ? 2 : 0) + windows.reduce((n, w) => n + w.rows + 0.5, 0) + 0.6,
+    rows: 1 + (save ? 2 : 0) + (banked ? linesOf(banked, room) + 1 : 0) + windows.reduce((n, w) => n + w.rows + 0.5, 0) + 0.6,
   }
 }
 
@@ -523,6 +534,7 @@ function limitsText(el: Els, frame: Frame, view: LimitsView, actions: LimitsActi
       {groups.map(group => {
         const save = saveLine(view, group, saveGroup, frame.now, L)
         const account = limitGroupAccount(group, numbered(group), L)
+        const banked = bankedResetLine(group, frame)
         return (
           <Box key={'limit-group-' + group.key} flexDirection="column">
             <Box key="head" flexDirection="row" alignItems="center" columnGap={1} minWidth={0}>
@@ -533,6 +545,7 @@ function limitsText(el: Els, frame: Frame, view: LimitsView, actions: LimitsActi
               {save ? <Box key="save" flexShrink={0}><Text color={tone.accent}>{t(L, 'alerts.save')}</Text></Box> : null}
             </Box>
             {save ? <Box key="save" paddingLeft={2}><Text dimColor wrap="wrap">{save}</Text></Box> : null}
+            {banked ? <Box key="banked" paddingLeft={2}><Text dimColor wrap="wrap">{banked}</Text></Box> : null}
             {group.items.map((item, i) => {
               const level = limitItemTone(item, frame.now)
               const note = exhaustSentence(item, frame.now, L)

@@ -413,13 +413,13 @@ export class ChatGptAccountPool {
   }
 
   /** Accounts that could be sent right now, without network I/O. */
-  peekCredentials(): ChatGptCredential[] {
+  peekCredentials(storedOnly = false): ChatGptCredential[] {
     const out: ChatGptCredential[] = [];
     for (const account of this.ownAccounts()) {
       if (account.paused || account.needsReauth || this.now() >= account.expiresAt) continue;
       out.push({ ...credentialOf(account.id, account.label, account.accessToken, account.accountId), preferred: account.preferred === true });
     }
-    const codex = this.codexLogin();
+    const codex = storedOnly ? null : this.codexLogin();
     if (codex && this.now() < codex.expiresAt) out.push(credentialOf(CODEX_LOGIN_ID, identityFromTokens(codex).email ?? "Codex CLI login", codex.accessToken, codex.accountId));
     return out;
   }
@@ -437,8 +437,8 @@ export class ChatGptAccountPool {
   }
 
   /** Refresh every stored account inside its lead window. */
-  async refreshDue(): Promise<void> {
-    const due = this.ownAccounts().filter((account) => !account.needsReauth && account.refreshToken && this.now() >= account.expiresAt - REFRESH_LEAD_MS);
+  async refreshDue(skipPaused = false): Promise<void> {
+    const due = this.ownAccounts().filter((account) => !(skipPaused && account.paused) && !account.needsReauth && account.refreshToken && this.now() >= account.expiresAt - REFRESH_LEAD_MS);
     await Promise.all(due.map((account) => this.refresh(account)));
   }
 
