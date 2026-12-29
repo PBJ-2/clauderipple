@@ -71,6 +71,14 @@ const NAMED = [
   { provider: 'gemini', type: 'google', title: 'Gemini', account: 0, kind: 'five_hour' as const, label: '', percent: 1 },
   { provider: 'gemini', type: 'google', title: 'Gemini', account: 0, kind: 'seven_day' as const, label: '', percent: 43 },
 ]
+/** Command and GPT at the owner's ~680 px band width. */
+const COMMAND_LIMITS: LimitItem[] = [
+  { provider: 'command-code', type: 'command-code', title: 'Command', account: 0, kind: 'five_hour', label: '', percent: 2 },
+  { provider: 'command-code', type: 'command-code', title: 'Command', account: 0, kind: 'seven_day', label: '', percent: 81, exhaustsAt: NOW + 2 * 3_600_000 },
+  { provider: 'command-code', type: 'command-code', title: 'Command', account: 0, kind: 'window', label: '', windowMinutes: 43200, percent: 91, exhaustsAt: NOW + 2 * 86_400_000 },
+  { provider: 'chatgpt', type: 'chatgpt', title: 'GPT', account: 0, kind: 'five_hour', label: '', percent: 20 },
+  { provider: 'chatgpt', type: 'chatgpt', title: 'GPT', account: 0, kind: 'seven_day', label: '', percent: 3 },
+]
 /** Every readable provider at once, for the general limits row: Claude, GPT, Gemini and OpenCode Go. */
 const LIMITS_ALL: LimitItem[] = [
   { provider: 'anthropic', type: 'anthropic', title: 'Claude', account: 0, kind: 'five_hour', label: '', percent: 1 },
@@ -372,6 +380,8 @@ const SCENES: Scene[] = [
   { name: 'band-100-full', columns: 100, draw: (el, f) => site(el, f, { ...DASH, limit: { kind: 'seven_day', percent: 42, resetsAt: '2026-10-15T15:40:00', save: false }, extras: ['context', 'limits'] }) },
   // The limits row (2026-10-15): every plan window gauges the second row, and the first row's
   // limit fact steps aside for the route. Narrow, the GPT accounts go first, then Fable.
+  { name: 'band-limits-command', columns: 86, draw: (el, f) => site(el, f, { ...DASH, extras: ['context', 'limits'], limits: COMMAND_LIMITS }) },
+  { name: 'band-limits-command-narrow', columns: 60, draw: (el, f) => site(el, f, { ...DASH, extras: ['context', 'limits'], limits: COMMAND_LIMITS }) },
   { name: 'band-limits-named-82', columns: 82, draw: (el, f) => site(el, f, { ...DASH, extras: ['context', 'limits'], limits: NAMED }) },
   { name: 'band-limits-named-88', columns: 88, draw: (el, f) => site(el, f, { ...DASH, extras: ['context', 'limits'], limits: NAMED }) },
   { name: 'band-limits-94', columns: 94, draw: (el, f) => site(el, f, { ...DASH, limit: { kind: 'seven_day', percent: 88, resetsAt: '2026-10-12T18:20:00', save: false }, extras: ['context', 'limits'], limits: LIMITS }) },

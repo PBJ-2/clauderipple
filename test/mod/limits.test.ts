@@ -801,6 +801,16 @@ test('a choice that leaves the row empty keeps a pressable way into the limits p
   assert.equal(byKey(renderBand(EL, frameOf('desktop'), { ...hidden, extras: [] }, actions), 'fact-limits-open'), undefined)
 })
 
+test("a pressable row has one hover group, so the row's card answers over every figure", () => {
+  const view: DashboardView = { ...DASH, limits: routerLimitItems(CLAUDE_ONLY, NOW) }
+  const scopes = (node: unknown) => treeNodes(node).flatMap(n => (n.props.hover as { scope?: string } | undefined)?.scope ?? [])
+  // Narrow and wide: compact figures and whole ones.
+  for (const columns of [70, 160]) {
+    const row = byKey(renderBand(EL, frameOf('desktop', columns), view, { ...ACTIONS, toggleLimits: () => {} }), 'band-limits')!
+    assert.deepEqual([...new Set(scopes(row))], ['ripple-tip-limits-open'])
+  }
+})
+
 test('a saved account the router no longer lists stays saved and matches nothing; no other account stands in', () => {
   const saved = choose({ provider: 'anthropic', show: 'accounts', accounts: ['paused-id'] }, { provider: 'chatgpt', show: 'accounts', accounts: ['paused-gpt', 'team-id'] })
   const copy = structuredClone(saved)

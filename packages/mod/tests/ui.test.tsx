@@ -185,10 +185,10 @@ test('the band draws on both surfaces and its controls reach their callbacks', a
       expect(await ui.find({ type: 'Button', key: 'route' })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: 'gpt-6.1-sol' })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: 'High' })).toBeDefined()
-      // Pointing at a control says what it does, in the reason's place.
-      expect(await ui.find({ type: 'Text', text: /^Keep cache warm Off · / })).toBeDefined()
-      // What captions said is in the hover tips.
-      expect(await ui.find({ type: 'Text', text: /^Opus 5\.5 · Auto · Effort High — multi-file refactor/ })).toBeDefined()
+      // The hover tips keep the control's purpose and the judge's reason.
+      const tips = tipsOf(await ui.drawn())
+      expect(tips.find(t => t.scope === 'ripple-tip-warm')?.text).toContain('Keep cache warm Off · ')
+      expect(tips.find(t => t.scope === 'ripple-tip-effort')?.text).toContain('Opus 5.5 · Auto · Effort High — multi-file refactor')
       // The route has no tip of its own: the log it opens is its card (028aee5).
       expect(await ui.find({ type: 'Text', text: /^Last route: / })).toBeUndefined()
       // The route opens the log too; the effort its menu.
@@ -1615,13 +1615,14 @@ test('at 94 columns the limit is drawn beside the new controls', async ($, on) =
 })
 
 /** Every tip as drawn: the words it shows, and the hover that reveals it. */
-function tipsOf(tree: unknown): { text: string; display: unknown; scope: string | undefined }[] {
-  const out: { text: string; display: unknown; scope: string | undefined }[] = []
+function tipsOf(tree: unknown) {
+  const out: { text: string; props: Drawn['props']; scope: string; content: Drawn['children'] }[] = []
   walk(tree, n => {
     const hover = (n as Drawn & { hover?: { scope?: string; display?: string } }).hover
     if (n.type !== 'Box' || n.props?.display !== 'none' || hover?.display !== 'flex' || !hover.scope) return
-    const shown = [...walkText(n)]
-    out.push({ text: shown.join(''), display: n.props?.display, scope: hover?.scope })
+    const text = [...walkText(n)].join('')
+    // A control's light is hidden and scoped too, and holds a picture only.
+    if (text) out.push({ text, props: n.props, scope: hover.scope, content: n.children })
   })
   return out
 }
@@ -1630,7 +1631,6 @@ function* walkText(node: unknown): Generator<string> {
   if (!node || typeof node !== 'object') return
   if (Array.isArray(node)) { for (const c of node) yield* walkText(c); return }
   const n = node as Drawn
-  if (n.type === 'Text') yield (n.children ?? []).join('')
   for (const c of n.children ?? []) yield* walkText(c)
 }
 
@@ -1645,20 +1645,30 @@ test('a control\'s tip is drawn in a full band, hidden and revealed by its scope
   const tree = await ui.drawn()
   const tips = tipsOf(tree)
   // One tip per fact and control (the effort, the context, the cache, the limit, and every control
-  // but Handoff, which names itself in its pill) plus the way out — the row is full and all are drawn. The route has none: it lights as a
+  // Handoff included) plus the way out — the row is full and all are drawn. The route has none: it lights as a
   // button, and the log it opens is its card (028aee5).
-  expect(tips.length, 'tips: ' + tips.map(t => t.text.slice(0, 14)).join(' / ')).toBe(11)
+  expect(tips.length, 'tips: ' + tips.map(t => t.text.slice(0, 14)).join(' / ')).toBe(12)
   const words = (start: string) => tips.find(tip => tip.text.startsWith(start))
   expect(words('Last route')).toBeUndefined()
-  for (const start of ['Opus 5.5 · Auto', 'Context 38%', 'Prompt cache', 'Weekly limit 42%', 'Effort Auto', 'Keep cache warm', 'Agents:', 'Compact — ', 'New start (/clear) — ', 'Ripple settings', 'Hide the band']) {
+  for (const start of ['Effort · Opus 5.5 · Auto', 'Context · Context 38%', 'Cache · Prompt cache', 'Limits · Weekly limit 42%', 'Handoff · Writes a resume note', 'Auto · Effort Auto', 'Warm · Keep cache warm', 'Agents · Agents:', 'Compact · Compact — ', 'Clear · New start (/clear) — ', 'Settings · Ripple settings', 'Hide the band']) {
     expect(words(start), start).toBeDefined()
   }
   for (const tip of tips) {
-    expect(tip.display, tip.text).toBe('none')
+    expect(tip.props, tip.text).toMatchObject({ display: 'none', position: 'absolute' })
+    expect(tip.props?.key).toBeUndefined()
+    // The plate is in a group no tip is in: the pointer on it drops the tip, which never traps it.
+    const plate = tip.content![0] as Drawn & { hover?: { scope?: string }; children?: unknown[] }
+    expect(plate).toMatchObject({ type: 'Box', props: { borderStyle: 'round', paddingX: 1.25, paddingY: 0.15 } })
+    expect(plate.hover?.scope).toBe('ripple-tip-away')
+    expect(plate.children?.[0]).toMatchObject({ type: 'Text', props: { size: 'caption', wrap: 'clip' } })
     expect(typeof tip.scope, tip.text).toBe('string')
   }
+  // The cache is outlined under the pointer as its neighbours are, and its hover reveals its tip.
+  const caches: (Drawn & { hover?: { scope?: string } })[] = []
+  walk(tree, n => { if (n.props?.key === 'fact-cache') caches.push(n) })
+  expect(caches[0]).toMatchObject({ props: { borderStyle: 'round' }, hover: { scope: 'ripple-tip-cache' } })
   // Hovering the compact control (its own hover carries the same scope) reveals the compact tip.
-  const compact = words('Compact — ')!
+  const compact = words('Compact · ')!
   const joined = JSON.stringify(tree).includes('"scope":"' + compact.scope + '"')
   expect(joined, 'the compact control joins its tip\'s scope').toBe(true)
   expect(await ui.find({ type: 'Button', key: 'compact' })).toBeDefined()
@@ -1817,23 +1827,28 @@ test('the terminal route keeps its output rate only beside the whole model name'
   expect((failed?.tail ?? []).map(run => run.text)).not.toContain('200 tok/s')
 })
 
-test('the desktop limits row is a button that opens the limits pane', async ($, on) => {
+test('the limits row opens the limits pane on desktop and in the editor', async ($, on) => {
   const { calls, fn } = recorder()
   const actions = { ...BAND_ACTIONS, toggleLimits: fn('limits') }
   const limits: DashboardView['limits'] = [
     { provider: 'claude', type: 'anthropic', title: 'Claude', account: 0, kind: 'five_hour', label: '', percent: 28, resetsAt: new Date(NOW + 2 * 3_600_000).toISOString() },
     { provider: 'claude', type: 'anthropic', title: 'Claude', account: 0, kind: 'seven_day', label: '', percent: 8, resetsAt: new Date(NOW + 3 * 86_400_000).toISOString() },
   ]
-  drawPane(on, 'limits-row', el => renderBand(el, { ...frameOf('desktop', 94), lang: 'ko' }, { ...DASH, extras: ['limits'], limits }, actions))
-  const ui = await mount($, 'limits-row', 'desktop', 94)
-  expect(await ui.find({ type: 'Button', key: 'limits-open' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: '눌러서 기간별 사용률과 초기화 시간 보기' })).toBeDefined()
-  // The shares are on the row; the reset times are the pane's.
-  for (const figure of ['28%', '8%']) expect(await ui.find({ type: 'Text', text: figure }), figure).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /뒤$/ })).toBeUndefined()
-  await ui.press({ key: 'limits-open' })
-  expect(calls).toEqual(['limits'])
-  await ui.unmount()
+  drawPane(on, 'limits-row', (el, surface) => renderBand(el, { ...frameOf(surface, 94), lang: 'ko' }, { ...DASH, extras: ['limits'], limits }, actions))
+  for (const surface of ['desktop', 'vscode'] as const) {
+    const ui = await mount($, 'limits-row', surface, 94)
+    const button = await ui.find({ type: 'Button', key: 'limits-open' })
+    const label = String(button?.props.label)
+    if (surface === 'desktop') expect(label).toBe(STRINGS.ko['limits.title'])
+    else expect(label).toMatch(/^\u00a0+$/)
+    expect(tipsOf(await ui.drawn()).find(t => t.scope === 'ripple-tip-limits-open')?.text).toBe(surface === 'desktop' ? '한도 · 사용률과 초기화' : STRINGS.ko['band.limitsOpen'])
+    // The shares are on the row; the reset times are the pane's.
+    for (const figure of ['28%', '8%']) expect(await ui.find({ type: 'Text', text: figure }), figure).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /뒤$/ })).toBeUndefined()
+    await ui.press({ key: 'limits-open' })
+    await ui.unmount()
+  }
+  expect(calls).toEqual(['limits', 'limits'])
 })
 
 // 2026-11-09: a window the router expects to run out before its reset (`exhaustsAt`) is drawn at
@@ -1918,6 +1933,31 @@ test('the limits row names its windows on a band with the room, and drops the na
   }
 })
 
+test('the limits row drops inline forecasts before window labels and keeps both providers when narrow', async ($, on) => {
+  const command = { provider: 'command-code', type: 'command-code', title: 'Command', account: 0, label: '' }
+  const gpt = { provider: 'chatgpt', type: 'chatgpt', title: 'GPT', account: 0, label: '' }
+  const limits: LimitItem[] = [
+    { ...command, kind: 'five_hour', percent: 2 },
+    { ...command, kind: 'seven_day', percent: 81, exhaustsAt: NOW + 2 * 3_600_000 },
+    { ...command, kind: 'window', windowMinutes: 43200, percent: 91, exhaustsAt: NOW + 2 * 86_400_000 },
+    { ...gpt, kind: 'five_hour', percent: 20 },
+    { ...gpt, kind: 'seven_day', percent: 3 },
+  ]
+  const actions = { ...BAND_ACTIONS, toggleLimits: () => undefined }
+  const view: DashboardView = { ...DASH, extras: ['limits'], limits }
+  const widths = [50, 86, 100]
+  for (const columns of widths) drawPane(on, 'command-' + columns, el => renderBand(el, frameOf('desktop', columns), view, actions))
+  for (const columns of widths) {
+    const ui = await mount($, 'command-' + columns, 'desktop', columns)
+    const texts = (await ui.findAll({ type: 'Text' })).map(x => String(x.text))
+    for (const provider of ['Command', 'GPT']) expect(texts.includes(provider), columns + ' ' + provider).toBe(true)
+    expect(texts.filter(text => /^(?:5-hour|Weekly|30d)$/.test(text)), String(columns)).toEqual(columns === 50 ? [] : ['5-hour', 'Weekly', '30d', '5-hour', 'Weekly'])
+    expect(texts.filter(text => /^~/.test(text)), String(columns)).toEqual(columns === 100 ? ['~2h', '~2d'] : [])
+    if (columns === 86) for (const percent of [2, 81, 91, 20, 3]) expect(texts.includes(percent + '%')).toBe(true)
+    await ui.unmount()
+  }
+})
+
 test('the row\'s facts are as wide as they were measured, forecast included, so narrowing keeps counting right', async ($, on) => {
   drawPane(on, 'width-forecast', el => renderBand(el, { ...frameOf('desktop', 200), lang: 'ko' }, { ...DASH, extras: ['limits'], limits: FORECAST }, BAND_ACTIONS))
   drawPane(on, 'width-plain', el => renderBand(el, { ...frameOf('desktop', 200), lang: 'ko' }, { ...DASH, extras: ['limits'], limits: withoutForecast(FORECAST) }, BAND_ACTIONS))
@@ -1966,15 +2006,22 @@ test('compact draws the forecast as a tone alone, with the whole sentence in the
   await ui.unmount()
 })
 
-test('the pressable row\'s one tip names the forecasts too, and is unchanged without one', async ($, on) => {
-  drawPane(on, 'tip-forecast', el => renderBand(el, { ...frameOf('desktop', 200), lang: 'ko' }, { ...DASH, extras: ['limits'], limits: FORECAST }, { ...BAND_ACTIONS, toggleLimits: () => undefined }))
-  drawPane(on, 'tip-plain', el => renderBand(el, { ...frameOf('desktop', 200), lang: 'ko' }, { ...DASH, extras: ['limits'], limits: withoutForecast(FORECAST) }, { ...BAND_ACTIONS, toggleLimits: () => undefined }))
-  const risky = await mount($, 'tip-forecast', 'desktop', 200)
-  const said = (await risky.findAll({ type: 'Text' })).map(x => String(x.text))
-  expect(said).toContain(STRINGS.ko['band.limitsOpen'] + ' · Claude 5시간: 이 속도라면 2시간 10분 후 한도가 소진됩니다 · Claude 주간: 이 속도라면 45분 후 한도가 소진됩니다')
+test('the pressable limits card puts soonest forecasts first and uses the first row', async ($, on) => {
+  for (const [id, limits] of [['tip-forecast', FORECAST], ['tip-plain', withoutForecast(FORECAST)]] as const) {
+    drawPane(on, id, el => renderBand(el, { ...frameOf('desktop', 86), lang: 'ko' }, { ...DASH, extras: ['limits'], limits, effortMenu: true }, { ...BAND_ACTIONS, toggleLimits: () => undefined }))
+  }
+  const risky = await mount($, 'tip-forecast', 'desktop', 86)
+  const tips = tipsOf(await risky.drawn())
+  const tip = (key: string) => tips.find(t => t.scope === 'ripple-tip-' + key)!
+  expect(tip('limits-open').text).toBe('한도 · 사용률과 초기화 · 이 속도라면 Claude: 주간 ~45분, 5시간 ~2시간')
+  expect(Number(tip('limits-open').props?.top)).toBeLessThan(Number(tip('auto').props?.top))
+  for (const name of ['auto', 'low', 'medium', 'high', 'xhigh', 'max']) {
+    expect(tip('pick-' + name).props?.top).toBe(tip('auto').props?.top)
+    expect(await risky.find({ type: 'Button', key: 'pick-' + name })).toBeDefined()
+  }
   await risky.unmount()
-  const plain = await mount($, 'tip-plain', 'desktop', 200)
-  expect((await plain.findAll({ type: 'Text' })).map(x => String(x.text))).toContain(STRINGS.ko['band.limitsOpen'])
+  const plain = await mount($, 'tip-plain', 'desktop', 86)
+  expect(tipsOf(await plain.drawn()).find(t => t.scope === 'ripple-tip-limits-open')?.text).toBe('한도 · 사용률과 초기화')
   await plain.unmount()
 })
 
@@ -2106,13 +2153,21 @@ test('the pressable limits row lights as the band\'s other buttons do, at the sa
         expect(row.borderColor, skin).toBe(effortNode.props!.borderColor)
         const { scope: _effortScope, ...effortHover } = effortNode.hover!
         const { scope, ...rowHover } = rowNode.hover!
-        expect(rowHover, skin).toEqual(effortHover)
+        // The same edge; the fill is the card Button's own light, so the row adds none.
+        expect(rowHover, skin).toEqual({ borderColor: effortHover.borderColor })
         expect(scope).toBe('ripple-tip-limits-open')
         // No host air above or below the figures; a fact's air either side.
         expect(row.paddingY).toBe(0)
-        expect(row.paddingX).toBe(0.5)
-        expect(await ui.find({ type: 'Button', key: 'limits-open' })).toBeDefined()
-      } else expect(row.borderStyle).toBeUndefined()
+        expect(row.paddingX).toBe(1)
+        const button = nodes.get('limits-open')!
+        expect(button.type).toBe('Button')
+        expect(button.props?.plain).toBe(true)
+        expect(button.props?.label).toBe('Plan limits')
+        expect(button.children).toEqual([rowNode])
+      } else {
+        expect(row.borderStyle).toBeUndefined()
+        expect(nodes.has('limits-open')).toBe(false)
+      }
       at.push({ left: (outer.paddingLeft as number) + ((row.paddingX as number | undefined) ?? 0), top: (outer.paddingTop as number) + (active ? 2 / (19 / 2) : 0) })
       await ui.unmount()
     }

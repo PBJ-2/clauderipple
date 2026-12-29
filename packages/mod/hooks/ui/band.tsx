@@ -37,7 +37,7 @@ import { AGENTS_W, CELL_PX, DEPTH, countedWidth, ICON_PX, METER_H, METER_W, MUTE
 import { lookOf } from './look'
 import type { Word } from './look'
 import type { Sea, Tone } from './art'
-import { CLOSE_CELLS, capsule, closeButton, hoverLight, lift, lit, pic, pill, press, rowsOf, segmented, signal, word, wordCells } from './kit'
+import { CLOSE_CELLS, capsule, closeButton, hoverLight, lift, lit, pic, pill, raises, press, rowsOf, segmentCells, segmented, signal, word, wordCells } from './kit'
 import { textButton } from './parts'
 import { DISPLAY, displayText } from './display'
 import type { Els } from './parts'
@@ -425,8 +425,15 @@ const tipScope = (key: string) => 'ripple-tip-' + key
 type DrawnFact = { key: string; cells: number; counted?: number; node: RenderNode; tip?: string; press?: () => void }
 const countedCells = (f: DrawnFact): number => f.counted ?? f.cells
 
-/** The air either side of a fact that is a button, in cells, inside its light as a control's is. */
-const PRESS_PAD = 0.5
+/**
+ * The air either side of what a button holds, in cells, inside its light: facts and controls alike.
+ * Half a cell (4 px) left the words against the round ends (2026-12-27).
+ */
+const PRESS_PAD = 1
+/** The cache is outlined like a button but pressed by nothing: less air, so no word is dropped for it. */
+const CACHE_PAD = 0.5
+/** The empty edge of a control's 16 px drawing, in cells. */
+const ICON_MARGIN = 0.35
 /**
  * Cells between a fact's picture and its words. A whole cell, and slots rounded up to whole cells,
  * read as loose once the app's type widened a cell (2026-10-25); slots are now exact.
@@ -436,17 +443,18 @@ const FACT_GAP = 0.5
 /**
  * A fact's Box. `lit`: the fact is a button, lit under the pointer as the controls are, so it reads
  * as one before it is pressed (2026-10-24: the context chip opened a pane and nothing said so).
+ * `hug`: the Box takes what it draws, not its estimated cells.
  */
-function drawnFact(el: Els, key: string, cells: number, children: RenderNode[], tip?: string, lit?: Frame): DrawnFact {
+function drawnFact(el: Els, key: string, cells: number, children: RenderNode[], tip?: string, lit?: Frame, hug = false, pad = PRESS_PAD): DrawnFact {
   const { Box } = el
   const scope = tip ? tipScope(key) : undefined
-  const hover = lit ? { ...hoverLight(lit, scope), paddingX: PRESS_PAD } : scope ? { hover: { scope } } : {}
+  const hover = lit ? { ...hoverLight(lit, scope), paddingX: pad } : scope ? raises(scope) : {}
   return {
     key,
     cells,
     tip,
     node: (
-      <Box key={'fact-' + key} position="relative" flexDirection="row" alignItems="center" columnGap={FACT_GAP} width={cells} flexShrink={0} {...hover}>
+      <Box key={'fact-' + key} position="relative" flexDirection="row" alignItems="center" columnGap={FACT_GAP} width={hug ? undefined : cells} flexShrink={0} {...hover}>
         {children}
       </Box>
     ),
@@ -480,7 +488,7 @@ function effortDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandAc
       <Box key="effort-word" flexShrink={0}>
         <Text bold {...(mode === 'deciding' ? { color: k.tone('violet') } : look === 'quiet' ? k.mute : k.ink)}>{word}</Text>
       </Box>,
-      press(el, 'effort', cells * CELL_PX, actions.toggleEffortMenu),
+      press(el, 'effort', cells * CELL_PX, actions.toggleEffortMenu, true),
     ],
     tip,
     frame,
@@ -512,7 +520,7 @@ function contextDrawn(el: Els, frame: Frame, view: DashboardView, onPress?: () =
   const ring = pic(el, 'ring', lookOf(frame).art.ring(ctx.percent, tone === 'ink' ? 'ink' : tone === 'warn' ? 'amber' : 'red'), t(frame.lang, 'band.context'), 16, 16)
   const value = <Text key="ctx-value" {...figure(frame, tone)}>{Math.round(ctx.percent) + '%'}</Text>
   if (!onPress) return withCounted(counted, drawnFact(el, 'context', cells, [ring, value], tip))
-  return { ...drawnFact(el, 'context', cells, [ring, value, press(el, 'context', cells * CELL_PX, onPress)], tip, frame), counted, press: onPress }
+  return { ...drawnFact(el, 'context', cells, [ring, value, press(el, 'context', cells * CELL_PX, onPress, true)], tip, frame), counted, press: onPress }
 }
 
 function cacheDrawn(el: Els, frame: Frame, view: DashboardView): DrawnFact | null {
@@ -527,12 +535,12 @@ function cacheDrawn(el: Els, frame: Frame, view: DashboardView): DrawnFact | nul
   const tone: Tone | 'soft' = shown === 0 ? 'soft' : drowsy ? 'amber' : held ? 'violet' : 'soft'
   const text = cache ? minutesLeft(left, frame.lang) : '—'
   const words = [t(frame.lang, 'units.minutes', { n: 60 }), t(frame.lang, 'band.cold'), '—']
-  const cells = (16 + FACT_GAP * CELL_PX + Math.max(...words.map(textPx))) / CELL_PX
+  const cells = (16 + FACT_GAP * CELL_PX + Math.max(...words.map(textPx))) / CELL_PX + CACHE_PAD * 2
   const tip = cacheFact(frame, view)?.card?.join(' · ')
   return drawnFact(el, 'cache', cells, [
     pic(el, 'clock', k.art.clock(cache ? (shown * 60_000) / cache.ttlMs : 0, tone), t(frame.lang, 'band.cache'), 16, 16),
     <Text key="cache-value" {...(drowsy ? { color: k.tone('amber') } : shown === 0 ? k.mute : held ? { color: k.tone('violet') } : k.ink)}>{text}</Text>,
-  ], tip)
+  ], tip, frame, false, CACHE_PAD)
 }
 
 /**
@@ -553,7 +561,7 @@ function limitDrawn(el: Els, frame: Frame, view: DashboardView, onPress?: () => 
     if (!onPress) return null
     const cells = 16 / CELL_PX + PRESS_PAD * 2
     const gauge = pic(el, 'limits-open-gauge', k.art.gauge('five_hour'), t(frame.lang, 'limits.title'), 16, 16)
-    return { ...drawnFact(el, 'limits-open', cells, [gauge, press(el, 'limits-open', cells * CELL_PX, onPress)], open, frame), press: onPress }
+    return { ...drawnFact(el, 'limits-open', cells, [gauge, press(el, 'limits-open', cells * CELL_PX, onPress, true)], open, frame), press: onPress }
   }
   const { Text } = el
   const save = t(frame.lang, 'band.save')
@@ -569,7 +577,7 @@ function limitDrawn(el: Els, frame: Frame, view: DashboardView, onPress?: () => 
   ]
   const card = limitFact(frame, view)?.card ?? []
   if (!onPress) return drawnFact(el, 'limit', cells, children, card.join(' · '))
-  return { ...drawnFact(el, 'limits-open', cells, [...children, press(el, 'limits-open', cells * CELL_PX, onPress)], [open, ...card].join(' · '), frame), press: onPress }
+  return { ...drawnFact(el, 'limits-open', cells, [...children, press(el, 'limits-open', cells * CELL_PX, onPress, true)], [open, ...card].join(' · '), frame), press: onPress }
 }
 
 function modeDrawn(el: Els, frame: Frame, view: DashboardView): DrawnFact | null {
@@ -628,13 +636,12 @@ function figureCells(percent: number): number {
 
 /**
  * How much each window takes, widest first; the row takes the first that fits all its groups.
- * `gauge`: name, bar, figure. `figures`: name and figure. `compact`: a group's figures alone,
- * "1 / 88 / 2%" in its windows' order (the menu-bar and old footer idiom), each in its own tone, the
- * names and resets in the group's tip. At ~100 columns four providers fit only compact
- * (2026-10-15: Claude, GPT, Gemini and Go took ~207 cells as gauges against 96).
+ * `gauge`: name, bar, figure and any forecast. `figures`: no bar. `labels`: no inline forecast,
+ * so the names still fit when the forecasts don't. `compact`: a group's figures alone,
+ * "1 / 88 / 2%" in its windows' order, each in its own tone, the names and resets in the group's tip.
  */
-type LimitDensity = 'gauge' | 'figures' | 'compact'
-const DENSITIES: readonly LimitDensity[] = ['gauge', 'figures', 'compact']
+type LimitDensity = 'gauge' | 'figures' | 'labels' | 'compact'
+const DENSITIES: readonly LimitDensity[] = ['gauge', 'figures', 'labels', 'compact']
 
 /**
  * The slot a window's pace forecast takes after its figure ("~2시간"): the widest it can read as
@@ -644,10 +651,12 @@ function exhaustCells(lang: Lang): number {
   return Math.ceil(Math.max(...exhaustShortWidest(lang).map(textPx)) / CELL_PX) + 1
 }
 
+const inlineExhaust = (item: LimitItem, density: LimitDensity, now: number) =>
+  density === 'gauge' || density === 'figures' ? exhaustLeft(item, now) : null
+
 /**
  * Cells one window takes at a density (compact: its number's slot and the separator after it). A
- * window with a pace forecast takes the forecast's slot too (gauge and figures; compact has only
- * its tone), which is why the clock is asked for: the forecast ends when its moment passes.
+ * window with a pace forecast takes its slot in gauge and figures, until the forecast expires.
  */
 export function limitItemCells(item: LimitItem, density: LimitDensity, lang: Lang, now: number): number {
   // A figure's slot and the " / " after it, in fractions of a cell: summed per group, then rounded up.
@@ -655,7 +664,7 @@ export function limitItemCells(item: LimitItem, density: LimitDensity, lang: Lan
   if (density === 'compact') return textPx('00 / ') / CELL_PX
   // The slot is the parts as drawn: FACT_GAP between them, and one to spare for a type wider than the estimate.
   const name = textPx(limitItemName(item, lang)) / CELL_PX + FACT_GAP * 2
-  return name + (density === 'gauge' ? BAR_W / CELL_PX + FACT_GAP : 0) + figureCells(item.percent) + (exhaustLeft(item, now) === null ? 0 : exhaustCells(lang))
+  return name + (density === 'gauge' ? BAR_W / CELL_PX + FACT_GAP : 0) + figureCells(item.percent) + (inlineExhaust(item, density, now) === null ? 0 : exhaustCells(lang))
 }
 
 /**
@@ -669,11 +678,11 @@ function groupItemCells(items: readonly LimitItem[], density: LimitDensity, lang
   return Math.ceil(sum - lastSlack)
 }
 
-function limitItemDrawn(el: Els, frame: Frame, item: LimitItem, key: string, tip: string, density: Exclude<LimitDensity, 'compact'>): DrawnFact {
+function limitItemDrawn(el: Els, frame: Frame, item: LimitItem, key: string, tip: string, density: Exclude<LimitDensity, 'compact'>, hug = false): DrawnFact {
   const { Text } = el
   const tone = limitItemTone(item, frame.now)
   const name = limitItemName(item, frame.lang)
-  const left = exhaustLeft(item, frame.now)
+  const left = inlineExhaust(item, density, frame.now)
   return drawnFact(
     el,
     key,
@@ -685,11 +694,13 @@ function limitItemDrawn(el: Els, frame: Frame, item: LimitItem, key: string, tip
       left === null ? '' : <Text key="limit-exhaust" {...figure(frame, tone)}>{exhaustShort(left, frame.lang)}</Text>,
     ],
     tip,
+    undefined,
+    hug,
   )
 }
 
 /** A group's windows as one run of figures, "1 / 88 / 2%", each figure in its own tone. */
-function compactDrawn(el: Els, frame: Frame, group: LimitGroup, key: string, tip: string, lang: Lang): DrawnFact {
+function compactDrawn(el: Els, frame: Frame, group: LimitGroup, key: string, tip: string, lang: Lang, hug = false): DrawnFact {
   const { Text } = el
   const runs: RenderNode[] = []
   group.items.forEach((item, i) => {
@@ -697,7 +708,7 @@ function compactDrawn(el: Els, frame: Frame, group: LimitGroup, key: string, tip
     runs.push(<Text key={'s' + i} {...lookOf(frame).mute}>{i < group.items.length - 1 ? ' / ' : '%'}</Text>)
   })
   const cells = groupItemCells(group.items, 'compact', lang, frame.now)
-  return drawnFact(el, key, cells, [<Text key="limit-figures">{runs}</Text>], tip)
+  return drawnFact(el, key, cells, [<Text key="limit-figures">{runs}</Text>], tip, undefined, hug)
 }
 
 /** Save mode's word after Claude's windows while it is on (it holds Auto down until Claude's reset). */
@@ -714,15 +725,17 @@ function limitGroupCells(group: LimitGroup, name: string, lang: Lang, now: numbe
   return head + 1 + items + gaps + (word ? 1 + Math.ceil(textPx(word) / CELL_PX) : 0)
 }
 
-function limitGroupDrawn(el: Els, frame: Frame, group: LimitGroup, name: string, save: boolean, density: LimitDensity): { node: RenderNode; tips: { key: string; text: string }[] } {
+function limitGroupDrawn(el: Els, frame: Frame, group: LimitGroup, name: string, save: boolean, density: LimitDensity, hug = false, pressable = false): { node: RenderNode; tips: { key: string; text: string }[] } {
   const { Box, Text } = el
   const dot = providerColor(group.type ?? group.provider)
   const word = saveWord(group, save, frame.lang)
-  const tipOf = (item: LimitItem) => limitItemTip(item, name, frame.lang, frame.now)
+  // A pressable row has one card, the row's: a figure with a hover scope of its own takes the light
+  // from it and has no tip to show instead, so the pointer finds nothing there.
+  const tipOf = (item: LimitItem) => (pressable ? '' : limitItemTip(item, name, frame.lang, frame.now))
   // Compact: one figure run for the group, its tip naming every window in turn.
   const items = density === 'compact'
-    ? [compactDrawn(el, frame, group, 'limits-' + group.key, group.items.map(tipOf).join(' · '), frame.lang)]
-    : group.items.map((item, ii) => limitItemDrawn(el, frame, item, 'limits-' + group.key + '-' + ii, tipOf(item), density))
+    ? [compactDrawn(el, frame, group, 'limits-' + group.key, pressable ? '' : group.items.map(tipOf).join(' · '), frame.lang, hug)]
+    : group.items.map((item, ii) => limitItemDrawn(el, frame, item, 'limits-' + group.key + '-' + ii, tipOf(item), density, hug && ii === group.items.length - 1))
   return {
     node: (
       <Box key={'limits-' + group.key} flexDirection="row" alignItems="center" columnGap={1} flexShrink={0}>
@@ -765,37 +778,63 @@ function forecastTips(groups: readonly LimitGroup[], numbered: (g: LimitGroup) =
  * `onPress`: the row is a button (the limits pane); pressed it says so in the tip place, and each
  * window's own tip (its name and reset) gives way to that one.
  */
+function limitsCardText(groups: readonly LimitGroup[], numbered: (g: LimitGroup) => boolean, frame: Frame, cols: number): string {
+  const { lang, now } = frame
+  const title = t(lang, 'band.tipLimits')
+  const usage = t(lang, 'band.tipLimitsUsage')
+  const forecasts = groups.flatMap(group => group.items.flatMap(item => {
+    const left = exhaustLeft(item, now)
+    return left === null ? [] : [{ group, item, left }]
+  })).sort((a, b) => a.left - b.left)
+  const picked = new Map<LimitGroup, string[]>()
+  let text = usage
+  for (const { group, item, left } of forecasts) {
+    const entries = picked.get(group) ?? []
+    picked.set(group, [...entries, limitItemName(item, lang) + ' ' + exhaustShort(left, lang)])
+    const list = [...picked].map(([g, windows]) => limitGroupName(g, numbered(g)) + ': ' + windows.join(', ')).join(' · ')
+    const candidate = usage + ' · ' + t(lang, 'band.tipLimitsPace', { forecasts: list })
+    if (tipWidth(title, candidate) > cols) break
+    text = candidate
+  }
+  return text
+}
+
 function limitsRowDrawn(el: Els, frame: Frame, view: DashboardView, budget: number, onPress?: () => void): { node: RenderNode; tips: { key: string; text: string }[] } | null {
-  const { Box } = el
+  const { Box, Button } = el
   const plan = limitsRowPlan(frame, view, budget, !!onPress)
   if (!plan) return null
   const { groups, numbered, density, save, first, width } = plan
-  const drawn =groups.map(g => limitGroupDrawn(el, frame, g, limitGroupName(g, numbered(g)), save && first(g), density))
+  // VS Code draws a card Button's label alone, so keep its existing overlay there.
+  const card = frame.surface === 'desktop' ? onPress : undefined
+  // Pressable, the row's last figure takes only what it draws: the cells its estimate had to spare
+  // sat inside the light on the right side alone (2026-12-27).
+  const drawn = groups.map((g, i) => limitGroupDrawn(el, frame, g, limitGroupName(g, numbered(g)), save && first(g), density, !!onPress && i === groups.length - 1, !!onPress))
   const children: RenderNode[] = []
   drawn.forEach((d, i) => {
     if (i > 0) children.push(rule(el, frame, 'limits-' + groups[i]!.key))
     children.push(d.node)
   })
-  // Pressable, the row is lit under the pointer exactly as the band's other buttons are (the route,
-  // the effort and context chips): its own Box carries the skin's light, with a fact's air either
-  // side, and the press is laid over it. The light first sat in an empty absolute Box laid over the
-  // row so its edge could not grow the row; the app never drew it, and the row showed no box under
-  // the pointer where every other control did (the owner, 2026-10-29). A bordered host Box adds
-  // 8 px above and below unless paddingY is set, so it is set to none, and the row starts its
-  // round edge's two pixels higher, so the band stays the height it was. The figures start where
-  // they did: the row's own air is taken from the indent before it.
-  const lit = onPress ? { ...hoverLight(frame, tipScope('limits-open')), paddingX: PRESS_PAD, paddingY: 0 } : {}
+  // The plain Button takes its size from the lit card itself; keep its padding and edge in flow. The
+  // card lights its own fill, in the edge's round corners, so the Box adds none.
+  const lit = onPress ? { ...hoverLight(frame, tipScope('limits-open'), !card), paddingX: PRESS_PAD, paddingY: 0 } : {}
+  const row = (
+    <Box key="limits-row" position={card ? undefined : 'relative'} flexDirection="row" alignItems="center" columnGap={LIMITS_GAP} flexShrink={0} {...lit}>
+      {children}
+      {!card && onPress ? press(el, 'limits-open', (width(groups) + PRESS_PAD * 2) * CELL_PX, onPress, true) : null}
+    </Box>
+  )
   return {
     node: (
       <Box key="band-limits" flexDirection="row" alignItems="center" paddingLeft={onPress ? SIGNAL_CELLS - PRESS_PAD : SIGNAL_CELLS} paddingTop={onPress ? LIMITS_TOP - LIGHT_EDGE : LIMITS_TOP}>
-        <Box key="limits-row" position="relative" flexDirection="row" alignItems="center" columnGap={LIMITS_GAP} flexShrink={0} {...lit}>
-          {children}
-          {onPress ? press(el, 'limits-open', (width(groups) + PRESS_PAD * 2) * CELL_PX, onPress) : null}
-        </Box>
+        {/* Keep the first row's positioned route from covering the card's top edge. */}
+        {card ? lift(el) : null}
+        {card ? <Button key="limits-open" plain label={t(frame.lang, 'limits.title')} onPress={() => card()}>{row}</Button> : row}
       </Box>
     ),
     tips: onPress
-      ? [{ key: 'limits-open', text: [t(frame.lang, 'band.limitsOpen'), ...forecastTips(groups, numbered, frame)].join(' · ') }]
+      ? [{ key: 'limits-open', text: frame.surface === 'desktop'
+        ? limitsCardText(groups, numbered, frame, budget + SIGNAL_CELLS)
+        : [t(frame.lang, 'band.limitsOpen'), ...forecastTips(groups, numbered, frame)].join(' · ') }]
       : drawn.flatMap(d => d.tips),
   }
 }
@@ -874,53 +913,50 @@ function routeDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandAct
   const k = lookOf(frame)
   const name = routeName(r.model)
   const tail = !r.ok ? (r.resent ? t(frame.lang, 'band.resent', { status: r.status }) : r.status) : r.cachePct !== undefined ? r.cachePct + '%' : ''
-  // The light is as wide as what it holds (its air, the dot, the name, the figure), giving way only
-  // when the row has less, and the blank press laid over it is that wide too: a press wider is cut
-  // with an ellipsis (three dark dots on flat's light page), and a narrower one lights a smaller box
-  // inside the route's own light (2026-10-16).
-  const held = 1 + cells(frame, '•') + 0.5 + cells(frame, name) + (tail ? 0.5 + cells(frame, tail) : 0)
+  // About how wide the light will be, for the blank label of the press laid over it: the light
+  // itself sizes to what it draws, and clips the button (`press`, `fill`).
+  const held = 2 * PRESS_PAD + cells(frame, '•') + 0.5 + cells(frame, name) + (tail ? 0.5 + cells(frame, tail) : 0)
   // The answer's speed after the hit, as the log says it (2026-11-07).
   const rate = r.ok && r.rate !== undefined ? t(frame.lang, 'log.rate', { rate: rateText(r.rate) }) : ''
   const width = Math.max(Math.min(ROUTE_ROOM, room), Math.ceil(held + (rate ? 0.5 + cells(frame, rate) : 0)))
   // The route is a button (it opens the log), so it lights under the pointer like the controls do.
   // It has no tip: the light says it is a button, and its card is what the log shows (asked 2026-10-14).
   return (
-    // The slot keeps no width of the value's (what the band holds never depends on one); the light
-    // inside it is as wide as the value.
+    // The slot keeps no width of the value's (what the band holds never depends on one). The light
+    // inside it is as wide as what it draws, so its two sides are equal: a width estimated in cells
+    // ran wide of the host's glyphs and left the spare on one side (2026-12-27).
     <Box key="fact-route" flexDirection="row" flexShrink={1} minWidth={Math.min(ROUTE_ROOM, room)} overflow="hidden">
-    {/* The air between the parts is each part's own left padding, not the row's gap: a gap stayed
-        before the rate's emptied box and cut the name's last letters (2026-11-07). */}
-    <Box key="route-light" position="relative" flexDirection="row" alignItems="center" paddingX={0.5} width={width} flexShrink={1} minWidth={0} overflow="hidden" {...hoverLight(frame)}>
-      <Box flexShrink={0}>
-        {r.ok ? <Text {...(r.resent ? k.mute : { color: providerColor(r.provider) })}>{r.resent ? '↻' : '•'}</Text> : <Text color={k.tone('red')}>✕</Text>}
-      </Box>
-      <Box flexShrink={1} minWidth={0} paddingLeft={0.5}>
-        <Text {...k.sub} wrap="truncate">{name}</Text>
-      </Box>
-      {tail ? (
-        <Box key="route-tail" flexShrink={0} paddingLeft={0.5}>
-          {!r.ok ? (
-            <Text {...(r.resent ? k.mute : { color: k.tone('red') })}>{tail}</Text>
-          ) : (
-            <Text {...(tone === 'ok' ? { color: k.tone('green') } : figure(frame, tone === 'warn' ? 'warn' : 'bad'))}>{tail}</Text>
-          )}
+    <Box key="route-light" position="relative" flexDirection="row" alignItems="center" paddingX={PRESS_PAD} flexShrink={1} minWidth={0} overflow="hidden" {...hoverLight(frame)}>
+      {/* Centred, so a light left wider than the name once the rate has gone keeps its sides equal.
+          One row high and wrapping: where the row is short, the rate goes before the name gives a
+          letter, and goes whole, onto a second line this box hides. Cut, it read as a stray "8…",
+          and the name is what the route is. The air between the parts is each part's own left
+          padding, not a gap (2026-11-07). */}
+      <Box key="route-line" flexDirection="row" flexWrap="wrap" justifyContent="center" height={1} flexShrink={1} minWidth={0} overflow="hidden">
+        <Box key="route-head" flexDirection="row" flexShrink={1} minWidth={0}>
+          <Box flexShrink={0}>
+            {r.ok ? <Text {...(r.resent ? k.mute : { color: providerColor(r.provider) })}>{r.resent ? '↻' : '•'}</Text> : <Text color={k.tone('red')}>✕</Text>}
+          </Box>
+          <Box flexShrink={1} minWidth={0} paddingLeft={0.5}>
+            <Text {...k.sub} wrap="truncate">{name}</Text>
+          </Box>
+          {tail ? (
+            <Box key="route-tail" flexShrink={0} paddingLeft={0.5}>
+              {!r.ok ? (
+                <Text {...(r.resent ? k.mute : { color: k.tone('red') })}>{tail}</Text>
+              ) : (
+                <Text {...(tone === 'ok' ? { color: k.tone('green') } : figure(frame, tone === 'warn' ? 'warn' : 'bad'))}>{tail}</Text>
+              )}
+            </Box>
+          ) : null}
         </Box>
-      ) : null}
-      {/* Where the row is short, the rate goes before the name gives a letter, and goes whole: its
-          box starts at nothing and takes only what the name and the hit leave (a shrink weighted
-          against the name still cut it by a fraction of a pixel, and an ellipsis with it), and once
-          that is less than the rate the rate (its air with it) wraps past an empty first item onto
-          a second line the box's one-row height hides. Cut, it read as a stray "8…", and the name
-          is what the route is. */}
-      {rate ? (
-        <Box key="route-rate" flexDirection="row" flexWrap="wrap" width={0} flexGrow={1} flexShrink={0} minWidth={0} height={1} overflow="hidden">
-          <Box key="hold" width={0} height={1} />
-          <Box key="said" flexShrink={0} paddingLeft={0.5}>
+        {rate ? (
+          <Box key="route-rate" flexShrink={0} paddingLeft={0.5}>
             <Text {...k.mute}>{rate}</Text>
           </Box>
-        </Box>
-      ) : null}
-      {press(el, 'route', width * CELL_PX, actions.toggleLog)}
+        ) : null}
+      </Box>
+      {press(el, 'route', width * CELL_PX, actions.toggleLog, true)}
     </Box>
     </Box>
   )
@@ -943,7 +979,7 @@ function routeDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandAct
  * pointer could never be over it), so each tip reveals through its own `hover.scope`, which the
  * fact's or control's hover lights.
  */
-function whyDrawn(el: Els, frame: Frame, tips: { key: string; text: string; at?: number }[], at: number, right: number): RenderNode[] {
+function whyStrip(el: Els, frame: Frame, tips: { key: string; text: string; at?: number }[], at: number, right: number): RenderNode[] {
   const { Box, Text } = el
   // Placed Box offsets are whole cells; a tip starts at the first cell past the glyph and the effort,
   // or past its own fact when that is a button.
@@ -959,6 +995,42 @@ function whyDrawn(el: Els, frame: Frame, tips: { key: string; text: string; at?:
       </Box>
     </Box>
   ))
+}
+
+type CardTip = { key: string; title: string; text: string; at: number; cells: number; fromRight?: boolean; beside?: boolean; top: number }
+const TIP_PAD = 1.25
+const FIRST_TIP = PAD_Y * ROW_PX / 2 + ROW_H / 2
+const LIMITS_TIP = PAD_Y * ROW_PX / 2 + ROW_H + LIMITS_TOP * ROW_PX / 2 + ROW_PX / 2
+const MENU_TIP = PAD_Y * ROW_PX / 2 + ROW_H + ROW_PX / 2 + ROW_H / 2
+const tipWidth = (title: string, text: string) => (labelPx(title, 12) * 1.08 + labelPx(text ? ' · ' + text : '', 12) + 2) / CELL_PX + TIP_PAD * 2
+
+function whyDrawn(el: Els, frame: Frame, tips: CardTip[], cols: number, pinned: boolean): RenderNode[] {
+  const { Box, Text } = el
+  const { ink, accent, ...plate } = lookOf(frame).tooltip
+  // Unkeyed, absolute and paint-only: the trigger owns the scope and controls underneath retain their presses.
+  // The plate inside is in a group of its own, so the pointer on it drops the tip: a tip that kept
+  // itself up lay over its neighbours, which could not be reached along the row (2026-12-28).
+  return tips.map(({ key, title, text, at, cells, fromRight, beside, top }) => {
+    const width = Math.min(cols, tipWidth(title, text))
+    const max = Math.floor(cols - width)
+    const past = Math.ceil(at + cells + 0.5)
+    const before = Math.floor(at - width - 0.5)
+    const preferRight = (!fromRight && past <= max) || before < 0
+    const end = beside && !preferRight ? at - 0.5 : !beside && fromRight ? at + cells : null
+    const start = end !== null ? 0 : beside ? past : Math.round(at)
+    return (
+      <Box position="absolute" top={rowsOf(top + (pinned ? PIN_ROW_PX : 0) - ROW_PX / 2)}
+        left={end === null ? PAD_X + Math.max(0, Math.min(max, start)) : undefined}
+        right={end === null ? undefined : PAD_X + Math.max(0, Math.min(max, Math.round(cols - end)))}
+        display="none" hover={{ scope: tipScope(key), display: 'flex' }}>
+        <Box borderStyle="round" paddingX={TIP_PAD} paddingY={0.15} overflow="hidden" {...plate} hover={{ scope: tipScope('away'), backgroundColor: plate.backgroundColor }}>
+          <Text size="caption" wrap="clip" color={ink}>
+            <Text weight="semibold" color={accent}>{title}</Text>{text ? ' · ' + text : ''}
+          </Text>
+        </Box>
+      </Box>
+    )
+  })
 }
 
 /** A thin rule between the band's groups. */
@@ -980,13 +1052,17 @@ type DrawnControl = { key: string; cells: number; counted?: number; node: Render
  */
 function iconControl(el: Els, frame: Frame, key: string, source: string, artPx: number, alt: string, tip: string, onPress: () => void, label?: string, word?: Word, widestPx = artPx): DrawnControl {
   const { Text } = el
-  const pad = label ? 0.5 : 0.25
+  // A lone icon is as wide as it is tall. Beside a word it takes the facts' air, and the word's side
+  // a little more: the drawing has a margin of its own inside its 16 px, and the word has none.
+  const pad = label ? PRESS_PAD : 0.3
+  // Alone it is padded to a line tall, as the words are (a padding row is half a line).
+  const more = label ? { paddingRight: pad + ICON_MARGIN } : { paddingY: rowsOf(ROW_PX - 16) }
   // The word's width is the host's glyphs at its 13 px (labelPx), not the ch estimate: a Hangul
   // glyph is a full em there, wider than the 1.45 ch counted for it, so a label the estimate fitted
   // wrapped to a second line in the app (2026-11-11). Exact, not rounded up to whole cells: the host
   // takes fractions, and up to 0.7 of a cell after each icon read as a gap once the app's type made
   // a cell wider (2026-10-25).
-  const slot = (px: number) => (px + (label ? CELL_PX + labelPx(label, 13) : 0)) / CELL_PX + pad * 2
+  const slot = (px: number) => (px + (label ? CELL_PX + labelPx(label, 13) : 0)) / CELL_PX + pad * 2 + (label ? ICON_MARGIN : 0)
   const cells = slot(artPx)
   return {
     key,
@@ -994,7 +1070,7 @@ function iconControl(el: Els, frame: Frame, key: string, source: string, artPx: 
     counted: slot(widestPx),
     tip,
     // One line only: a word that does not fit is cut with the engine's ellipsis, never wrapped.
-    node: lit(el, frame, key, cells, [pic(el, key, source, alt, artPx, 16), label ? <Text key={key + '-word'} wrap="truncate" {...(word ?? lookOf(frame).sub)}>{label}</Text> : '', press(el, key, cells * CELL_PX, onPress)], pad, tipScope(key)),
+    node: lit(el, frame, key, cells, [pic(el, key, source, alt, artPx, 16), label ? <Text key={key + '-word'} wrap="truncate" {...(word ?? lookOf(frame).sub)}>{label}</Text> : '', press(el, key, cells * CELL_PX, onPress, true)], pad, tipScope(key), more),
   }
 }
 
@@ -1004,9 +1080,9 @@ function controlsDrawn(el: Els, frame: Frame, view: DashboardView, actions: Band
   const out: DrawnControl[] = []
   const k = lookOf(frame)
   const state = (on: boolean) => t(L, on ? 'band.on' : 'band.off')
-  // Handoff, a quiet pill that names itself: always there, so it is counted like any control.
+  // Handoff, a quiet pill: always there, so it is counted like any control.
   const handoffLabel = t(L, 'band.handoff')
-  out.push({ key: 'handoff', cells: k.art.pill(handoffLabel, 'ghost', 'violet').cells + 1, node: pill(el, frame, 'handoff', handoffLabel, 'ghost', actions.handoff, 'violet'), tip: t(L, 'alerts.handoffTitle') })
+  out.push({ key: 'handoff', cells: k.art.pill(handoffLabel, 'ghost', 'violet').cells + 1, node: pill(el, frame, 'handoff', handoffLabel, 'ghost', actions.handoff, 'violet', undefined, tipScope('handoff')), tip: t(L, 'band.handoffTip') })
   // Auto's word is the control (art.ts `wordArt`): lit violet while on, a quiet ghost while off,
   // pulsing while the judge decides. No switch: the state is in the word's own light (2026-10-14).
   const autoLabel = t(L, 'band.auto')
@@ -1033,13 +1109,16 @@ function controlsDrawn(el: Els, frame: Frame, view: DashboardView, actions: Band
   return out
 }
 
+const EFFORT_MENU_GAP = 2
+const effortOptions = (frame: Frame) => EFFORTS.map(value => ({ value, label: effortName(value, frame.lang), ...(frame.surface === 'desktop' ? { scope: tipScope('pick-' + value) } : {}) }))
+
 function effortMenuDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActions): RenderNode {
   const { Box } = el
   const current = view.effort.mode === 'manual' || view.effort.mode === 'off' ? view.effort.level : null
   return (
-    <Box key="effort-menu" flexDirection="row" alignItems="center" flexWrap="wrap" columnGap={2} rowGap={1} paddingTop={1} paddingLeft={SIGNAL_CELLS}>
-      {word(el, frame, 'pick-auto', view.auto, t(frame.lang, 'band.auto'), actions.toggleAuto)}
-      {segmented(el, frame, 'pick', EFFORTS.map(effort => ({ value: effort, label: effortName(effort, frame.lang) })), current, effort => actions.pickEffort(effort), 'violet', DEPTH)}
+    <Box key="effort-menu" flexDirection="row" alignItems="center" flexWrap="wrap" columnGap={EFFORT_MENU_GAP} rowGap={1} paddingTop={1} paddingLeft={SIGNAL_CELLS}>
+      {word(el, frame, 'pick-auto', view.auto, t(frame.lang, 'band.auto'), actions.toggleAuto, false, frame.surface === 'desktop' ? tipScope('pick-auto') : undefined)}
+      {segmented(el, frame, 'pick', effortOptions(frame), current, effort => actions.pickEffort(effort), 'violet', DEPTH)}
     </Box>
   )
 }
@@ -1104,7 +1183,7 @@ function pinRowDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandAc
   const words = pinWords(frame, view)
   const release = actions.releaseDelegationPin
   const releaseLabel = t(frame.lang, 'band.releasePin')
-  const releaseCells = release ? Math.ceil((textPx(releaseLabel) * 1.05) / CELL_PX + 1.2) : 0
+  const releaseCells = release ? Math.ceil((textPx(releaseLabel) * 1.05) / CELL_PX + 0.2 + 2 * PRESS_PAD) : 0
   // The row's own air: the indent, the mark and its gap, the release control and the gap before it.
   const taken = SIGNAL_CELLS + Math.ceil((ICON_PX + CELL_PX) / CELL_PX) + (release ? releaseCells + 1 : 0)
   const room = pinReasonRoom(frame, words, taken, cols)
@@ -1119,7 +1198,7 @@ function pinRowDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandAc
           {room ? <Text {...k.mute}>{' · ' + words.reason}</Text> : ''}
         </Text>
       </Box>
-      {release ? lit(el, frame, 'release-pin', releaseCells, [<Text key="release-pin-word" {...k.sub}>{releaseLabel}</Text>, press(el, 'release-pin', releaseCells * CELL_PX, release)], 0.5) : ''}
+      {release ? lit(el, frame, 'release-pin', releaseCells, [<Text key="release-pin-word" {...k.sub}>{releaseLabel}</Text>, press(el, 'release-pin', releaseCells * CELL_PX, release, true)], PRESS_PAD) : ''}
     </Box>
   )
 }
@@ -1180,9 +1259,46 @@ function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActi
   }
   const tips = [effort, ...facts].filter(f => f.tip).map(f => ({ key: f.key, text: f.tip!, ...(past[f.key] !== undefined ? { at: past[f.key] } : {}) }))
   if (limitsRow) for (const tip of limitsRow.tips) tips.push(tip)
-  // Handoff names itself in its pill: no tip of its own.
-  for (const c of controls) if (c.key !== 'handoff') tips.push({ key: c.key, text: c.tip })
+  for (const c of controls) tips.push({ key: c.key, text: c.tip })
   if (actions.hide) tips.push({ key: 'hide', text: t(frame.lang, 'band.hideBand') })
+  const cards: CardTip[] = []
+  if (frame.surface === 'desktop') {
+    const L = frame.lang
+    const second = limitsRow ? LIMITS_TIP : view.effortMenu ? MENU_TIP : undefined
+    const top = second ?? FIRST_TIP
+    const beside = second === undefined
+    const labels: Record<string, Parameters<typeof t>[1]> = {
+      effort: 'band.effort', mode: 'band.mode', context: 'band.context', cache: 'band.cache',
+      limit: 'band.tipLimits', 'limits-open': 'band.tipLimits', auto: 'band.auto', warm: 'band.warm',
+      agents: 'band.agents', handoff: 'band.handoff', compact: 'band.compact', clear: 'band.clear', settings: 'band.settings', hide: 'band.hideBand',
+    }
+    let at = SIGNAL_CELLS + DRAWN_GAP
+    for (const f of [effort, ...facts]) {
+      if (f.tip) cards.push({ key: f.key, title: t(L, labels[f.key]!), text: f.tip, at, cells: f.cells, top, beside })
+      at += f.cells + DRAWN_GAP + (f === effort && ruled && facts.length ? RULE_CELLS + DRAWN_GAP : 0)
+    }
+    if (limitsRow) for (const tip of limitsRow.tips) {
+      cards.push({ ...tip, title: t(L, 'band.tipLimits'), at: SIGNAL_CELLS - (actions.toggleLimits ? PRESS_PAD : 0), cells: 0, top: FIRST_TIP })
+    }
+    at = cols - close - controls.reduce((sum, c) => sum + c.cells + 0.15, 0) + (actions.hide ? 0 : 0.15)
+    for (const c of controls) {
+      cards.push({ key: c.key, title: t(L, labels[c.key]!), text: c.tip, at, cells: c.cells, fromRight: true, top, beside })
+      at += c.cells + 0.15
+    }
+    if (actions.hide) cards.push({ key: 'hide', title: t(L, 'band.hideBand'), text: '', at: cols - close, cells: close, fromRight: true, top, beside })
+    if (view.effortMenu) {
+      const auto = controls.find(c => c.key === 'auto')!
+      cards.push({ key: 'pick-auto', title: t(L, 'band.auto'), text: auto.tip, at: SIGNAL_CELLS, cells: auto.cells, top, beside: !limitsRow })
+      const options = effortOptions(frame)
+      const widths = segmentCells(options.map(o => o.label))
+      at = SIGNAL_CELLS + auto.cells + EFFORT_MENU_GAP
+      if (at + widths.reduce((a, b) => a + b, 0) > cols) at = SIGNAL_CELLS
+      options.forEach((o, i) => {
+        cards.push({ key: 'pick-' + o.value, title: o.label, text: t(L, 'settings.sayManual'), at, cells: widths[i]!, top, beside: !limitsRow })
+        at += widths[i]!
+      })
+    }
+  }
   const glyph = (
     <Box key="band-signal" width={SIGNAL_CELLS} flexShrink={0} alignItems="center">
       {signal(el, frame, 'band-' + mood.signal + (mood.percent ?? '') + (mood.dim ? '-dim' : ''), mood.signal, 'ClaudeRipple', BAND_SIGNAL, mood.percent, mood.dim)}
@@ -1209,7 +1325,7 @@ function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActi
         </Box>
       ) : null}
       <Box key="band-free" flexGrow={1} flexShrink={1} minWidth={0} />
-      {whyDrawn(el, frame, tips, SIGNAL_CELLS + DRAWN_GAP + effort.cells + DRAWN_GAP, controlCells + close + 0.5)}
+      {frame.surface !== 'desktop' ? whyStrip(el, frame, tips, SIGNAL_CELLS + DRAWN_GAP + effort.cells + DRAWN_GAP, controlCells + close + 0.5) : null}
       <Box key="band-controls" flexDirection="row" alignItems="center" columnGap={0.15} flexShrink={0} marginLeft={0.5}>
         {controls.map(c => c.node)}
         {actions.hide ? closeButton(el, frame, 'hide', t(frame.lang, 'band.hideBand'), () => actions.hide!(), tipScope('hide')) : null}
@@ -1224,7 +1340,7 @@ function bandDrawn(el: Els, frame: Frame, view: DashboardView, actions: BandActi
     rows: (view.effortMenu ? (limitsRow ? 4.6 : 3.4) : limitsRow ? 3 : 1.8) + (pinned ? rowsOf(PIN_ROW_PX) : 0),
     paddingX: PAD_X,
     paddingY: PAD_Y,
-    children: [...(pinned ? [pinRowDrawn(el, frame, view, actions, cols)] : []), row, ...(limitsRow ? [limitsRow.node] : []), view.effortMenu ? effortMenuDrawn(el, frame, view, actions) : ''],
+    children: [...(pinned ? [pinRowDrawn(el, frame, view, actions, cols)] : []), row, ...(limitsRow ? [limitsRow.node] : []), view.effortMenu ? effortMenuDrawn(el, frame, view, actions) : '', ...whyDrawn(el, frame, cards, cols, pinned)],
   })
 }
 

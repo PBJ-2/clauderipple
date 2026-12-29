@@ -16,6 +16,9 @@
 //   the drawing (an ellipsis would show) and sits in an absolute Box over the control, clipped to it.
 // - A plain Button's label takes the host's ink, which a dark capsule would swallow; nothing on a
 //   capsule is a labelled host Button. A keyed Box's `hover` lights a control on our own terms.
+// - The native button lights a rounded box of its own measure under the pointer. Its `hover` style
+//   becomes an `!important` rule, so a clear `backgroundColor` there turns that light off (read in
+//   the app's code, 2026-12-27); a card Button (one holding Boxes) lights apart from that.
 // - A skin that has no backdrop (flat) is the Box's own `backgroundColor` and `borderStyle`, which
 //   the host paints with the theme.
 
@@ -40,12 +43,16 @@ const NBSP_PX = 5.2
 const BUTTON_PAD = 7
 
 /**
- * The props that light a Box under the pointer the way `lit` lights a control: the skin's light
- * (a transparent round edge at rest, so the box does not move when lit), joined to `scope`.
+ * The props of a Box that is a control: a round edge and fill, drawn under the pointer, that also
+ * clips the button laid over it, joined to `scope`. `fill` off where something else fills it (the
+ * limits' card Button). Without the edge the light was too faint to see on a light page
+ * (2026-12-27). What it holds is centred: the widths leave the round edge's two pixels out, which
+ * sat the picture right of centre.
  */
-export function hoverLight(frame: Frame, scope?: string): Record<string, unknown> {
+export function hoverLight(frame: Frame, scope?: string, fill = true): Record<string, unknown> {
   const look = lookOf(frame).lit
-  return { ...look, hover: { ...look.hover, ...(scope ? { scope } : {}) } }
+  const { backgroundColor, ...edge } = look.hover ?? {}
+  return { ...look, paddingY: 0, overflow: 'hidden', justifyContent: 'center', hover: { ...edge, ...(fill ? { backgroundColor } : {}), ...(scope ? { scope } : {}) } }
 }
 
 /** Rows a run of px takes, unrounded (the host takes fractions of a row). */
@@ -61,12 +68,23 @@ export function blank(px: number): string {
   return NBSP.repeat(Math.max(1, Math.floor((px - BUTTON_PAD * 2) / NBSP_PX)))
 }
 
-/** The blank button over a control `px` wide: last child of a `position: relative` Box. */
-export function press(el: Els, key: string, px: number, onPress: () => void): RenderNode {
+/** A Button's native light, turned off: the control draws one in its own shape. */
+const NO_LIGHT = { backgroundColor: 'rgba(0,0,0,0)' }
+
+/**
+ * The blank button over a control `px` wide: last child of a `position: relative` Box.
+ *
+ * `fill`: the press is to cover the whole control, whose Box clips it (`hoverLight`). The host's
+ * type cannot be measured, and `blank` errs narrow so a label is never cut, so the button is laid a
+ * quarter and two cells wider on each side (the two for a small control, where the padding `blank`
+ * takes off is most of it). `own`: the control draws its own light (`hoverLight`, `glow`).
+ */
+export function press(el: Els, key: string, px: number, onPress: () => void, fill = false, own = fill): RenderNode {
   const { Box, Button } = el
+  const spill = fill ? Math.ceil(px / CELL_PX / 4) + 2 : 0
   return (
-    <Box position="absolute" top={0} bottom={0} left={0} right={0} alignItems="center" justifyContent="center" overflow="hidden">
-      <Button key={key} plain label={blank(px)} onPress={() => onPress()} />
+    <Box position="absolute" top={0} bottom={0} left={-spill} right={-spill} alignItems="center" justifyContent="center" overflow="hidden">
+      <Button key={key} plain label={blank(px + spill * 2 * CELL_PX)} onPress={() => onPress()} {...(own ? { hover: NO_LIGHT } : {})} />
     </Box>
   )
 }
@@ -136,22 +154,35 @@ export function signal(el: Els, frame: Frame, key: string, state: Signal, alt: s
  * hover, holding what it shows and, last, its press. `scope` joins a hover group, so pointing at
  * the control also shows what it does elsewhere (the band's tip).
  */
-export function lit(el: Els, frame: Frame, key: string, cells: number, children: RenderNode[], paddingX = 0.5, scope?: string): RenderNode {
+export function lit(el: Els, frame: Frame, key: string, cells: number, children: RenderNode[], paddingX = 0.5, scope?: string, more: Record<string, unknown> = {}): RenderNode {
   const { Box } = el
-  const look = lookOf(frame).lit
   return (
-    <Box key={'hv-' + key} position="relative" flexDirection="row" alignItems="center" columnGap={1} paddingX={paddingX} paddingY={0} width={cells} flexShrink={0} {...look} hover={{ ...look.hover, ...(scope ? { scope } : {}) }}>
+    <Box key={'hv-' + key} position="relative" flexDirection="row" alignItems="center" columnGap={1} paddingX={paddingX} width={cells} flexShrink={0} {...hoverLight(frame, scope)} {...more}>
       {children}
     </Box>
   )
 }
 
-/** The drawn light over `cells`, in absolute Boxes of whole cells each. */
-function extraHover(el: Els, frame: Frame, cells: number): RenderNode[] {
+/**
+ * The hover of a Box that only raises a group. The app counts a Box into a group only when its hover
+ * styles something: a bare `{ scope }` raised nothing, so those tips never showed (2026-12-28).
+ */
+export function raises(scope: string): { hover: { scope: string; backgroundColor: string } } {
+  return { hover: { scope, ...NO_LIGHT } }
+}
+
+/**
+ * A drawn control's light under the pointer: a wash in its own shape, `inset` px inside `px`, shown
+ * with its control's `group`. A hidden layer with no scope is lifted by the app into a floating
+ * card above the control (2026-12-28).
+ */
+function glow(el: Els, frame: Frame, key: string, px: number, inset: number, group: string): RenderNode {
   const { Box } = el
-  const parts: RenderNode[] = []
-  for (let i = 0; i < cells; i++) parts.push(<Box key={'extra-' + i} position="absolute" top={0} bottom={0} left={i} width={1}>{pic(el, 'extra-' + i, lookOf(frame).art.extraHover(CELL_PX), '', CELL_PX, CONTROL_PX)}</Box>)
-  return parts
+  return (
+    <Box position="absolute" top={0} bottom={0} left={0} right={0} alignItems="center" justifyContent="center" display="none" hover={{ scope: group, display: 'flex' }}>
+      {pic(el, key + '-glow', lookOf(frame).art.glow(px, inset), '', px, CONTROL_PX)}
+    </Box>
+  )
 }
 
 /**
@@ -201,13 +232,15 @@ export function capsule(el: Els, frame: Frame, c: { key: string; sea: Omit<Sea, 
  * A drawn button with its label in it: `primary` the one thing to press, `ghost` a quiet one. Its
  * Box key starts `pill-` or `ghost-`, its press is `key`.
  */
-export function pill(el: Els, frame: Frame, key: string, label: string, look: PillLook, onPress: () => void, tone: Tone = 'violet', glyph?: Glyph): RenderNode {
+export function pill(el: Els, frame: Frame, key: string, label: string, look: PillLook, onPress: () => void, tone: Tone = 'violet', glyph?: Glyph, scope?: string): RenderNode {
   const { Box } = el
   const art = lookOf(frame).art.pill(label, look, tone, glyph)
+  const group = scope ?? 'ripple-lit-' + key
   return (
-    <Box key={(look === 'primary' ? 'pill-' : 'ghost-') + key} position="relative" width={art.cells} height={rowsOf(CONTROL_PX)} flexShrink={0} alignItems="center" justifyContent="center">
+    <Box key={(look === 'primary' ? 'pill-' : 'ghost-') + key} position="relative" width={art.cells} height={rowsOf(CONTROL_PX)} flexShrink={0} alignItems="center" justifyContent="center" {...raises(group)}>
       {pic(el, key, art.source, label, art.cells * CELL_PX, CONTROL_PX)}
-      {press(el, key, art.cells * CELL_PX, onPress)}
+      {glow(el, frame, key, art.cells * CELL_PX, 1, group)}
+      {press(el, key, art.cells * CELL_PX, onPress, false, true)}
     </Box>
   )
 }
@@ -223,13 +256,14 @@ export const CLOSE_CELLS = (CLOSE_PX + 4) / CELL_PX
 export function closeButton(el: Els, frame: Frame, key: string, label: string, onPress: () => void, scope?: string): RenderNode {
   const { Box } = el
   const art = lookOf(frame).art
+  const group = scope ?? 'ripple-lit-' + key
   return (
-    <Box key={'hv-' + key} position="relative" flexDirection="row" alignItems="center" justifyContent="center" width={CLOSE_CELLS} flexShrink={0} {...(scope ? { hover: { scope } } : {})}>
+    <Box key={'hv-' + key} position="relative" flexDirection="row" alignItems="center" justifyContent="center" width={CLOSE_CELLS} flexShrink={0} {...raises(group)}>
       {pic(el, key, art.close(), label, CLOSE_PX, CLOSE_PX)}
-      <Box position="absolute" top={0} bottom={0} left={0} right={0} alignItems="center" justifyContent="center" display="none" hover={{ display: 'flex' }}>
+      <Box position="absolute" top={0} bottom={0} left={0} right={0} alignItems="center" justifyContent="center" display="none" hover={{ scope: group, display: 'flex' }}>
         {pic(el, key + '-lit', art.close(true), label, CLOSE_PX, CLOSE_PX)}
       </Box>
-      {press(el, key, CLOSE_CELLS * CELL_PX, onPress)}
+      {press(el, key, CLOSE_CELLS * CELL_PX, onPress, false, true)}
     </Box>
   )
 }
@@ -251,14 +285,12 @@ export function wordCells(frame: Frame, label: string): number {
 export function word(el: Els, frame: Frame, key: string, on: boolean, label: string, onPress: () => void, busy = false, scope?: string): RenderNode {
   const { Box } = el
   const art = lookOf(frame).art.word(label, on, busy)
+  const group = (frame.surface === 'desktop' && scope) || 'ripple-lit-' + key
   return (
-    <Box key={(on ? 'word-on-' : 'ghost-') + key} position="relative" width={art.cells} height={rowsOf(CONTROL_PX)} flexShrink={0} alignItems="center" justifyContent="center">
+    <Box key={(on ? 'word-on-' : 'ghost-') + key} position="relative" width={art.cells} height={rowsOf(CONTROL_PX)} flexShrink={0} alignItems="center" justifyContent="center" {...raises(group)}>
       {pic(el, key, art.source, label, art.cells * CELL_PX, CONTROL_PX)}
-      <Box position="absolute" top={0} bottom={0} left={0} right={0} display="none" hover={{ scope }}>
-        {lift(el)}
-        {extraHover(el, frame, art.cells)}
-      </Box>
-      {press(el, key, art.cells * CELL_PX, onPress)}
+      {glow(el, frame, key, art.cells * CELL_PX, 1, group)}
+      {press(el, key, art.cells * CELL_PX, onPress, false, true)}
     </Box>
   )
 }
@@ -271,7 +303,7 @@ export function toggle(el: Els, frame: Frame, key: string, on: boolean, label: s
   return lit(el, frame, key, cells, [
     pic(el, key, look.art.switch(on, busy), label, SWITCH_W, SWITCH_H),
     <Text key={key + '-word'} {...(on ? look.ink : look.sub)} bold={on}>{label}</Text>,
-    press(el, key, cells * CELL_PX, onPress),
+    press(el, key, cells * CELL_PX, onPress, true),
   ], 0.5, scope)
 }
 
@@ -296,10 +328,10 @@ export function well(el: Els, frame: Frame, key: string, cells: number, field: R
   )
 }
 
-export type SegmentOption<T extends string> = { value: T; label: string }
+export type SegmentOption<T extends string> = { value: T; label: string; scope?: string }
 
 /** Each segment's cells: its label drawn at 12 px with air either side, at least five cells. */
-function segmentCells(labels: readonly string[]): number[] {
+export function segmentCells(labels: readonly string[]): number[] {
   return labels.map(label => Math.max(5, Math.ceil((labelPx(label, 12) + 26) / CELL_PX)))
 }
 
@@ -320,11 +352,15 @@ export function segmented<T extends string>(el: Els, frame: Frame, key: string, 
       <Box position="absolute" top={0} left={0}>
         {pic(el, 'seg-' + key, lookOf(frame).art.segmented(labels, cells, chosen, tone, colors), alt, total * CELL_PX, CONTROL_PX)}
       </Box>
-      {options.map((o, i) => (
-        <Box key={'sg-' + key + '-' + o.value} position="relative" width={cells[i]} height={rowsOf(CONTROL_PX)} flexShrink={0}>
-          {press(el, key + '-' + o.value, cells[i]! * CELL_PX, () => onPick(o.value))}
-        </Box>
-      ))}
+      {options.map((o, i) => {
+        const group = o.scope ?? 'ripple-lit-' + key + '-' + o.value
+        return (
+          <Box key={'sg-' + key + '-' + o.value} position="relative" width={cells[i]} height={rowsOf(CONTROL_PX)} flexShrink={0} {...raises(group)}>
+            {glow(el, frame, 'sg-' + key + '-' + o.value, cells[i]! * CELL_PX, 3, group)}
+            {press(el, key + '-' + o.value, cells[i]! * CELL_PX, () => onPick(o.value), false, true)}
+          </Box>
+        )
+      })}
     </Box>
   )
 }

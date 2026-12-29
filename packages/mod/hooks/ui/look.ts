@@ -31,7 +31,7 @@ export type Paint = {
   plate: (width: number, height: number) => string
   switch: (on: boolean, busy?: boolean) => string
   word: (label: string, on: boolean, busy?: boolean) => { source: string; cells: number }
-  extraHover: (widthPx: number) => string
+  glow: (widthPx: number, inset: number) => string
   pill: (label: string, look: PillLook, tone?: Tone, glyph?: Glyph) => { source: string; cells: number }
   segmented: (labels: readonly string[], cells: readonly number[], chosen: number, tone?: Tone, colors?: readonly string[]) => string
   slider: (count: number, cellsPerStop: number, chosen: number) => string
@@ -65,13 +65,14 @@ export type Look = {
   tone: (tone: Tone) => string
   capsule: Surface
   tile: Surface
+  tooltip: { backgroundColor: string; borderColor: string; ink: string; accent: string }
   /** A control under the pointer (kit.tsx `lit`): its hover alone. */
   lit: Surface
   art: Pictures
 }
 
 const DEEP_PAINT: Paint = {
-  sea: deep.seaArt, current: deep.currentArt, plate: deep.plateArt, switch: deep.switchArt, word: deep.wordArt, extraHover: deep.extraHoverArt,
+  sea: deep.seaArt, current: deep.currentArt, plate: deep.plateArt, switch: deep.switchArt, word: deep.wordArt, glow: deep.glowArt,
   pill: deep.pillArt, segmented: deep.segmentedArt, slider: deep.sliderArt, well: deep.wellArt, close: deep.closeArt,
   meter: deep.meterArt, ring: deep.ringArt, clock: deep.clockArt, gauge: deep.gaugeArt, icon: deep.iconArt,
   agents: deep.agentsArt, counted: deep.countedArt, rule: deep.ruleArt, tile: deep.tileArt, beads: deep.beadsArt,
@@ -89,7 +90,8 @@ const DEEP: Look = {
   // left the deep's light words on the bare page, washed out (2026-12-09). Live, the sea covers it.
   capsule: { borderStyle: 'round', borderColor: 'rgba(128,124,116,0.55)', backgroundColor: deep.WATER[1] },
   tile: { borderStyle: 'round', borderColor: 'rgba(255,255,255,0.1)', backgroundColor: 'rgba(255,255,255,0.045)', hover: { borderColor: 'rgba(255,255,255,0.26)', backgroundColor: 'rgba(255,255,255,0.075)' } },
-  lit: { borderStyle: 'round', borderColor: 'rgba(0,0,0,0)', hover: { backgroundColor: 'rgba(255,255,255,0.09)', borderColor: 'rgba(255,255,255,0.16)' } },
+  lit: { borderStyle: 'round', borderColor: 'rgba(0,0,0,0)', hover: { borderColor: 'rgba(255,255,255,0.22)', backgroundColor: 'rgba(255,255,255,0.1)' } },
+  tooltip: { backgroundColor: '#302b37', borderColor: '#9487a6', ink: deep.INK, accent: deep.TONE.violet.text },
   // The glyph drawn for the deep: the dark palette, its lavender tone, whatever the theme.
   art: { ...DEEP_PAINT, signal: (signal, size, percent, dim) => signalSource(signal, size, 'dark', percent, dim) },
 }
@@ -121,7 +123,10 @@ function flat(appearance: Appearance): Look {
     tone: tone => (tone === 'amber' || tone === 'ember' ? text.warn : tone === 'red' ? text.bad : tone === 'green' ? text.ok : text.accent),
     capsule: { borderStyle: 'round', borderColor: 'rgba(128,124,116,0.3)' },
     tile: { borderStyle: 'round', borderColor: 'rgba(128,124,116,0.22)', backgroundColor: 'rgba(128,124,116,0.04)', hover: { borderColor: 'rgba(128,124,116,0.4)', backgroundColor: 'rgba(128,124,116,0.08)' } },
-    lit: { borderStyle: 'round', borderColor: 'rgba(0,0,0,0)', hover: { backgroundColor: 'rgba(128,124,116,0.12)', borderColor: 'rgba(0,0,0,0)' } },
+    lit: { borderStyle: 'round', borderColor: 'rgba(0,0,0,0)', hover: { borderColor: 'rgba(128,124,116,0.5)', backgroundColor: 'rgba(128,124,116,0.14)' } },
+    tooltip: appearance === 'light'
+      ? { backgroundColor: '#ffffff', borderColor: '#aca29a', ink: '#1f1e1d', accent: text.accent }
+      : { backgroundColor: '#30302e', borderColor: '#898781', ink: '#f0efec', accent: textTone('dark').accent },
     art: { ...flatPictures(appearance), signal: (signal, size, percent, dim) => signalSource(signal, size, appearance, percent, dim) },
   }
   FLATS.set(appearance, look)
