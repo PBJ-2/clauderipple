@@ -320,11 +320,11 @@ function windowDrawn(el: Els, frame: Frame, group: LimitGroup, item: LimitItem, 
   }
 }
 
-function bankedResetLine(group: LimitGroup, { lang, now }: Frame): string | undefined {
+function bankedResetLine(group: LimitGroup, { lang }: Frame): string | undefined {
   const resets = group.bankedResets
   if (!resets) return undefined
   const count = t(lang, resets.count === 1 ? 'limits.bankedOne' : 'limits.bankedMany', { count: resets.count })
-  if (!resets.expiresAt || resets.expiresAt <= now) return count
+  if (!resets.expiresAt) return count
   const day = new Date(resets.expiresAt)
   return count + ' · ' + t(lang, 'limits.bankedExpiry', { month: t(lang, 'units.month' + (day.getMonth() + 1)), day: day.getDate() })
 }
@@ -594,6 +594,7 @@ function limitsText(el: Els, frame: Frame, view: LimitsView, actions: LimitsActi
 
 /** The limits pane body: drawn in a capsule on the desktop, as lines of text on the terminal. */
 export function renderLimits(el: Els, frame: Frame, view: LimitsView, actions: LimitsActions): RenderNode {
+  view = { ...view, items: view.items.filter(item => (item.bankedResets?.expiresAt ?? Infinity) > frame.now) }
   return canDraw(el, frame) ? limitsDrawn(el, frame, view, actions) : limitsText(el, frame, view, actions)
 }
 

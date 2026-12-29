@@ -1039,8 +1039,9 @@ must preserve **Data: Artificial Analysis (artificialanalysis.ai)** attribution.
     positive. It never redeems a reset. A 429 pauses the watcher for at least 15
     minutes and honors longer `Retry-After` values. Verified positive counts can
     appear in the Plan limits pane even if the credit list could not be read;
-    macOS alerts require verified credit IDs and are deduplicated using hashes
-    in `<home>/chatgpt-resets.json` (0600). A positive live list was not observed;
+    macOS alerts use count increases even without details. When IDs become known,
+    their hashes distinguish replacements from previously announced increases.
+    Counts and hashes persist in `<home>/chatgpt-resets.json` (0600). A positive live list was not observed;
     `status: "available"` as the redeemable state is an assumption.
   - **Per-account usage cap (2026-11-23, issue #184).** ChatGPT's own per-app
     limits do not list ClaudeRipple (it signs in as the Codex CLI), so the owner

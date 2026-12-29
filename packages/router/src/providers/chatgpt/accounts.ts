@@ -351,6 +351,15 @@ export async function refreshChatGptGrant(refreshToken: string, previous: { acco
 /** One refresh per token generation across every adapter in this process. */
 const refreshing = new Map<string, Promise<void>>();
 
+/** A grant may already have rotated. Wait through persistence, without aborting the 30 s POST. */
+export async function settleChatGptRefreshes(): Promise<void> {
+  if (!refreshing.size) return;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([Promise.allSettled(refreshing.values()), new Promise<void>(resolve => { timer = setTimeout(resolve, 31_000); })]);
+  } finally { clearTimeout(timer); }
+}
+
 /** The credential one account presents, as the shared CredentialPool sees it. */
 export type ChatGptCredential = Credential & { ownerId: string; accountId: string; accessToken: string };
 

@@ -5978,6 +5978,9 @@ function openProviderForm(options) {
     const limitsInput = el("input", { type: "checkbox", checked: !(existing && existing.limits === false) });
     const append = el("textarea", { rows: "2", value: (existing && existing.instructionsAppend) || "" });
     const resetAlerts = el("input", { type: "checkbox", checked: existing?.resetAlerts === true });
+    const syncResetAlerts = () => { resetAlerts.disabled = auth.value === "borrow-codex"; };
+    auth.addEventListener("change", syncResetAlerts);
+    syncResetAlerts();
     // The Codex fast tier, one switch for the session's own turns and one for a subagent's.
     const fastMain = el("input", { type: "checkbox", checked: Boolean(existing && existing.fast && existing.fast.main === true) });
     const fastSubagent = el("input", { type: "checkbox", checked: Boolean(existing && existing.fast && existing.fast.subagent === true) });

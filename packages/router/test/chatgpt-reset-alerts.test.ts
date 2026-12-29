@@ -7,7 +7,7 @@ import { startAdmin, type LimitsProvider } from "../src/admin.ts";
 import { ConfigStore, DEFAULTS, validate, type ChatGptProvider, type Config } from "../src/config.ts";
 import { Logger } from "../src/log.ts";
 import { ChatGptAdapter } from "../src/providers/chatgpt/index.ts";
-import type { ChatGptCredential } from "../src/providers/chatgpt/accounts.ts";
+import { ChatGptAccountPool, readChatGptAccounts, settleChatGptRefreshes, type ChatGptCredential } from "../src/providers/chatgpt/accounts.ts";
 import { RESET_INTERVAL_MS, ResetAlerts } from "../src/providers/chatgpt/reset-alerts.ts";
 import { RequestLog } from "../src/requestlog.ts";
 
@@ -52,7 +52,8 @@ test("off makes no requests; zero skips the list; unknown is not a verified zero
   r.response = async (endpoint, c) => endpoint.endsWith("/usage") ? usage(c.accountId, 2) : list(2, []);
   await alerts.check();
   assert.deepEqual(alerts.reading("a"), { count: 2 });
-  assert.deepEqual(r.notices, [], "a list without verified IDs cannot deduplicate a notification");
+  assert.deepEqual(r.notices, ["available"]);
+  r.notices.length = 0;
 
   for (const response of [
     async () => usage("another-account", 0),
@@ -97,6 +98,94 @@ test("valid credits notify once across accounts and restarts, including warnings
   alerts.reconcile(true);
   await alerts.check();
   assert.deepEqual(r.notices, ["available", "expiring"]);
+});
+
+test("drain waits for a delayed grant to reach disk even after the watcher stops", async (t) => {
+  const r = rig(t);
+  fs.writeFileSync(path.join(r.home, "chatgpt-auth.json"), JSON.stringify({ accessToken: "old", refreshToken: "old-refresh", accountId: "fixture", expiresAt: START, source: "own" }));
+  const grant = Promise.withResolvers<Response>();
+  const pool = new ChatGptAccountPool({ home: r.home, mode: "own", log: new Logger(null, 1e9, 0, false),
+    now: () => START, fetch: () => grant.promise });
+  const alerts = new ResetAlerts(r.file, () => ({ storedCredentials: async () => { await pool.refreshDue(true); return pool.peekCredentials(); },
+    fetchWham: async () => { r.calls.push("unexpected"); return usage("fixture", 0); } }), { notify: () => {} });
+  alerts.reconcile(true);
+  const check = alerts.check();
+  alerts.reconcile(false);
+  let settled = false;
+  const drain = settleChatGptRefreshes().then(() => { settled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  grant.resolve(Response.json({ access_token: "new", refresh_token: "rotated", expires_in: 3600 }));
+  await drain;
+  assert.equal(readChatGptAccounts(r.home)[0]?.refreshToken, "rotated");
+  await check;
+  assert.deepEqual(r.calls, []);
+});
+
+test("count-only increases survive restart, absorb IDs once, then detect replacement and expiry", async (t) => {
+  const r = rig(t);
+  const expiry = START + 10_000;
+  let item = credit("one", expiry, "unknown");
+  r.response = async (endpoint, c) => endpoint.endsWith("/usage") ? usage(c.accountId, 1) : list(1, [item]);
+  let alerts = r.start();
+  alerts.reconcile(true);
+  await alerts.check();
+  assert.deepEqual(r.notices, ["available"]);
+  alerts.reconcile(false);
+  alerts = r.start();
+  alerts.reconcile(true);
+  item = credit("one", expiry);
+  await alerts.check();
+  assert.deepEqual(r.notices, ["available", "expiring"]);
+  item = credit("two", expiry);
+  await alerts.check();
+  assert.deepEqual(r.notices, ["available", "expiring", "available", "expiring"]);
+  r.now = expiry - 1;
+  assert.equal(alerts.reading("a")?.count, 1);
+  r.now++;
+  assert.equal(alerts.reading("a"), undefined);
+});
+
+test("switching source aborts the old pass without discarding deduplication", async (t) => {
+  const r = rig(t);
+  const delayed = Promise.withResolvers<Response>();
+  let source = { storedCredentials: async () => [credential("a")], fetchWham: async () => usage("remote-a", 0) };
+  const alerts = new ResetAlerts(r.file, () => source, { notify: kind => r.notices.push(kind) });
+  t.after(() => alerts.reconcile(false));
+  source.fetchWham = async () => usage("remote-a", 1);
+  alerts.reconcile(true);
+  await alerts.check();
+  source.fetchWham = () => delayed.promise;
+  const old = alerts.check();
+  await Promise.resolve();
+  source = { ...source, fetchWham: async () => usage("remote-a", 1) };
+  alerts.reconcile(true);
+  delayed.resolve(usage("remote-a", 2));
+  await old;
+  await alerts.check();
+  assert.deepEqual(r.notices, ["available"]);
+  assert.equal(alerts.reading("a")?.count, 1);
+});
+
+test("failed launch releases only the failed kind across restarts", async (t) => {
+  const r = rig(t);
+  const warnings: string[] = [];
+  r.response = async (endpoint, c) => endpoint.endsWith("/usage") ? usage(c.accountId, 1) : list(1, [credit("one", START + HOUR)]);
+  const alerts = new ResetAlerts(r.file, () => ({ storedCredentials: async () => [credential("a")], fetchWham: r.response }), {
+    now: () => r.now, warn: message => warnings.push(message), notify: kind => {
+      if (kind === "available") throw Object.assign(new Error("private"), { code: "ENOENT" });
+      r.notices.push(kind);
+    },
+  });
+  alerts.reconcile(true);
+  await alerts.check();
+  alerts.reconcile(false);
+  assert.deepEqual(warnings, ["chatgpt reset alerts: notification failed"]);
+  const restarted = r.start();
+  restarted.reconcile(true);
+  await restarted.check();
+  await restarted.check();
+  assert.deepEqual(r.notices, ["expiring", "available"]);
 });
 
 test("429 from either endpoint pauses the entire monitor, respecting Retry-After and the minimum", async (t) => {

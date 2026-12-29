@@ -195,6 +195,7 @@ export function routerLimitItems(body: unknown, now: number): LimitItem[] {
       const { count, expires_at: expiry } = object(account.resets)
       if (type === 'chatgpt' && typeof count === 'number' && Number.isSafeInteger(count) && count > 0) {
         const expiresAt = typeof expiry === 'number' && Number.isSafeInteger(expiry) && expiry * 1000 > now && expiry < 8.64e12 ? expiry * 1000 : undefined
+        if (expiry !== undefined && expiresAt === undefined) continue
         out.push({ ...owner, kind: 'banked-reset', label: '', percent: 0, bankedResets: { count, ...(expiresAt === undefined ? {} : { expiresAt }) } })
       }
     }

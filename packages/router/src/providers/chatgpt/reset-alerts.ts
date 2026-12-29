@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { promisify } from "node:util";
 import { writeJsonAtomic } from "../../locked-file.ts";
 import type { ChatGptCredential } from "./accounts.ts";
 
@@ -9,7 +10,7 @@ const WARN_MS = 48 * 60 * 60_000;
 const USAGE = "/wham/usage";
 const CREDITS = "/wham/rate-limit-reset-credits";
 export type ResetReading = { count: number; expires_at?: number };
-type Entry = ResetReading & { checkedAt: number; unknown?: true; notified: string[]; warned: string[] };
+type Entry = ResetReading & { checkedAt: number; unknown?: true; notifiedCount: number; unidentified: number; notified: string[]; warned: string[] };
 type Alert = "available" | "expiring";
 type Source = {
   storedCredentials(): Promise<ChatGptCredential[]>;
@@ -20,8 +21,8 @@ const scripts: Record<Alert, string> = {
   available: 'display notification "A ChatGPT rate-limit reset is available." with title "ClaudeRipple"',
   expiring: 'display notification "A ChatGPT rate-limit reset expires within 48 hours." with title "ClaudeRipple"',
 };
-function notify(kind: Alert): void {
-  if (process.platform === "darwin") execFile("/usr/bin/osascript", ["-e", scripts[kind]], { timeout: 5000 }, () => {});
+async function notify(kind: Alert): Promise<void> {
+  if (process.platform === "darwin") await promisify(execFile)("/usr/bin/osascript", ["-e", scripts[kind]], { timeout: 5000 });
 }
 
 const record = (value: unknown): Record<string, unknown> | undefined => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -51,6 +52,7 @@ export class ResetAlerts {
   private entries = new Map<string, Entry>();
   private timer: NodeJS.Timeout | undefined;
   private controller: AbortController | undefined;
+  private active: Source | undefined;
   private running = false;
   private backoffUntil = 0;
   private readonly now: () => number;
@@ -75,6 +77,7 @@ export class ResetAlerts {
         if (count === undefined || typeof e?.checkedAt !== "number" || !Number.isFinite(e.checkedAt)) continue;
         const expiry = countOf(e.expires_at);
         this.entries.set(id, { count, checkedAt: e.checkedAt, ...(expiry === undefined ? {} : { expires_at: expiry }),
+          notifiedCount: countOf(e.notifiedCount) ?? count, unidentified: countOf(e.unidentified) ?? 0,
           ...(e.unknown === true ? { unknown: true } : {}), notified: hashes(e.notified), warned: hashes(e.warned) });
       }
     } catch (e) {
@@ -83,15 +86,13 @@ export class ResetAlerts {
   }
 
   reconcile(enabled: boolean): void {
-    if (enabled === !!this.controller) return;
-    if (!enabled) {
-      this.controller?.abort();
-      this.controller = undefined;
-      clearTimeout(this.timer);
-      return;
-    }
-    this.controller = new AbortController();
-    this.schedule(1000);
+    const source = enabled ? this.source() : undefined;
+    if (source === this.active) return;
+    this.controller?.abort();
+    clearTimeout(this.timer);
+    this.active = source;
+    this.controller = source && new AbortController();
+    if (source) this.schedule(1000);
   }
 
   reading(ownerId: string): ResetReading | undefined {
@@ -99,7 +100,8 @@ export class ResetAlerts {
     const e = this.entries.get(ownerId);
     const now = this.now();
     if (!e?.count || e.unknown || e.checkedAt > now || now - e.checkedAt > 2 * RESET_INTERVAL_MS) return undefined;
-    return { count: e.count, ...(e.expires_at !== undefined && e.expires_at * 1000 > now ? { expires_at: e.expires_at } : {}) };
+    if (e.expires_at !== undefined && e.expires_at * 1000 <= now) return undefined;
+    return { count: e.count, ...(e.expires_at === undefined ? {} : { expires_at: e.expires_at }) };
   }
 
   private schedule(delay: number): void {
@@ -129,10 +131,10 @@ export class ResetAlerts {
     if (this.now() < this.backoffUntil) { this.schedule(0); return; }
     this.running = true;
     const next = new Map(this.entries);
-    const alerts = new Set<Alert>();
+    const claims: Record<Alert, (() => void)[]> = { available: [], expiring: [] };
     let changed = false;
     try {
-      const source = this.source();
+      const source = this.active;
       if (!source) return;
       const credentials = await source.storedCredentials();
       for (const credential of credentials) {
@@ -145,25 +147,46 @@ export class ResetAlerts {
           if (previous && !previous.unknown) { next.set(id, { ...previous, unknown: true }); changed = true; }
           continue;
         }
+        if (signal.aborted) break;
         const checkedAt = this.now();
         const credits = count ? availableCredits(await this.json(source, CREDITS, credential, signal), credential.accountId, count, this.now()) : undefined;
         const notified = new Set(previous?.notified);
         const warned = new Set(previous?.warned);
+        const increase = Math.max(0, count - (previous?.notifiedCount ?? 0));
+        // Match newly visible IDs against increases already announced without a usable list.
+        const unidentified = previous?.unidentified ?? 0;
         let expiry: number | undefined;
         for (const [hash, expiresAt] of credits ?? []) {
-          if (!notified.has(hash)) { notified.add(hash); alerts.add("available"); }
+          notified.add(hash);
           if (expiresAt === undefined) continue;
           expiry = Math.min(expiry ?? expiresAt, expiresAt);
-          if (expiresAt - this.now() <= WARN_MS && !warned.has(hash)) { warned.add(hash); alerts.add("expiring"); }
+          if (expiresAt - this.now() <= WARN_MS) warned.add(hash);
         }
-        next.set(id, { count, checkedAt, ...(expiry === undefined ? {} : { expires_at: Math.floor(expiry / 1000) }), notified: [...notified], warned: [...warned] });
+        const entry: Entry = { count, checkedAt, ...(expiry === undefined ? {} : { expires_at: Math.floor(expiry / 1000) }),
+          notifiedCount: count, unidentified: credits ? 0 : Math.min(count, unidentified + increase), notified: [...notified], warned: [...warned] };
+        if (increase || notified.size > (previous?.notified.length ?? 0) + unidentified) claims.available.push(() => {
+          entry.notifiedCount = previous?.notifiedCount ?? 0;
+          entry.unidentified = unidentified;
+          entry.notified = previous?.notified ?? [];
+        });
+        if (warned.size > (previous?.warned.length ?? 0)) claims.expiring.push(() => { entry.warned = previous?.warned ?? []; });
+        next.set(id, entry);
         changed = true;
       }
       if (changed && !signal.aborted) {
         // Persist deduplication before alerting, so a restart never repeats a delivered alert.
         writeJsonAtomic(this.file, Object.fromEntries(next));
         this.entries = next;
-        for (const kind of alerts) this.notify(kind);
+        for (const kind of ["available", "expiring"] as const) {
+          if (!claims[kind].length) continue;
+          try { await this.notify(kind); } catch (error) {
+            this.warn?.("chatgpt reset alerts: notification failed");
+            // A timeout may already have displayed the alert. Only retry definite launch failures.
+            if (typeof (error as NodeJS.ErrnoException)?.code !== "string") continue;
+            for (const release of claims[kind]) release();
+            writeJsonAtomic(this.file, Object.fromEntries(next));
+          }
+        }
       }
     } catch {
       this.warn?.("chatgpt reset alerts: check did not finish");
